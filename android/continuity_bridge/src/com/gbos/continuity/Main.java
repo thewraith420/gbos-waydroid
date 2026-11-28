@@ -68,6 +68,57 @@ public class Main {
         }
     }
 
+    /**
+     * Association pile-up. MEASURED 2026-11-28: Cross-Device registers the phone with CompanionDeviceManager as a NEW
+     * self-managed association on every (re)connect (~3 each, plus App Cast's "SyntheticPhone" per cast session) and
+     * never removes old ones; 1,152 had accumulated since 2026-10-21. Every association change makes system_server
+     * walk them all: the link's status flapped every ~100 s while the Nearby link underneath stayed up, and a change
+     * racing that walk crashed system_server (ConcurrentModificationException in DevicePresenceProcessor). Pruned to 3,
+     * the link held with no flaps.
+     *
+     * Keeps the association in use (attached), the newest real one and the newest SyntheticPhone; removes the rest of
+     * Cross-Device's, slowly (a burst of changes is what raced), so a big backlog drains over minutes. Runs as root in
+     * the container: ICompanionDeviceManager.disassociate(id) works there, while `cmd companiondevice disassociate
+     * --id` is broken on this build (it parses the id as a MAC address).
+     */
+    private static final int PRUNE_ABOVE = 4;
+    private static final int PRUNE_PER_PASS = 20;
+
+    private static void pruneAssociations(Object cdm, int userId, int inUse) {
+        try {
+            List<?> list = (List<?>) cdm.getClass().getMethod("getAllAssociationsForUser", int.class).invoke(cdm, userId);
+            if (list == null) return;
+            java.util.ArrayList<Integer> ours = new java.util.ArrayList<>();
+            int newestReal = -1, newestSynthetic = -1;
+            for (Object a : list) {
+                Class<?> ac = a.getClass();
+                if (!PKG.equals(ac.getMethod("getPackageName").invoke(a))) continue;
+                int id = (Integer) ac.getMethod("getId").invoke(a);
+                CharSequence n = (CharSequence) ac.getMethod("getDisplayName").invoke(a);
+                ours.add(id);
+                if ("SyntheticPhone".equals(n != null ? n.toString() : "")) newestSynthetic = Math.max(newestSynthetic, id);
+                else newestReal = Math.max(newestReal, id);
+            }
+            if (ours.size() <= PRUNE_ABOVE) return;
+            Method dis = cdm.getClass().getMethod("disassociate", int.class);
+            int removed = 0;
+            java.util.Collections.sort(ours);                      // oldest first
+            for (int id : ours) {
+                if (id == inUse || id == newestReal || id == newestSynthetic) continue;
+                if (removed >= PRUNE_PER_PASS) break;
+                dis.invoke(cdm, id);
+                removed++;
+                Thread.sleep(250);
+            }
+            if (removed > 0) {
+                System.out.println("[gb-continuity] pruned " + removed + " stale Cross-Device association(s) of "
+                        + ours.size() + " (kept in-use " + inUse + ", newest " + newestReal + ", synthetic " + newestSynthetic + ")");
+            }
+        } catch (Throwable t) {
+            System.err.println("[gb-continuity] prune failed: " + t);
+        }
+    }
+
     private static boolean isAttached(Object cdm, int assocId) {
         try {
             Method m = cdm.getClass().getMethod("isSystemDataTransportAttached", int.class);
@@ -96,6 +147,7 @@ public class Main {
                 }
 
                 assocId = findBestAssociationId(cdm, userId);
+                pruneAssociations(cdm, userId, assocId);
                 if (assocId < 0) {
                     Thread.sleep(3000);
                     continue;
@@ -118,8 +170,10 @@ public class Main {
                 System.out.println("[gb-continuity] attached RawTransport assocId=" + assocId);
 
                 // Monitor transport liveness and association changes
+                int ticks = 0;
                 while (true) {
                     Thread.sleep(3000);
+                    if (++ticks % 20 == 0) pruneAssociations(cdm, userId, assocId);   // about once a minute
                     if (!isAttached(cdm, assocId)) {
                         System.out.println("[gb-continuity] transport detached for assocId=" + assocId + "; reconnecting");
                         break;

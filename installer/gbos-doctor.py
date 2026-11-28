@@ -365,6 +365,14 @@ def check_live(a):
         else "Base device state is CLOSED; update input-bridge for native waydroid_lid",
         "" if base_state else "docs/TROUBLESHOOTING.md#phone-hub",
     )
+    # Cross-Device adds companion-device associations on every reconnect and never removes them; hundreds make the link
+    # flap and can crash system_server. The Continue On bridge (gb-continuity.jar, v0.2.1+) prunes them.
+    n_assoc = A("cmd companiondevice list 10 2>/dev/null | grep -c \"mPackageName='com.google.ambient.streaming'\"", 10)
+    if n_assoc.isdigit():
+        n = int(n_assoc)
+        (ok if n <= 20 else warn)(
+            "android", "Cross-device companion associations: %d%s" % (n, "" if n <= 20 else " (piling up: the link flaps)"),
+            "" if n <= 20 else "re-run Prepare and bake-apps.sh for the pruning Continue On bridge (docs/TROUBLESHOOTING.md#phone-hub)")
     # The input bridge declares a fixed pointer/touch range (default 1920x1080). On any other screen the cursor and
     # touches land in the wrong place until persist.gbos.display matches `wm size`.
     wm = A("wm size")

@@ -1,0 +1,9 @@
+<!-- Quick Settings tile: a phone with its screen dark and an eye struck through. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineJoin="round"
+        android:pathData="M7,2.5h10a1.5,1.5 0 0 1 1.5,1.5v16a1.5,1.5 0 0 1 -1.5,1.5h-10a1.5,1.5 0 0 1 -1.5,-1.5v-16a1.5,1.5 0 0 1 1.5,-1.5z" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M8,5h8v12h-8z" />
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="1.6" android:strokeLineCap="round"
+        android:pathData="M10.5,19h3" />
+</vector>

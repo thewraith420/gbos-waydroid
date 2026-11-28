@@ -71,6 +71,7 @@ final class ShellCast {
     private static Thread videoThread;
     private static Thread audioThread;
     private static volatile Socket videoSock;
+    private static volatile MediaCodec videoCodec;
     private static volatile Socket audioSock;
     private static int videoConnectFails;
     private static long lastDiscoverMs;
@@ -141,8 +142,13 @@ final class ShellCast {
     private static void privacyLoop() {
         boolean was = false;
         long idleSince = 0;
+        boolean windowWas = false;
         while (true) {
-            boolean want = privacy && enabled && videoActive && audioLinked;
+            boolean window = enabled && videoActive && audioLinked;
+            // A cast window just opened on the laptop: its fresh decoder needs a keyframe now, not at the next interval.
+            if (window && !windowWas) requestKeyframe();
+            windowWas = window;
+            boolean want = privacy && window;
             if (want && !was) {
                 if (PanelPower.set(PanelPower.POWER_MODE_OFF)) {
                     panelOffByUs = true;
@@ -158,6 +164,18 @@ final class ShellCast {
             was = want;
             if (!enabled && !panelOffByUs) return;
             sleepMs(500);
+        }
+    }
+
+    static void requestKeyframe() {
+        MediaCodec c = videoCodec;
+        if (c == null) return;
+        try {
+            android.os.Bundle b = new android.os.Bundle();
+            b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+            c.setParameters(b);
+        } catch (Throwable t) {
+            System.out.println("SHELL_VIDEO keyframe request failed: " + t);
         }
     }
 
@@ -233,6 +251,11 @@ final class ShellCast {
         fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, IFRAME_SECONDS);
         fmt.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
         fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
+        // A surface encoder only emits a frame when the screen changes. MEASURED 2026-11-28: a cast window opened on a
+        // still home screen (panel dark for privacy) got no bytes at all, so the new decoder never saw a keyframe and
+        // stayed black until a swipe changed the screen. Repeating the last frame keeps a still screen streaming
+        // (tiny P-frames, plus the regular keyframe), as scrcpy does.
+        fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000);
         if (highProfile) {
             fmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh);
             fmt.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel41);
@@ -293,6 +316,7 @@ final class ShellCast {
                 }
                 inputSurface = codec.createInputSurface();
                 codec.start();
+                videoCodec = codec;
                 vd = createShellVirtualDisplay(capW, capH, inputSurface);
 
                 videoActive = true;
@@ -338,6 +362,7 @@ final class ShellCast {
             } finally {
                 videoActive = false;
                 videoSock = null;
+                videoCodec = null;
                 if (vd != null) { try { vd.release(); } catch (Throwable ignored) {} }
                 if (codec != null) {
                     try { codec.stop(); } catch (Throwable ignored) {}

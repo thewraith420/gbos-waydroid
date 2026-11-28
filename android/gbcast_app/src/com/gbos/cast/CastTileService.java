@@ -26,6 +26,7 @@ public class CastTileService extends TileService {
         try {
             TileService.requestListeningState(c, new ComponentName(c, CastTileService.class));
             TileService.requestListeningState(c, new ComponentName(c, SoundTileService.class));
+            TileService.requestListeningState(c, new ComponentName(c, PrivacyTileService.class));
         } catch (Exception ignored) {
         }
     }
@@ -72,6 +73,7 @@ public class CastTileService extends TileService {
             if (rep.startsWith("SHELL_CAST")) {
                 SHELL_ACTIVE = true;
                 AppSync.pushAsync(CastTileService.this);
+                MainActivity.pushPrivacy(CastTileService.this);
                 main.post(() -> {
                     updateTileState(true);
                     refreshTiles(CastTileService.this);

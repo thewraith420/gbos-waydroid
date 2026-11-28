@@ -181,7 +181,7 @@ public class Main {
                 ShellCast.updateHost(s.getInetAddress().getHostAddress());
                 String v = p[1];
                 try {
-                    if (v.equals("ping")) { out.write("pong v9 key fg close scroll cast rediscover privacy\n".getBytes()); out.flush(); }
+                    if (v.equals("ping")) { out.write("pong v10 key fg close scroll cast rediscover privacy keyframe\n".getBytes()); out.flush(); }
                     else if (v.equals("fg")) { out.write(("fg " + queryForegroundPackage() + "\n").getBytes()); out.flush(); }
                     else if (v.equals("cast")) {
                         String sub = p.length >= 3 ? p[2] : "status";

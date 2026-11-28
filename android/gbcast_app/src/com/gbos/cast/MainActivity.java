@@ -3,6 +3,7 @@ package com.gbos.cast;
 import android.Manifest;
 import android.app.Activity;
 import android.app.NotificationManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.media.projection.MediaProjectionManager;
@@ -316,6 +317,16 @@ public class MainActivity extends Activity {
         });
         prefCard.addView(muteBox);
 
+        android.widget.CheckBox privacyBox = new android.widget.CheckBox(this);
+        privacyBox.setText("Privacy screen: turn this phone's screen off while a cast window is open on the "
+                + "Googlebook (the phone keeps running; the power button wakes it)");
+        privacyBox.setTextSize(14);
+        privacyBox.setTextColor(getColor(R.color.m3_on_surface));
+        privacyBox.setButtonTintList(android.content.res.ColorStateList.valueOf(getColor(R.color.m3_primary)));
+        privacyBox.setChecked(privacyPref(this));
+        privacyBox.setOnCheckedChangeListener((v, on) -> setPrivacyPref(this, on));
+        prefCard.addView(privacyBox);
+
         // Assemble hierarchy
         ll.addView(title);
         ll.addView(subtitle);
@@ -587,6 +598,27 @@ public class MainActivity extends Activity {
                 .putString("host", host).putInt("port", port).apply();
     }
 
+    static boolean privacyPref(Context c) {
+        return c.getSharedPreferences("gbos", MODE_PRIVATE).getBoolean("privacy", true);
+    }
+
+    /** Save the privacy-screen setting, apply it to a running cast, and refresh the tile. */
+    static void setPrivacyPref(Context c, boolean on) {
+        c.getSharedPreferences("gbos", MODE_PRIVATE).edit().putBoolean("privacy", on).apply();
+        pushPrivacy(c);
+        CastTileService.refreshTiles(c);
+    }
+
+    /**
+     * Tell the phone's shell cast agent (through the laptop's re-arm server) whether to darken the screen. Sent on
+     * every change and after every cast start: the agent starts with privacy on, so a saved "off" must be re-sent.
+     */
+    static void pushPrivacy(Context c) {
+        final String host = CaptureService.host(c);
+        final String msg = privacyPref(c) ? "CAST_PRIVACY_ON" : "CAST_PRIVACY_OFF";
+        new Thread(() -> askRearm(host, msg, 3000)).start();
+    }
+
     /** One line request/response with the laptop's re-arm server (with explicit timeout). */
     static String askRearm(String host, String msg, int timeoutMs) {
         if (host == null || host.isEmpty()) return "ERR no-host";
@@ -674,6 +706,7 @@ public class MainActivity extends Activity {
         CastTileService.SHELL_ACTIVE = true;
         CastTileService.refreshTiles(this);
         AppSync.pushAsync(this);
+        pushPrivacy(this);
         status.setText("Casting via Shell agent (no red pill).\n"
                 + "This screen can be locked; audio follows open cast windows.");
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
