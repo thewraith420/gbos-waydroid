@@ -310,7 +310,7 @@ def start_agent(serial, token, want_port):
 # session start: "rediscover" (v8) is ShellCast finding the laptop again after a network change; "privacy" (v9) darkens
 # the phone panel while a cast window is open; "keyframe" (v10) keeps a still screen streaming so a new window
 # never waits for the screen to change.
-TOUCH_REQUIRED_CAPS = ("key", "fg", "cast", "rediscover", "privacy", "keyframe")
+TOUCH_REQUIRED_CAPS = ("key", "fg", "cast", "rediscover", "privacy", "keyframe", "vwatch", "lockprompt")
 
 
 def touch_outdated(port, caps):

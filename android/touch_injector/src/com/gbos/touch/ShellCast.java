@@ -57,6 +57,8 @@ final class ShellCast {
     private static final int AUDIO_CHANNELS = 2;
 
     static volatile String hostIp;
+    /** No encoder output for this long while the phone is awake means a wedged encoder (see videoLoop). */
+    private static final long STALL_MS = 3000;
     static volatile boolean enabled;
     static volatile boolean videoActive;
     static volatile boolean audioLinked;
@@ -74,6 +76,8 @@ final class ShellCast {
     private static volatile MediaCodec videoCodec;
     private static volatile Socket audioSock;
     private static int videoConnectFails;
+    /** The last pipeline ended only to switch between mirror and lock prompt: reconnect without the retry pause. */
+    private static volatile boolean quickRestart;
     private static long lastDiscoverMs;
 
     static boolean isEnabled() {
@@ -136,18 +140,41 @@ final class ShellCast {
      * Panel dark while a cast window is open on the laptop. audioLinked is exactly that signal: audio_relay.py only
      * answers "OK" while an App Cast window exists. Edge-triggered on purpose: if the user wakes the phone with the
      * power button while casting, the framework turns the panel on and we leave it on (their phone, their call);
-     * it goes dark again on the next window open. Turned back on only after 3 s with no window (a re-skin briefly
+     * it goes dark again on the next window open. Turned back on only after 2 s with no window (a re-skin briefly
      * drops the audio link) and only if the phone is still awake, so a sleeping phone is never lit up.
      */
     private static void privacyLoop() {
         boolean was = false;
         long idleSince = 0;
         boolean windowWas = false;
+        boolean lockedDuringWindow = false;
+        long closedSince = 0;
         while (true) {
             boolean window = enabled && videoActive && audioLinked;
             // A cast window just opened on the laptop: its fresh decoder needs a keyframe now, not at the next interval.
             if (window && !windowWas) requestKeyframe();
             windowWas = window;
+            // Re-lock on close: if the phone was locked at any point while the window was open (cast started from a
+            // locked phone, or it locked mid-cast), closing the window puts it back to sleep, locked, instead of
+            // leaving it on and unlocked until its screen timeout (in a pocket, on a desk).
+            if (window) {
+                closedSince = 0;
+                if (!lockedDuringWindow && keyguardLocked()) {
+                    lockedDuringWindow = true;
+                    System.out.println("LOCK phone was locked during this cast: will re-lock when the window closes");
+                }
+            } else if (lockedDuringWindow) {
+                if (closedSince == 0) closedSince = System.currentTimeMillis();
+                if (explicitStop) {
+                    // Cast stopped on purpose (the phone's tile or app: the user is holding the phone) - don't lock it
+                    // under their thumb; the panel restore below still applies.
+                    lockedDuringWindow = false;
+                } else if (System.currentTimeMillis() - closedSince >= 2000) {   // same grace as the panel: re-skins blink
+                    lockedDuringWindow = false;
+                    panelOffByUs = false;
+                    lockNow();
+                }
+            }
             boolean want = privacy && window;
             if (want && !was) {
                 if (PanelPower.set(PanelPower.POWER_MODE_OFF)) {
@@ -159,12 +186,92 @@ final class ShellCast {
                 idleSince = 0;
             } else if (panelOffByUs) {
                 if (idleSince == 0) idleSince = System.currentTimeMillis();
-                if (System.currentTimeMillis() - idleSince >= 3000) restorePanel("cast window closed");
+                if (System.currentTimeMillis() - idleSince >= 2000) restorePanel("cast window closed");
             }
             was = want;
-            if (!enabled && !panelOffByUs) return;
+            if (!enabled && !panelOffByUs && !lockedDuringWindow) return;
             sleepMs(500);
         }
+    }
+
+    /** A cast window is open on the laptop (see privacyLoop). */
+    static boolean windowOpen() {
+        return enabled && videoActive && audioLinked;
+    }
+
+    /**
+     * We just woke the phone for cast-window input: waking turns the panel back on, so if privacy is on and the window
+     * is open, switch it off again once the wake has settled (twice: the framework may apply its own power state late).
+     */
+    static void afterWake() {
+        if (!privacy || !windowOpen()) return;
+        Thread t = new Thread(new Runnable() {
+            public void run() {
+                for (int delay : new int[]{350, 900}) {
+                    sleepMs(delay);
+                    if (!privacy || !windowOpen()) return;
+                    if (PanelPower.set(PanelPower.POWER_MODE_OFF)) panelOffByUs = true;
+                }
+                System.out.println("PANEL dark again after waking the phone");
+            }
+        }, "gb-shell-rewake");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static Object windowManager;
+
+    private static Object windowManager() throws Exception {
+        if (windowManager == null) {
+            Object b = Class.forName("android.os.ServiceManager").getMethod("getService", String.class)
+                    .invoke(null, "window");
+            windowManager = Class.forName("android.view.IWindowManager$Stub")
+                    .getMethod("asInterface", android.os.IBinder.class).invoke(null, b);
+        }
+        return windowManager;
+    }
+
+    static boolean keyguardLocked() {
+        try {
+            Object w = windowManager();
+            return (Boolean) w.getClass().getMethod("isKeyguardLocked").invoke(w);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** Screen off and locked now (IWindowManager.lockNow, shell holds DEVICE_POWER); no-op if already asleep. */
+    static void lockNow() {
+        if (!PanelPower.isInteractive()) {
+            System.out.println("LOCK cast window closed; phone already asleep");
+            return;
+        }
+        boolean locked = false;
+        try {
+            Object w = windowManager();
+            w.getClass().getMethod("lockNow", android.os.Bundle.class).invoke(w, (Object) null);
+            locked = true;
+        } catch (Throwable t) {
+            System.out.println("LOCK lockNow failed: " + (t.getCause() != null ? t.getCause() : t));
+        }
+        // lockNow() only engages the keyguard; the screen stays on (dark, panel off for privacy) until the lock
+        // screen's own 10 s timeout. MEASURED 2026-11-28: window closed 16:31:44, phone slept 16:31:57. Sleep now.
+        try {
+            Object b = Class.forName("android.os.ServiceManager").getMethod("getService", String.class)
+                    .invoke(null, "power");
+            Object pm = Class.forName("android.os.IPowerManager$Stub")
+                    .getMethod("asInterface", android.os.IBinder.class).invoke(null, b);
+            pm.getClass().getMethod("goToSleep", long.class, int.class, int.class)
+                    .invoke(pm, android.os.SystemClock.uptimeMillis(), 0 /* APPLICATION */, 0);
+            System.out.println("LOCK cast window closed: phone " + (locked ? "locked and " : "") + "asleep");
+            return;
+        } catch (Throwable t) {
+            System.out.println("LOCK goToSleep failed: " + (t.getCause() != null ? t.getCause() : t));
+        }
+        try {   // fallback: sleep (locks per the phone's own lock delay)
+            Runtime.getRuntime().exec(new String[]{"input", "keyevent", "KEYCODE_SLEEP"}).waitFor();
+            System.out.println("LOCK cast window closed: phone put to sleep");
+        } catch (Throwable ignored) {}
     }
 
     static void requestKeyframe() {
@@ -317,19 +424,54 @@ final class ShellCast {
                 inputSurface = codec.createInputSurface();
                 codec.start();
                 videoCodec = codec;
-                vd = createShellVirtualDisplay(capW, capH, inputSurface);
+                // PIN pad up: Android blanks it in our capture, so show a PIN prompt instead (LockPrompt).
+                final boolean prompt = LockPrompt.wanted();
+                if (prompt) LockPrompt.draw(inputSurface, capW, capH);
+                else vd = createShellVirtualDisplay(capW, capH, inputSurface);
 
                 videoActive = true;
-                System.out.println("SHELL_VIDEO up " + capW + "x" + capH + " -> " + host + ":" + VIDEO_PORT);
+                System.out.println("SHELL_VIDEO up " + capW + "x" + capH + " -> " + host + ":" + VIDEO_PORT
+                        + (prompt ? " (lock prompt)" : ""));
+                long lastModeCheckMs = System.currentTimeMillis();
 
                 MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
                 byte[] csd = null;
+                long lastOutMs = System.currentTimeMillis();
                 while (enabled && !s.isClosed()) {
                     int idx;
                     try {
                         idx = codec.dequeueOutputBuffer(info, 10000);
                     } catch (IllegalStateException e) {
                         break;
+                    }
+                    long nowMs = System.currentTimeMillis();
+                    if (nowMs - lastModeCheckMs >= 250) {
+                        lastModeCheckMs = nowMs;
+                        if (LockPrompt.wanted() != prompt) {
+                            System.out.println("SHELL_VIDEO " + (prompt ? "PIN pad gone: back to mirroring"
+                                    : "PIN pad up: switching to the lock prompt"));
+                            quickRestart = true;
+                            break;
+                        }
+                        if (prompt) {
+                            LockPrompt.draw(inputSurface, capW, capH);
+                            LockPrompt.keepAwake(audioLinked);
+                        }
+                    }
+                    if (idx >= 0) {
+                        lastOutMs = System.currentTimeMillis();
+                    } else if (System.currentTimeMillis() - lastOutMs > STALL_MS) {
+                        // MEASURED 2026-11-28: the phone dozed (always-on display) and then woke to the lock screen;
+                        // the encoder never produced another byte, so the cast window sat on a 90-minute-old frame
+                        // with the socket still open. With frame repeat on, a healthy encoder emits ~10 frames a second,
+                        // so silence means it is wedged. Rebuild (fresh encoder + capture + keyframe) once the phone is
+                        // awake; while it sleeps there is nothing to show, so just keep waiting.
+                        if (PanelPower.isInteractive()) {
+                            System.out.println("SHELL_VIDEO encoder stalled " + (System.currentTimeMillis() - lastOutMs)
+                                    + " ms with the phone awake; rebuilding");
+                            break;
+                        }
+                        lastOutMs = System.currentTimeMillis() - STALL_MS + 1000;   // re-check in ~1 s
                     }
                     if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         csd = codecConfig(codec.getOutputFormat());
@@ -371,7 +513,8 @@ final class ShellCast {
                 if (inputSurface != null) { try { inputSurface.release(); } catch (Throwable ignored) {} }
                 closeQuiet(s);
             }
-            sleepMs(1500);
+            if (quickRestart) quickRestart = false;
+            else sleepMs(1500);
         }
     }
 
@@ -474,6 +617,37 @@ final class ShellCast {
         return rec;
     }
 
+    /**
+     * The laptop drops the audio link the moment its cast window closes, but the audio loop only notices on its next
+     * write, and with nothing playing the remote-submix read can block for a long time. MEASURED 2026-11-28: the
+     * window closed at 16:28:41 and the phone found out ~45 s later, so the re-lock (and the panel restore) lagged
+     * that long. The laptop never sends anything after "OK", so a read that ends means the window is gone: mark the
+     * link down and close the socket (which also unblocks the writer).
+     */
+    private static void watchAudioClose(final Socket s, final InputStream in) {
+        Thread t = new Thread(new Runnable() {
+            public void run() {
+                byte[] one = new byte[1];
+                while (!s.isClosed()) {
+                    try {
+                        if (in.read(one) < 0) break;
+                    } catch (java.net.SocketTimeoutException timeout) {
+                        // soTimeout (1.5 s) just bounds the wait; keep listening
+                    } catch (IOException e) {
+                        break;
+                    }
+                }
+                if (audioSock == s) {
+                    audioLinked = false;
+                    System.out.println("SHELL_AUDIO laptop closed the link (cast window closed)");
+                }
+                closeQuiet(s);
+            }
+        }, "gb-shell-audio-close");
+        t.setDaemon(true);
+        t.start();
+    }
+
     private static void audioLoop() {
         byte[] buf = new byte[AUDIO_RATE * AUDIO_CHANNELS * 2 / 50]; // 20 ms PCM chunks
         while (enabled) {
@@ -511,6 +685,7 @@ final class ShellCast {
                     rec.startRecording();
                     audioLinked = true;
                     System.out.println("SHELL_AUDIO linked -> " + host + ":" + AUDIO_PORT);
+                    watchAudioClose(s, in);
 
                     while (enabled && !s.isClosed()) {
                         int n = rec.read(buf, 0, buf.length);

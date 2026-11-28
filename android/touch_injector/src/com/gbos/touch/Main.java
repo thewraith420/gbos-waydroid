@@ -181,7 +181,7 @@ public class Main {
                 ShellCast.updateHost(s.getInetAddress().getHostAddress());
                 String v = p[1];
                 try {
-                    if (v.equals("ping")) { out.write("pong v10 key fg close scroll cast rediscover privacy keyframe\n".getBytes()); out.flush(); }
+                    if (v.equals("ping")) { out.write("pong v11 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt\n".getBytes()); out.flush(); }
                     else if (v.equals("fg")) { out.write(("fg " + queryForegroundPackage() + "\n").getBytes()); out.flush(); }
                     else if (v.equals("cast")) {
                         String sub = p.length >= 3 ? p[2] : "status";
@@ -191,17 +191,19 @@ public class Main {
                             ShellCast.stop();
                         } else if ("privacy".equals(sub) && p.length >= 4) {
                             ShellCast.setPrivacy("on".equals(p[3]));
+                        } else if ("lockprompt".equals(sub) && p.length >= 4) {
+                            LockPrompt.forced = "on".equals(p[3]);   // test hook: prompt without locking
                         }
                         out.write((ShellCast.statusLine() + "\n").getBytes());
                         out.flush();
                     }
                     else if (v.equals("close") && p.length >= 3) { closePackage(p[2]); out.write("ok\n".getBytes()); out.flush(); }
-                    else if (v.equals("D") && p.length >= 5) down(Integer.parseInt(p[2]), f(p[3]), f(p[4]));
+                    else if (v.equals("D") && p.length >= 5 && wakeIfDozing()) down(Integer.parseInt(p[2]), f(p[3]), f(p[4]));
                     else if (v.equals("M") && p.length >= 5) move(Integer.parseInt(p[2]), f(p[3]), f(p[4]));
                     else if (v.equals("U") && p.length >= 5) up(Integer.parseInt(p[2]), f(p[3]), f(p[4]));
-                    else if (v.equals("S") && p.length >= 6) injectScroll(f(p[2]), f(p[3]), f(p[4]), f(p[5]));
+                    else if (v.equals("S") && p.length >= 6 && wakeIfDozing()) injectScroll(f(p[2]), f(p[3]), f(p[4]), f(p[5]));
                     else if (v.equals("C")) synchronized (fingers) { cancelAll(); }
-                    else if (v.equals("K") && p.length >= 5) injectKey(Integer.parseInt(p[2]), Integer.parseInt(p[3]), Integer.parseInt(p[4]), p.length >= 6 ? Integer.parseInt(p[5]) : 0);
+                    else if (v.equals("K") && p.length >= 5 && ("1".equals(p[2]) || wakeIfDozing())) injectKey(Integer.parseInt(p[2]), Integer.parseInt(p[3]), Integer.parseInt(p[4]), p.length >= 6 ? Integer.parseInt(p[5]) : 0);
                     else if (v.equals("KC")) synchronized (heldKeys) { cancelAllKeys(); }
                 } catch (Throwable t) {
                     System.out.println("bad line '" + line + "': " + t);
@@ -218,8 +220,30 @@ public class Main {
         }
     }
 
+    /**
+     * MEASURED 2026-11-28: the phone dozed to its always-on display while a cast window was open (a lock while
+     * casting, Lockdown); the cast kept showing the live AOD but every tap and swipe went nowhere, because a dozing
+     * phone ignores injected touches. So input from an open cast window wakes it first (the touch itself then goes
+     * through, so one swipe up both wakes the phone and opens the PIN pad), and ShellCast darkens the panel again.
+     * Always returns true: it only ever adds the wake, it never drops the event.
+     */
+    private static long lastWakeAt;
+    private static boolean wakeIfDozing() {
+        if (!ShellCast.windowOpen()) return true;
+        long now = SystemClock.uptimeMillis();
+        if (now - lastWakeAt < 1500 || PanelPower.isInteractive()) return true;
+        lastWakeAt = now;
+        injectKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_WAKEUP, 0, 0);
+        injectKey(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_WAKEUP, 0, 0);
+        System.out.println("WAKE phone was dozing; woke it for cast-window input");
+        ShellCast.afterWake();
+        try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+        return true;
+    }
+
     private static void injectKey(int action, int keyCode, int metaState, int repeat) {
         if ((action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) || keyCode <= 0) return;
+        LockPrompt.beforeKey(action, keyCode, metaState);
         synchronized (heldKeys) {
             long now = SystemClock.uptimeMillis();
             lastKeyAt = now;

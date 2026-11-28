@@ -9,5 +9,6 @@ R8="${R8:-../storprobe/r8-8.5.35.jar}"
 rm -rf build && mkdir -p build/classes build/dex
 javac --release $REL -nowarn -cp "$CP" -d build/classes $(find src -name "*.java") 2>&1 | grep -v "^Note:" || true
 java -cp "$R8" com.android.tools.r8.D8 --min-api 34 --lib "$CP" --output build/dex $(find build/classes -name "*.class")
-(cd build/dex && python3 -c "import zipfile;z=zipfile.ZipFile('../gb-touch.jar','w',zipfile.ZIP_DEFLATED);z.write('classes.dex');z.close()")
+# assets/lock_prompt/*.png: images the helper draws (see art/make_lock_prompt.py), read back via getResourceAsStream.
+python3 -c "import zipfile,glob,os;z=zipfile.ZipFile('build/gb-touch.jar','w',zipfile.ZIP_DEFLATED);z.write('build/dex/classes.dex','classes.dex');[z.write(f,os.path.basename(f)) for f in sorted(glob.glob('../../assets/lock_prompt/*.png'))];z.close()"
 ls -la build/gb-touch.jar
