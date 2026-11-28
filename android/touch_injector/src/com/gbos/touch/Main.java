@@ -67,6 +67,11 @@ public class Main {
     private static long injected;
 
     public static void main(String[] args) throws Exception {
+        // A panel left dark by ShellCast privacy must not outlive us (SIGTERM; a kill -9 cannot be caught, and then
+        // the power button brings the panel back).
+        Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+            public void run() { ShellCast.restorePanel("touch injector exiting"); }
+        }));
         if (args.length < 2) { System.out.println("usage: Main <port> <token> [allowedIp]"); System.exit(1); }
         int port = Integer.parseInt(args[0]);
         String token = args[1];
@@ -176,7 +181,7 @@ public class Main {
                 ShellCast.updateHost(s.getInetAddress().getHostAddress());
                 String v = p[1];
                 try {
-                    if (v.equals("ping")) { out.write("pong v7 key fg close scroll cast\n".getBytes()); out.flush(); }
+                    if (v.equals("ping")) { out.write("pong v9 key fg close scroll cast rediscover privacy\n".getBytes()); out.flush(); }
                     else if (v.equals("fg")) { out.write(("fg " + queryForegroundPackage() + "\n").getBytes()); out.flush(); }
                     else if (v.equals("cast")) {
                         String sub = p.length >= 3 ? p[2] : "status";
@@ -184,6 +189,8 @@ public class Main {
                             ShellCast.start(p.length >= 4 ? p[3] : s.getInetAddress().getHostAddress());
                         } else if ("stop".equals(sub)) {
                             ShellCast.stop();
+                        } else if ("privacy".equals(sub) && p.length >= 4) {
+                            ShellCast.setPrivacy("on".equals(p[3]));
                         }
                         out.write((ShellCast.statusLine() + "\n").getBytes());
                         out.flush();

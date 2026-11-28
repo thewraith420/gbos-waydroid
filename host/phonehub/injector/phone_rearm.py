@@ -306,6 +306,16 @@ def start_agent(serial, token, want_port):
     return agent_port, touch_port
 
 
+# Verbs the current gb-touch.jar answers in its pong. A phone running an older jar is re-pushed on the next Re-arm or
+# session start: "rediscover" (v8) is ShellCast finding the laptop again after a network change; "privacy" (v9) darkens
+# the phone panel while a cast window is open.
+TOUCH_REQUIRED_CAPS = ("key", "fg", "cast", "rediscover", "privacy")
+
+
+def touch_outdated(port, caps):
+    return port is None or any(c not in caps.split() for c in TOUCH_REQUIRED_CAPS)
+
+
 def probe_touch_caps(phone_ip, token):
     """(port, pong_reply) for a running live touch injector (8110..8129), or (None, '')."""
     for p in range(8110, 8130):
@@ -484,7 +494,7 @@ def handle(args, req):
             not req_upper.startswith("STATUS")
             and not req_upper.startswith("PROBE")
             and TOUCH_JAR.exists()
-            and (touch_port is None or "key" not in touch_caps or "fg" not in touch_caps or "cast" not in touch_caps)
+            and touch_outdated(touch_port, touch_caps)
         )
         if not need_touch_upgrade:
             log(f"agent is ALREADY alive on {phone_ip}:{alive_port}"

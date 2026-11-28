@@ -18,9 +18,17 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
 import java.net.Socket;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Privileged shell-uid (com.android.shell) screen & internal audio capture for App Cast:
@@ -32,6 +40,11 @@ import java.nio.ByteBuffer;
 final class ShellCast {
     private static final int VIDEO_PORT = 8098;
     private static final int AUDIO_PORT = 8101;
+    /** The laptop's discover_host.py answers "GBOSCAST?" here; the reply's source address is the laptop. */
+    private static final int DISCOVER_PORT = 8096;
+    /** Consecutive failed connects to hostIp before asking the network where the laptop went. */
+    private static final int FAILS_BEFORE_DISCOVER = 2;
+    private static final long DISCOVER_MIN_INTERVAL_MS = 8000;
     private static final String AUDIO_TOKEN = "gbos-cast-v1";
 
     private static final int MAX_SHORT = 720;
@@ -48,6 +61,10 @@ final class ShellCast {
     static volatile boolean videoActive;
     static volatile boolean audioLinked;
     static volatile String activeSize = "none";
+    /** Privacy: switch the phone's panel off while a cast window is open on the laptop (PanelPower). */
+    static volatile boolean privacy = true;
+    private static volatile boolean panelOffByUs;
+    private static Thread privacyThread;
 
     private static volatile boolean explicitStop;
     private static final Object LIFECYCLE_LOCK = new Object();
@@ -55,6 +72,8 @@ final class ShellCast {
     private static Thread audioThread;
     private static volatile Socket videoSock;
     private static volatile Socket audioSock;
+    private static int videoConnectFails;
+    private static long lastDiscoverMs;
 
     static boolean isEnabled() {
         return enabled;
@@ -65,7 +84,9 @@ final class ShellCast {
                 + " video=" + (videoActive ? "on" : "off")
                 + " audio=" + (audioLinked ? "linked" : "idle")
                 + " host=" + (hostIp != null ? hostIp : "none")
-                + " size=" + activeSize;
+                + " size=" + activeSize
+                + " privacy=" + (privacy ? "on" : "off")
+                + " panel=" + (panelOffByUs ? "dark" : "normal");
     }
 
     static void start(String host) {
@@ -95,7 +116,60 @@ final class ShellCast {
                 audioThread.setDaemon(true);
                 audioThread.start();
             }
+            if (privacyThread == null || !privacyThread.isAlive()) {
+                privacyThread = new Thread(new Runnable() {
+                    public void run() { privacyLoop(); }
+                }, "gb-shell-privacy");
+                privacyThread.setDaemon(true);
+                privacyThread.start();
+            }
         }
+    }
+
+    static void setPrivacy(boolean on) {
+        privacy = on;
+        if (!on) restorePanel("privacy turned off");
+    }
+
+    /**
+     * Panel dark while a cast window is open on the laptop. audioLinked is exactly that signal: audio_relay.py only
+     * answers "OK" while an App Cast window exists. Edge-triggered on purpose: if the user wakes the phone with the
+     * power button while casting, the framework turns the panel on and we leave it on (their phone, their call);
+     * it goes dark again on the next window open. Turned back on only after 3 s with no window (a re-skin briefly
+     * drops the audio link) and only if the phone is still awake, so a sleeping phone is never lit up.
+     */
+    private static void privacyLoop() {
+        boolean was = false;
+        long idleSince = 0;
+        while (true) {
+            boolean want = privacy && enabled && videoActive && audioLinked;
+            if (want && !was) {
+                if (PanelPower.set(PanelPower.POWER_MODE_OFF)) {
+                    panelOffByUs = true;
+                    System.out.println("PANEL dark (cast window open on the laptop)");
+                }
+            }
+            if (want) {
+                idleSince = 0;
+            } else if (panelOffByUs) {
+                if (idleSince == 0) idleSince = System.currentTimeMillis();
+                if (System.currentTimeMillis() - idleSince >= 3000) restorePanel("cast window closed");
+            }
+            was = want;
+            if (!enabled && !panelOffByUs) return;
+            sleepMs(500);
+        }
+    }
+
+    static void restorePanel(String why) {
+        if (!panelOffByUs) return;
+        panelOffByUs = false;
+        if (!PanelPower.isInteractive()) {
+            System.out.println("PANEL left as is (" + why + "; phone is asleep)");
+            return;
+        }
+        PanelPower.set(PanelPower.POWER_MODE_NORMAL);
+        System.out.println("PANEL normal (" + why + ")");
     }
 
     static void updateHost(String peerIp) {
@@ -187,7 +261,17 @@ final class ShellCast {
             VirtualDisplay vd = null;
             try {
                 s = new Socket();
-                s.connect(new InetSocketAddress(host, VIDEO_PORT), 2000);
+                try {
+                    s.connect(new InetSocketAddress(host, VIDEO_PORT), 2000);
+                } catch (IOException connectErr) {
+                    // MEASURED 2026-11-28: moving from home to work Wi-Fi left this loop retrying the home
+                    // laptop's address for 40 minutes; nothing told the phone the laptop's new address until
+                    // the user pressed Re-arm. The laptop cannot find the phone either (it learns the phone's
+                    // address from this very connection), so the phone has to look.
+                    if (++videoConnectFails >= FAILS_BEFORE_DISCOVER) rediscoverHost(host);
+                    throw connectErr;
+                }
+                videoConnectFails = 0;
                 s.setTcpNoDelay(true);
                 videoSock = s;
                 OutputStream out = s.getOutputStream();
@@ -264,6 +348,74 @@ final class ShellCast {
             }
             sleepMs(1500);
         }
+    }
+
+    /** Ask the network for the laptop (same probe as the app's Find button) and switch to it if it moved. */
+    private static void rediscoverHost(String oldHost) {
+        long now = System.currentTimeMillis();
+        if (now - lastDiscoverMs < DISCOVER_MIN_INTERVAL_MS) return;
+        lastDiscoverMs = now;
+        String found = discoverHost();
+        if (found == null) {
+            System.out.println("SHELL_VIDEO laptop not at " + oldHost + " and no discovery reply on this network");
+            return;
+        }
+        synchronized (LIFECYCLE_LOCK) {
+            if (!enabled || explicitStop || found.equals(hostIp)) return;
+            System.out.println("SHELL_VIDEO laptop moved: " + hostIp + " -> " + found + " (discovery)");
+            hostIp = found;
+            videoConnectFails = 0;
+            closeQuiet(audioSock);
+        }
+    }
+
+    /** Broadcast + /24 unicast sweep of "GBOSCAST?" on UDP 8096 over Wi-Fi; the laptop's address, or null. */
+    static String discoverHost() {
+        DatagramSocket ds = null;
+        try {
+            ds = new DatagramSocket();
+            ds.setBroadcast(true);
+            ds.setSoTimeout(300);
+            byte[] probe = "GBOSCAST?\n".getBytes("US-ASCII");
+            List<InetAddress> targets = new ArrayList<>();
+            targets.add(InetAddress.getByName("255.255.255.255"));
+            for (NetworkInterface nif : java.util.Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                // Wi-Fi only: never probe over mobile data (rmnet*) or VPN tunnels.
+                if (!nif.isUp() || nif.isLoopback() || !nif.getName().startsWith("wlan")) continue;
+                for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
+                    if (!(ia.getAddress() instanceof Inet4Address)) continue;
+                    if (ia.getBroadcast() != null && !targets.contains(ia.getBroadcast())) targets.add(ia.getBroadcast());
+                    // Many access points drop broadcast between clients; a /24 sweep still gets through.
+                    if (ia.getNetworkPrefixLength() == 24) {
+                        byte[] ip = ia.getAddress().getAddress();
+                        for (int h = 1; h < 255; h++) {
+                            if (h == (ip[3] & 0xff)) continue;
+                            targets.add(InetAddress.getByAddress(new byte[]{ip[0], ip[1], ip[2], (byte) h}));
+                        }
+                    }
+                }
+            }
+            for (InetAddress t : targets) {
+                try { ds.send(new DatagramPacket(probe, probe.length, t, DISCOVER_PORT)); } catch (IOException ignored) {}
+            }
+            long deadline = System.currentTimeMillis() + 2500;
+            byte[] buf = new byte[256];
+            while (System.currentTimeMillis() < deadline) {
+                DatagramPacket p = new DatagramPacket(buf, buf.length);
+                try {
+                    ds.receive(p);
+                } catch (java.net.SocketTimeoutException te) {
+                    continue;
+                }
+                String reply = new String(p.getData(), 0, p.getLength(), "US-ASCII").trim();
+                if (reply.toUpperCase().startsWith("GBOSCAST")) return p.getAddress().getHostAddress();
+            }
+        } catch (Throwable t) {
+            System.out.println("SHELL_VIDEO discovery failed: " + t);
+        } finally {
+            if (ds != null) ds.close();
+        }
+        return null;
     }
 
     private static AudioRecord createRemoteSubmixRecord() throws Exception {
