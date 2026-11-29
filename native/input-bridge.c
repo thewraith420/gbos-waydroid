@@ -20,6 +20,7 @@
 #include <dirent.h>
 #include <android/log.h>
 #include <sys/system_properties.h>
+#include <time.h>
 
 #define LOGI(...) do { __android_log_print(ANDROID_LOG_INFO, "input-bridge", __VA_ARGS__); \
                        fprintf(stderr, "input-bridge: " __VA_ARGS__); fprintf(stderr, "\n"); } while (0)
@@ -183,6 +184,24 @@ static int make_dev(const char *name, int type) {
 // writer too (we never write to the source), so the pipe always has >=1 writer and poll() blocks on
 // POLLIN as intended. (Recreation of the node is handled separately by the inode recheck in the loop,
 // since O_RDWR means we never see the POLLHUP that would otherwise hint the node was replaced.)
+static long long now_ms(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+// Lift every touchscreen contact (all MT slots) and commit, so Android ends whatever gesture it holds.
+static void release_touch(int ufd) {
+    if (ufd < 0) return;
+    struct input_event e;
+    for (int s = 0; s <= 9; s++) {
+        memset(&e, 0, sizeof e); e.type = EV_ABS; e.code = ABS_MT_SLOT; e.value = s; write(ufd, &e, sizeof e);
+        memset(&e, 0, sizeof e); e.type = EV_ABS; e.code = ABS_MT_TRACKING_ID; e.value = -1; write(ufd, &e, sizeof e);
+    }
+    memset(&e, 0, sizeof e); e.type = EV_ABS; e.code = ABS_MT_SLOT; e.value = 0; write(ufd, &e, sizeof e);
+    memset(&e, 0, sizeof e); e.type = EV_KEY; e.code = BTN_TOUCH; e.value = 0; write(ufd, &e, sizeof e);
+    memset(&e, 0, sizeof e); e.type = EV_SYN; e.code = SYN_REPORT; e.value = 0; write(ufd, &e, sizeof e);
+}
+
 static int open_once(const char *path) { return open(path, O_RDWR | O_NONBLOCK); }
 
 static long cur_ino(const char *path) {
@@ -215,6 +234,8 @@ int main(void) {
     };
     int n = sizeof(m) / sizeof(m[0]);
     int touch_active = 0, touch_has_ox = 0, touch_has_oy = 0, touch_ox = 0, touch_oy = 0;
+    // Last touch event seen while a gesture is active (see the stale-gesture check in the loop).
+    long long touch_last_ms = 0;
     umask(0);               // so mknod() below creates nodes 0666, not 0666 & ~umask (EventHub needs rw)
     ensure_uinput();
     int lid_fd = make_dev("waydroid_lid", 3);
@@ -239,6 +260,12 @@ int main(void) {
             if (m[i].sfd >= 0 && now >= 0 && now != m[i].ino) {
                 LOGI("%s recreated (inode %ld -> %ld), reopening", m[i].src, m[i].ino, now);
                 close(m[i].sfd); m[i].sfd = -1;
+                // A gesture in flight on the old node will never get its lift: end it now.
+                if (m[i].type == 2 && touch_active) {
+                    release_touch(m[i].ufd);
+                    touch_active = 0; touch_has_ox = 0; touch_has_oy = 0;
+                    LOGI("ended the touch gesture that was in flight on the replaced node");
+                }
             }
             if (m[i].sfd < 0) {
                 int fd = open_once(m[i].src);
@@ -270,6 +297,20 @@ int main(void) {
                     // buttons to pen contact / stylus + mouse buttons.
                     // Do not assert BTN_TOOL_PEN while a touchscreen scroll/touch gesture is active, or
                     // InputState::trackMotion's stylus palm rejection will drop the touchscreen events.
+                    // A touch gesture (two-finger scroll, touchscreen) withdraws BTN_TOOL_PEN and only gives it
+                    // back on the gesture's lift (ABS_MT_TRACKING_ID -1). If that lift is lost the mouse is dead:
+                    // ABS moves with no tool in range make no pointer at all. MEASURED 2026-11-28: the hwcomposer
+                    // recreated the wl_* nodes at 20:22:36 (Cross-Device crashed under its window), a gesture's
+                    // lift never came, and the whole GBOS UI ignored the mouse for 12 minutes (TouchInputMapper:
+                    // "0 pointers") until a click happened to wake it. So: mouse input arriving while a gesture
+                    // has been silent for 1.5 s means the lift is gone - end the gesture here. (Checked on mouse
+                    // input, not on a timer, so a still finger holding a touchscreen long-press is never cut.)
+                    if (touch_active && now_ms() - touch_last_ms > 1500) {
+                        for (int j = 0; j < n; j++) if (m[j].type == 2) release_touch(m[j].ufd);
+                        LOGI("touch gesture stale (no lift for %lld ms) and the mouse moved; ended it",
+                             now_ms() - touch_last_ms);
+                        touch_active = 0; touch_has_ox = 0; touch_has_oy = 0;
+                    }
                     if (!m[i].haveprev && !touch_active) {
                         struct input_event te; memset(&te, 0, sizeof te);
                         te.type = EV_KEY; te.code = BTN_TOOL_PEN; te.value = 1;
@@ -303,6 +344,7 @@ int main(void) {
                     }
                     // ABS_X/ABS_Y, REL_WHEEL/HWHEEL, SYN fall through to the write below.
                 } else if (m[i].type == 2) {
+                    touch_last_ms = now_ms();
                     // hwcomposer writes multitouch events (and two-finger touchpad scroll) to
                     // /dev/input/wl_touch_events without BTN_TOUCH.
                     // 1) Drop BTN_TOOL_PEN on waydroid_pointer before touch-down so Android's
