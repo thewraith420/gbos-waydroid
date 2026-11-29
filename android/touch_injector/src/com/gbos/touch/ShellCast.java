@@ -65,6 +65,27 @@ final class ShellCast {
     static volatile String activeSize = "none";
     /** Privacy: switch the phone's panel off while a cast window is open on the laptop (PanelPower). */
     static volatile boolean privacy = true;
+    /**
+     * Offstage (VirtualScreen): stream a virtual display of our own instead of mirroring the phone's screen. It takes
+     * over only once the phone has been unlocked during this cast session (vscreenUnlocked), so a laptop can't drive the
+     * phone's apps past a lock the user never opened; until then the cast mirrors as before (lock screen, PIN
+     * prompt). The session ends when a window closes with the phone locked.
+     */
+    /**
+     * Offstage is how casting works; this file (written by "cast vscreen off", for troubleshooting) turns it off and
+     * survives helper restarts.
+     */
+    private static final String VSCREEN_OFF = "/data/local/tmp/gb-vscreen-off";
+    static volatile boolean vscreen = !new java.io.File(VSCREEN_OFF).exists();
+    private static volatile boolean vscreenUnlocked;
+    /**
+     * What the last request asked to see: a specific app (the phone agent creates WANT_FILE before starting it on the
+     * Offstage) or the phone itself (Open / Home removes it). Offstage is streamed only for apps; Open
+     * mirrors the real phone as before.
+     */
+    static final String WANT_FILE = "/data/local/tmp/gb-vscreen-want";
+    private static volatile boolean vscreenWanted = new java.io.File(WANT_FILE).exists();
+    private static long lastVscreenWakeMs;
     private static volatile boolean panelOffByUs;
     private static Thread privacyThread;
 
@@ -78,6 +99,10 @@ final class ShellCast {
     private static int videoConnectFails;
     /** The last pipeline ended only to switch between mirror and lock prompt: reconnect without the retry pause. */
     private static volatile boolean quickRestart;
+    /** The video connection carried across an Offstage resize (see videoLoop). */
+    private static volatile Socket resizeSock;
+    /** Encoder-stall rebuild back-off (see videoLoop). */
+    private static long stallBackoffMs, lastStallRebuildMs;
     private static long lastDiscoverMs;
 
     static boolean isEnabled() {
@@ -91,7 +116,9 @@ final class ShellCast {
                 + " host=" + (hostIp != null ? hostIp : "none")
                 + " size=" + activeSize
                 + " privacy=" + (privacy ? "on" : "off")
-                + " panel=" + (panelOffByUs ? "dark" : "normal");
+                + " panel=" + (panelOffByUs ? "dark" : "normal")
+                + " vscreen=" + (!vscreen ? "off" : vscreenActive() ? "display" + VirtualScreen.id()
+                        : !vscreenWanted ? "phone" : "waiting-unlock");
     }
 
     static void start(String host) {
@@ -131,6 +158,84 @@ final class ShellCast {
         }
     }
 
+    /**
+     * The Offstage display takes the cast window's shape: GBOS reports the window's content size and its own density
+     * ("cast size W H DPI", via the relay), so the app lays out for that window - phone-like when narrow, tablet-like
+     * when wide - instead of a phone screen scaled into it. Applied once the size has been stable for 250 ms (a window
+     * being dragged reports many sizes), by rebuilding the encoder and resizing the display.
+     */
+    private static volatile int reqW, reqH, reqDpi;
+    private static volatile long reqAt;
+    /**
+     * The last window size, kept across helper restarts: GBOS only reports a size when the window changes, so a
+     * restarted helper would otherwise fall back to a phone-shaped stream in a maximized window (MEASURED 2026-11-28).
+     */
+    private static final String SIZE_FILE = "/data/local/tmp/gb-offstage-size";
+    static {
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(SIZE_FILE))) {
+            String[] v = r.readLine().trim().split(" ");
+            setOffstageSize(Integer.parseInt(v[0]), Integer.parseInt(v[1]), Integer.parseInt(v[2]));
+        } catch (Throwable ignored) {}
+    }
+
+    static void setOffstageSize(int w, int h, int dpi) {
+        if (w < 200 || h < 200 || w > 4096 || h > 4096 || dpi < 80 || dpi > 640) return;
+        if (w == reqW && h == reqH && dpi == reqDpi) return;
+        reqW = w; reqH = h; reqDpi = dpi;
+        reqAt = System.currentTimeMillis();
+        try (java.io.FileWriter f = new java.io.FileWriter(SIZE_FILE)) {
+            f.write(w + " " + h + " " + dpi + "\n");
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Offstage capture size for the requested window: the window's own size (even numbers), so the picture is never
+     * stretched (MEASURED 2026-11-28: rounding a 376 px window down to 16-px blocks and nudging it away from the phone's
+     * aspect squashed it 6%). Phone-shaped windows need no special case: GBOS then sends clicks in phone pixels and
+     * VirtualScreen scales them, by the same aspect test. offstageAlign16 is the fallback for an encoder that refuses.
+     * Null until GBOS has reported a window.
+     */
+    private static int[] offstageSize() {
+        int w = reqW, h = reqH;
+        if (w <= 0 || h <= 0) return null;
+        return offstageAlign16 ? new int[]{w & ~15, h & ~15} : new int[]{w & ~1, h & ~1};
+    }
+    private static volatile boolean offstageAlign16;
+
+    static void setVscreen(boolean on) {
+        try {
+            java.io.File f = new java.io.File(VSCREEN_OFF);
+            if (on) f.delete(); else f.createNewFile();
+        } catch (Throwable ignored) {}
+        if (vscreen == on) return;
+        vscreen = on;
+        System.out.println("VSCREEN mode " + (on ? "on" : "off"));
+        if (!on) endVscreenSession("Offstage turned off");
+        closeQuiet(videoSock);   // rebuild the stream for the new mode
+    }
+
+    /** Streaming the virtual display right now (Offstage, unlocked this session). */
+    static boolean vscreenActive() {
+        return vscreen && vscreenUnlocked && vscreenWanted;
+    }
+
+    /** Display id for injected input: the virtual screen while it is streamed, else -1 (the phone's screen). */
+    static int inputDisplayId() {
+        return vscreenActive() ? VirtualScreen.id() : -1;
+    }
+
+    private static void endVscreenSession(String why) {
+        boolean was = vscreenUnlocked;
+        vscreenUnlocked = false;
+        new java.io.File(WANT_FILE).delete();
+        vscreenWanted = false;
+        VirtualScreen.release(why);
+        if (was) {
+            System.out.println("VSCREEN session ended (" + why + ")");
+            closeQuiet(videoSock);
+        }
+    }
+
     static void setPrivacy(boolean on) {
         privacy = on;
         if (!on) restorePanel("privacy turned off");
@@ -154,6 +259,23 @@ final class ShellCast {
             // A cast window just opened on the laptop: its fresh decoder needs a keyframe now, not at the next interval.
             if (window && !windowWas) requestKeyframe();
             windowWas = window;
+            vscreenWanted = vscreen && new java.io.File(WANT_FILE).exists();
+            // Offstage: the phone unlocked during the session opens it. If the app the user just unlocked into is on the
+            // phone's screen (launched there through the mirror + PIN prompt), move it to the virtual screen.
+            if (enabled && vscreen && !vscreenUnlocked && PanelPower.isInteractive() && !keyguardLocked()) {
+                vscreenUnlocked = true;
+                System.out.println("VSCREEN session unlocked: switching the stream to the virtual screen");
+                closeQuiet(videoSock);
+                if (window && vscreenWanted) {
+                    final String fg = Main.foregroundOnPhone();
+                    new Thread(new Runnable() {
+                        public void run() {
+                            for (int i = 0; i < 40 && VirtualScreen.id() < 0; i++) sleepMs(100);
+                            if (fg != null && !"none".equals(fg) && !Main.isHomeOrSystem(fg)) VirtualScreen.launch(fg);
+                        }
+                    }, "gb-vscreen-handoff").start();
+                }
+            }
             // Re-lock on close: if the phone was locked at any point while the window was open (cast started from a
             // locked phone, or it locked mid-cast), closing the window puts it back to sleep, locked, instead of
             // leaving it on and unlocked until its screen timeout (in a pocket, on a desk).
@@ -163,19 +285,42 @@ final class ShellCast {
                     lockedDuringWindow = true;
                     System.out.println("LOCK phone was locked during this cast: will re-lock when the window closes");
                 }
-            } else if (lockedDuringWindow) {
+            } else if (lockedDuringWindow || vscreenUnlocked) {
                 if (closedSince == 0) closedSince = System.currentTimeMillis();
+                // Offstage session ends with a window closed on a locked phone: the next window asks for the PIN again.
+                if (vscreenUnlocked && System.currentTimeMillis() - closedSince >= 2000 && keyguardLocked()) {
+                    endVscreenSession("window closed with the phone locked");
+                }
                 if (explicitStop) {
                     // Cast stopped on purpose (the phone's tile or app: the user is holding the phone) - don't lock it
                     // under their thumb; the panel restore below still applies.
                     lockedDuringWindow = false;
-                } else if (System.currentTimeMillis() - closedSince >= 2000) {   // same grace as the panel: re-skins blink
+                } else if (lockedDuringWindow && System.currentTimeMillis() - closedSince >= 2000) {   // re-skins blink
                     lockedDuringWindow = false;
-                    panelOffByUs = false;
-                    lockNow();
+                    // Offstage: someone may be using the (unlocked, lit) phone itself - only re-lock if its panel is ours.
+                    if (!vscreenActive() || panelOffByUs) {
+                        panelOffByUs = false;
+                        lockNow();
+                        if (vscreenUnlocked) endVscreenSession("phone re-locked on window close");
+                    }
                 }
             }
-            boolean want = privacy && window;
+            // Offstage needs the phone awake: its display joins the phone's power group, so a dozing phone stops drawing it
+            // and drops its input. A locked phone dozes 10 s after the last touch, so keep it awake (panel dark) while
+            // an Offstage window is open; if it slept anyway (its own timeout locked it), wake it. Unlocked = in use: leave it.
+            if (window && vscreenActive()) {
+                if (!PanelPower.isInteractive()) {
+                    if (System.currentTimeMillis() - lastVscreenWakeMs > 3000) {
+                        lastVscreenWakeMs = System.currentTimeMillis();
+                        Main.wakePhone("phone dozed with an Offstage window open");
+                    }
+                } else if (keyguardLocked()) {
+                    LockPrompt.poke();
+                }
+            }
+            // Offstage leaves the phone's screen alone: dark only while it is locked (nobody is using it; it is awake
+            // only so input reaches the virtual screen). Unlocked = someone is using the phone, so the panel comes back.
+            boolean want = privacy && window && (!vscreenActive() || keyguardLocked());
             if (want && !was) {
                 if (PanelPower.set(PanelPower.POWER_MODE_OFF)) {
                     panelOffByUs = true;
@@ -189,7 +334,10 @@ final class ShellCast {
                 if (System.currentTimeMillis() - idleSince >= 2000) restorePanel("cast window closed");
             }
             was = want;
-            if (!enabled && !panelOffByUs && !lockedDuringWindow) return;
+            if (!enabled && !panelOffByUs && !lockedDuringWindow) {
+                if (vscreenUnlocked || VirtualScreen.id() >= 0) endVscreenSession("cast stopped");
+                return;
+            }
             sleepMs(500);
         }
     }
@@ -325,6 +473,21 @@ final class ShellCast {
         }
     }
 
+    /** virtual screen density matching the phone's own at our capture width (apps lay out as on the phone). */
+    private static int vscreenDpi(int capW) {
+        try {
+            Class<?> dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            Object dmg = dmgClass.getMethod("getInstance").invoke(null);
+            Object di = dmgClass.getMethod("getDisplayInfo", int.class).invoke(dmg, 0);
+            int lw = di.getClass().getField("logicalWidth").getInt(di);
+            int lh = di.getClass().getField("logicalHeight").getInt(di);
+            int dpi = di.getClass().getField("logicalDensityDpi").getInt(di);
+            return Math.max(120, Math.round(dpi * (float) capW / Math.min(lw, lh)));
+        } catch (Throwable t) {
+            return 320;
+        }
+    }
+
     private static int[] computeCaptureSize() {
         int capW = MAX_SHORT, capH = MAX_LONG;
         try {
@@ -389,25 +552,41 @@ final class ShellCast {
             MediaCodec codec = null;
             Surface inputSurface = null;
             VirtualDisplay vd = null;
+            boolean keepSocket = false;
             try {
-                s = new Socket();
-                try {
-                    s.connect(new InetSocketAddress(host, VIDEO_PORT), 2000);
-                } catch (IOException connectErr) {
-                    // MEASURED 2026-11-28: moving from home to work Wi-Fi left this loop retrying the home
-                    // laptop's address for 40 minutes; nothing told the phone the laptop's new address until
-                    // the user pressed Re-arm. The laptop cannot find the phone either (it learns the phone's
-                    // address from this very connection), so the phone has to look.
-                    if (++videoConnectFails >= FAILS_BEFORE_DISCOVER) rediscoverHost(host);
-                    throw connectErr;
+                // An Offstage resize keeps the connection: only the encoder is rebuilt and the new size arrives inside
+                // the same stream (GBOS re-reads the stream header), which saves a reconnect + relay handoff.
+                Socket kept = resizeSock;
+                resizeSock = null;
+                if (kept != null && !kept.isClosed() && host.equals(hostIp)) {
+                    s = kept;
+                } else {
+                    closeQuiet(kept);
+                    s = new Socket();
+                    try {
+                        s.connect(new InetSocketAddress(host, VIDEO_PORT), 2000);
+                    } catch (IOException connectErr) {
+                        // MEASURED 2026-11-28: moving from home to work Wi-Fi left this loop retrying the home
+                        // laptop's address for 40 minutes; nothing told the phone the laptop's new address until
+                        // the user pressed Re-arm. The laptop cannot find the phone either (it learns the phone's
+                        // address from this very connection), so the phone has to look.
+                        if (++videoConnectFails >= FAILS_BEFORE_DISCOVER) rediscoverHost(host);
+                        throw connectErr;
+                    }
+                    videoConnectFails = 0;
+                    s.setTcpNoDelay(true);
                 }
-                videoConnectFails = 0;
-                s.setTcpNoDelay(true);
                 videoSock = s;
                 OutputStream out = s.getOutputStream();
 
                 int[] sz = computeCaptureSize();
                 int capW = sz[0], capH = sz[1];
+                // Offstage: the encoder must be built at the window's shape too (the display alone isn't enough -
+                // MEASURED 2026-11-28: a 1920x928 display squeezed into a 720x1600 encoder came out stretched).
+                final boolean vsMode = vscreenActive();
+                final int[] osz = vsMode ? offstageSize() : null;
+                if (osz != null) { capW = osz[0]; capH = osz[1]; }
+                final int dpi = (vsMode && osz != null) ? reqDpi : vscreenDpi(capW);
                 activeSize = capW + "x" + capH;
 
                 codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
@@ -415,6 +594,11 @@ final class ShellCast {
                     codec.configure(buildVideoFormat(capW, capH, true),
                             null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                 } catch (Exception hpErr) {
+                    if (osz != null && !offstageAlign16 && (capW % 16 != 0 || capH % 16 != 0)) {
+                        offstageAlign16 = true;   // this encoder wants whole macroblocks: rebuild at 16-px sizes
+                        System.out.println("SHELL_VIDEO encoder refused " + capW + "x" + capH + "; using 16-px sizes");
+                        throw hpErr;
+                    }
                     System.out.println("SHELL_VIDEO High profile rejected (" + hpErr.getMessage() + "), retrying default");
                     try { codec.release(); } catch (Throwable ignored) {}
                     codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
@@ -425,13 +609,14 @@ final class ShellCast {
                 codec.start();
                 videoCodec = codec;
                 // PIN pad up: Android blanks it in our capture, so show a PIN prompt instead (LockPrompt).
-                final boolean prompt = LockPrompt.wanted();
-                if (prompt) LockPrompt.draw(inputSurface, capW, capH);
+                final boolean prompt = !vsMode && LockPrompt.wanted();
+                if (vsMode) VirtualScreen.attach(inputSurface, capW, capH, dpi);
+                else if (prompt) LockPrompt.draw(inputSurface, capW, capH);
                 else vd = createShellVirtualDisplay(capW, capH, inputSurface);
 
                 videoActive = true;
                 System.out.println("SHELL_VIDEO up " + capW + "x" + capH + " -> " + host + ":" + VIDEO_PORT
-                        + (prompt ? " (lock prompt)" : ""));
+                        + (vsMode ? " (virtual screen " + VirtualScreen.id() + ")" : prompt ? " (lock prompt)" : ""));
                 long lastModeCheckMs = System.currentTimeMillis();
 
                 MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -445,9 +630,25 @@ final class ShellCast {
                         break;
                     }
                     long nowMs = System.currentTimeMillis();
-                    if (nowMs - lastModeCheckMs >= 250) {
+                    if (nowMs - lastModeCheckMs >= 100) {
                         lastModeCheckMs = nowMs;
-                        if (LockPrompt.wanted() != prompt) {
+                        // The cast window was resized: rebuild at its new shape once it has settled.
+                        int[] want = vsMode ? offstageSize() : null;
+                        if (want != null && (want[0] != capW || want[1] != capH || reqDpi != dpi)
+                                && nowMs - reqAt >= 250) {
+                            System.out.println("SHELL_VIDEO Offstage window now " + want[0] + "x" + want[1]
+                                    + "@" + reqDpi + "dpi: resizing");
+                            quickRestart = true;
+                            keepSocket = true;
+                            break;
+                        }
+                        if (vscreenActive() != vsMode) {
+                            System.out.println("SHELL_VIDEO " + (vsMode ? "Offstage session over: back to mirroring"
+                                    : "Offstage session open: switching to the virtual screen"));
+                            quickRestart = true;
+                            break;
+                        }
+                        if (!vsMode && LockPrompt.wanted() != prompt) {
                             System.out.println("SHELL_VIDEO " + (prompt ? "PIN pad gone: back to mirroring"
                                     : "PIN pad up: switching to the lock prompt"));
                             quickRestart = true;
@@ -460,21 +661,35 @@ final class ShellCast {
                     }
                     if (idx >= 0) {
                         lastOutMs = System.currentTimeMillis();
+                        // A stream that has kept flowing for a minute since the last rebuild: back to a fresh budget.
+                        if (stallBackoffMs > 0 && lastOutMs - lastStallRebuildMs > 60_000) stallBackoffMs = 0;
                     } else if (System.currentTimeMillis() - lastOutMs > STALL_MS) {
                         // MEASURED 2026-11-28: the phone dozed (always-on display) and then woke to the lock screen;
                         // the encoder never produced another byte, so the cast window sat on a 90-minute-old frame
                         // with the socket still open. With frame repeat on, a healthy encoder emits ~10 frames a second,
                         // so silence means it is wedged. Rebuild (fresh encoder + capture + keyframe) once the phone is
                         // awake; while it sleeps there is nothing to show, so just keep waiting.
-                        if (PanelPower.isInteractive()) {
+                        // Back off when silence comes straight back after a rebuild. MEASURED 2026-11-28: a locked
+                        // phone with its panel dark went silent every few seconds, and rebuilding each time just
+                        // looped (a new stream every ~5 s). A genuine wedge is cured by the first rebuild.
+                        long sinceLast = System.currentTimeMillis() - lastStallRebuildMs;
+                        if (PanelPower.isInteractive() && sinceLast > stallBackoffMs) {
                             System.out.println("SHELL_VIDEO encoder stalled " + (System.currentTimeMillis() - lastOutMs)
-                                    + " ms with the phone awake; rebuilding");
+                                    + " ms with the phone awake; rebuilding (next rebuild no sooner than "
+                                    + Math.min(Math.max(stallBackoffMs * 2, 15_000), 120_000) / 1000 + " s)");
+                            stallBackoffMs = Math.min(Math.max(stallBackoffMs * 2, 15_000), 120_000);
+                            lastStallRebuildMs = System.currentTimeMillis();
                             break;
                         }
                         lastOutMs = System.currentTimeMillis() - STALL_MS + 1000;   // re-check in ~1 s
                     }
                     if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         csd = codecConfig(codec.getOutputFormat());
+                        if (csd != null) {   // stream header, logged for GBOS-side parser debugging
+                            StringBuilder hx = new StringBuilder();
+                            for (int i = 0; i < Math.min(csd.length, 96); i++) hx.append(String.format("%02x", csd[i] & 0xff));
+                            System.out.println("SHELL_VIDEO csd " + capW + "x" + capH + " " + hx);
+                        }
                     } else if (idx >= 0) {
                         boolean isConfig = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
                         try {
@@ -506,12 +721,13 @@ final class ShellCast {
                 videoSock = null;
                 videoCodec = null;
                 if (vd != null) { try { vd.release(); } catch (Throwable ignored) {} }
+                VirtualScreen.detach();   // keep the virtual screen and its apps; only the encoder goes
                 if (codec != null) {
                     try { codec.stop(); } catch (Throwable ignored) {}
                     try { codec.release(); } catch (Throwable ignored) {}
                 }
                 if (inputSurface != null) { try { inputSurface.release(); } catch (Throwable ignored) {} }
-                closeQuiet(s);
+                if (keepSocket && s != null && !s.isClosed()) resizeSock = s; else closeQuiet(s);
             }
             if (quickRestart) quickRestart = false;
             else sleepMs(1500);

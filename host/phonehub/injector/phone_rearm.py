@@ -310,7 +310,7 @@ def start_agent(serial, token, want_port):
 # session start: "rediscover" (v8) is ShellCast finding the laptop again after a network change; "privacy" (v9) darkens
 # the phone panel while a cast window is open; "keyframe" (v10) keeps a still screen streaming so a new window
 # never waits for the screen to change.
-TOUCH_REQUIRED_CAPS = ("key", "fg", "cast", "rediscover", "privacy", "keyframe", "vwatch", "lockprompt")
+TOUCH_REQUIRED_CAPS = ("key", "fg", "cast", "rediscover", "privacy", "keyframe", "vwatch", "lockprompt", "vscreen", "osize")
 
 
 def touch_outdated(port, caps):
@@ -480,6 +480,11 @@ def handle(args, req):
     if req_upper.startswith("CAST_PRIVACY_"):
         on = req_upper.startswith("CAST_PRIVACY_ON")
         rep = _touch_cmd(phone_ip, args.token, "cast privacy " + ("on" if on else "off"))
+        return f"SHELL_CAST {rep}" if rep else "NO_SHELL_CAST"
+    if req_upper.startswith("CAST_VSCREEN_"):
+        # Offstage: apps run on a virtual display of the helper's own; the phone's screen is left alone.
+        on = req_upper.startswith("CAST_VSCREEN_ON")
+        rep = _touch_cmd(phone_ip, args.token, "cast vscreen " + ("on" if on else "off"))
         return f"SHELL_CAST {rep}" if rep else "NO_SHELL_CAST"
     if req_upper.startswith("CAST_STOP"):
         rep = _touch_cmd(phone_ip, args.token, "cast stop")

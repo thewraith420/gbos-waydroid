@@ -249,6 +249,7 @@
     isLive:function(){ return READY; },
     hasWindow:function(){ return !!WINDOW; },
     attachSurface:attachSurface, init:init, feed:feed, drain:drain, destroy:destroy,
+    dropCodec:dropCodec,   // stop the codec but keep the window: for a new stream size (destroy also drops the window)
     stats:function(){ return {in:framesIn, out:framesOut, err:lastErr, ready:READY, win:!!WINDOW}; }
   };
   log('native decoder module loaded (symbols resolved) — attachSurface(surface) then init(w,h,sps,pps)');

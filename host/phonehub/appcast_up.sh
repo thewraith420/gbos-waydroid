@@ -334,6 +334,12 @@ watch_phone() {
 start_session() {
     local phone=$1 fresh=${2:-0}
     local args=(--no-restart --phone-app --input-agent)
+    # The session opens its own first cast window (Settings by default). TESTED 2026-11-28 with
+    # GB_LAUNCH_ON_START=0: the startup llz.a arm (45 s, appcast_loopback.js) expired with no Establish, and the
+    # first window GBOS opened afterwards stayed blank - a session's first window has to be its own. Kept as an
+    # option (no frame deadline applies without a launch) for when the handshake can be done without a window.
+    LAUNCHED=0
+    [ "${GB_LAUNCH_ON_START:-1}" = 1 ] && LAUNCHED=1
     kill_stale_relays
     # ALWAYS pass --no-restart here: stop_session (--safe-stop) already force-stopped and restarted
     # ambient before wait_cds ran, and wait_cds just waited for gb-hub-link to connect CDS on this
@@ -350,10 +356,13 @@ start_session() {
         local tgt; tgt=$(tr -d '[:space:]' < $GB_RUN/gb-appcast-recast-target 2>/dev/null)
         if [ -n "$tgt" ]; then
             args+=(--target "$tgt")
+            LAUNCHED=1
             note=" (recast target $tgt)"
             rm -f $GB_RUN/gb-appcast-recast-target
         fi
     fi
+
+    [ "$LAUNCHED" = 1 ] || { args+=(--no-launch); note="$note (no window until GBOS opens one)"; }
 
     # --no-restart: attach to the ambient that CDS is already living in. Force-stopping it here would
     # take the Cross-Device link down with it (see APPCAST_HANDOFF.md §3.1).
@@ -458,7 +467,9 @@ supervise() {
                 outcome=idle
                 break
             fi
-            if [ "$FRAMES_OK" = 0 ] && [ $(( $(date +%s) - SESS_TS )) -ge "$FRAME_DEADLINE" ]; then
+            # Only a window this session opened itself has a frame deadline; with none (the default), there is
+            # nothing to wait for until GBOS opens one.
+            if [ "$LAUNCHED" = 1 ] && [ "$FRAMES_OK" = 0 ] && [ $(( $(date +%s) - SESS_TS )) -ge "$FRAME_DEADLINE" ]; then
                 log "no frames ${FRAME_DEADLINE}s after launch — window armed but never established; recovering"
                 outcome=noframes
                 stop_session

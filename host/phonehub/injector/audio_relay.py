@@ -72,6 +72,26 @@ def initial_windows():
         return 0
 
 
+def count_windows():
+    """AppCastActivity count straight from the container (None if it can't be asked)."""
+    try:
+        out = adb("shell", "dumpsys activity activities | grep -c 'ActivityRecord{.*AppCastActivity'", timeout=8)
+        return int(out.strip() or "0")
+    except Exception:
+        return None
+
+
+def reconcile_windows():
+    """Recount the windows every few seconds and correct the event-driven count when it drifts. MEASURED 2026-11-28:
+    after a run of App Cast session restarts the logcat event stream went silent without ending; the count stayed
+    at 'open' for half an hour, the phone kept its panel dark after the cast window closed, and its audio link up."""
+    while True:
+        time.sleep(4)
+        n = count_windows()
+        if n is not None and (n > 0) != (windows["n"] > 0):
+            set_windows(n, "recount")
+
+
 def watch_windows():
     """Follow activity lifecycle events in the container; reconnects if adb or the container goes away."""
     ev = re.compile(r"(wm_create_activity|wm_destroy_activity|am_proc_died)\b.*")
@@ -192,6 +212,7 @@ def main():
     srv.bind(("0.0.0.0", PORT))
     srv.listen(4)
     threading.Thread(target=watch_windows, daemon=True).start()
+    threading.Thread(target=reconcile_windows, daemon=True).start()
     log(f"listening on :{PORT} (pw-cat latency {LATENCY_MS} ms, delay {DELAY_MS} ms)")
     while True:
         conn, addr = srv.accept()

@@ -111,6 +111,10 @@ var sendf=new NativeFunction(gx('send'),'long',['int','pointer','long','int']);
 var INPUT_FD=-1, INPUT_PORT=8100;
 var INPUT_HOST=(globalThis.FEED_OPTS&&FEED_OPTS.inputHost)||'127.0.0.1';
 var PIXEL_W=1080, PIXEL_H=2400, VW=1376, VH=736;   // Pixel res + screenrecord frame size
+// The phone's real screen. PIXEL_W/H is the space click coordinates are sent in: the phone's pixels for a mirrored
+// phone, or the stream's own pixels for an Offstage window (an app on the phone helper's virtual display, which takes
+// this window's shape and size - see applyVideoSize and the winsize report in watchSurface).
+var PHONE_W=1080, PHONE_H=2400, LAST_WS='';
 function connectInput(){
   if(INPUT_FD>=0){ try{ closef(INPUT_FD); }catch(e){} INPUT_FD=-1; }
   var hosts=[INPUT_HOST]; if(INPUT_HOST!=='127.0.0.1') hosts.push('127.0.0.1');
@@ -222,12 +226,42 @@ function liveXY(tx,ty,svW,svH){
 function liveSend(verb,id,xy,dtMs){
   sendLine('touch '+verb+' '+id+' '+xy[0]+' '+xy[1]+(dtMs!==undefined?(' '+dtMs):'')+'\n');
 }
-function inSystemStrip(px,py){ return px<=90 || px>=PIXEL_W-90 || py<=100 || py>=PIXEL_H-110; }
+// Edge-gesture zones (system bars / Back swipes), sized for the phone and scaled to an Offstage window's pixels -
+// MEASURED 2026-11-28: fixed 90 px zones covered half of a 352 px-wide Offstage window, so most taps there were
+// handed to the agent as plain taps (on the phone's own screen) instead of live touch.
+function inSystemStrip(px,py){
+  var kx = PIXEL_W / PHONE_W, ky = PIXEL_H / PHONE_H;
+  return px<=90*kx || px>=PIXEL_W-90*kx || py<=100*ky || py>=PIXEL_H-110*ky;
+}
 var lastScrollT=0, SCROLL_DEBOUNCE=180, BASE_SCROLL_DIST=550;
 var SV_HOOKED=false, INPUT_LISTENERS=[];
 var SV_W=376, SV_H=835, SV_TOP=45, SV_FOCUSED=true, OUR_RECEIVER_PTR=null, OUR_INNER_RECEIVER_PTR=null;
 var PREV_SV_FOCUSED=true, KEYS_DOWN=0, KEY_LOGGED=false, IN_OUR_CONSUME=false;
 var H_SCALE=1376.0/331.2;
+// Keep the picture's proportions when the window and the stream differ in shape (the moment between a window resize
+// and the stream following it, or a mirrored phone in a maximized window): letterbox, never stretch. FIT_X/FIT_Y scale
+// the SurfaceView about its centre; clicks are mapped back through the same factors (mapX/mapY).
+var FIT_X=1, FIT_Y=1;
+function mapX(winX){ return (winX - SV_W*0.5)/(H_SCALE*FIT_X) + SV_W*0.5; }
+function mapY(rawTy){ return (rawTy - SV_H*0.5)/FIT_Y + SV_H*0.5; }
+function updateFit(force){
+  var fx=1, fy=1;
+  // Legacy landscape-letterboxed screenrecord streams keep their own H_SCALE behaviour.
+  if(Math.abs(H_SCALE-1) < 0.01 && W > 0 && H > 0 && SV_W > 0 && SV_H > 0){
+    var va = SV_W/SV_H, sa = W/H;
+    if(sa > va*1.003){ fy = va/sa; } else if(sa < va/1.003){ fx = sa/va; }
+  }
+  if(!force && Math.abs(fx-FIT_X) < 0.002 && Math.abs(fy-FIT_Y) < 0.002) return;
+  FIT_X = fx; FIT_Y = fy;
+  var svRef = SVREF;
+  if(svRef){
+    try{
+      Java.scheduleOnMainThread(function(){
+        try{ svRef.setScaleX(H_SCALE*FIT_X); svRef.setScaleY(FIT_Y); }catch(e){}
+      });
+    }catch(e){}
+  }
+}
 
 // Parse H.264 SPS RBSP width/height so portrait streams (e.g. 720x1600) render unstretched
 // while legacy 1376x736 landscape-letterboxed streams keep working identically.
@@ -326,26 +360,25 @@ function parseSpsDimensions(spsU8){
 function applyVideoSize(w, h){
   W = VW = w;
   H = VH = h;
+  // Phone-shaped stream = the mirrored phone; any other shape = an Offstage window drawn at this window's size, so
+  // map clicks 1:1 into its pixels (no letterbox, no horizontal stretch). The helper keeps the two shapes distinct.
+  var offstage = Math.abs(w / h - PHONE_W / PHONE_H) >= 0.01;
+  PIXEL_W = offstage ? w : PHONE_W;
+  PIXEL_H = offstage ? h : PHONE_H;
   var scale = Math.min(VW / PIXEL_W, VH / PIXEL_H);
   var cW = PIXEL_W * scale;
   H_SCALE = (cW > 0) ? (VW / cW) : 1.0;
   log('LIVE', 'video stream ' + w + 'x' + h + ' -> SurfaceView scaleX=' + H_SCALE.toFixed(3));
-  var svRef = SVREF;
-  if(svRef){
-    try{
-      Java.scheduleOnMainThread(function(){
-        try{ svRef.setScaleX(H_SCALE); }catch(e){}
-      });
-    }catch(e){}
-  }
+  updateFit(true);
 }
 
 function handleNativeTouch(action, ptrCount, winX0, winY0, winX1, winY1, evTime){
   var svW=SV_W, svH=SV_H;
-  var tx0=(winX0 - svW*0.5)/H_SCALE + svW*0.5, ty0=winY0 - SV_TOP;
-  var tx1=(winX1 - svW*0.5)/H_SCALE + svW*0.5, ty1=winY1 - SV_TOP;
+  var rawTy0=winY0 - SV_TOP;
+  var tx0=mapX(winX0), ty0=mapY(rawTy0);
+  var tx1=mapX(winX1), ty1=mapY(winY1 - SV_TOP);
   if(action===0){            // DOWN — single finger start
-    if(ty0 < 0){             // Click in the freeform window title/caption bar: let WM drag/close
+    if(rawTy0 < 0){          // Click in the freeform window title/caption bar: let WM drag/close
       DOWN_P_RAW = null;
       return;
     }
@@ -444,8 +477,9 @@ function handleNativeTouch(action, ptrCount, winX0, winY0, winX1, winY1, evTime)
           sendLine('key KEYCODE_APP_SWITCH\n');
           log('TOUCH', 'Bottom Swipe & Hold -> KEYCODE_APP_SWITCH');
         } else {
-          sendLine('key KEYCODE_HOME\n');
-          log('TOUCH', 'Bottom Swipe Up -> KEYCODE_HOME');
+          // The relay turns this into Home on the mirrored phone, or closes this window when it shows an Offstage app.
+          sendLine('swipehome\n');
+          log('TOUCH', 'Bottom Swipe Up -> swipehome');
         }
         DOWN_P_RAW = null; return;
       }
@@ -478,7 +512,7 @@ function handleNativeTouch(action, ptrCount, winX0, winY0, winX1, winY1, evTime)
         sendLine('swipe ' + sx + ' ' + sy + ' ' + ex + ' ' + ey + ' ' + dur + '\n');
         log('TOUCH', 'swipe (' + sx + ',' + sy + ')->(' + ex + ',' + ey + ') ' + dur + 'ms (raw=' + rawDur + 'ms)');
       } else if(action===1 && !IS_MULTI && DOWN_IN_PHONE){
-        var downTx = (RAW_DOWN_X - svW*0.5)/H_SCALE + svW*0.5;
+        var downTx = mapX(RAW_DOWN_X);
         var tapP = mapToPixel(downTx, RAW_DOWN_Y, svW, svH);
         if(tapP){
           sendLine('tap ' + tapP[0] + ' ' + tapP[1] + '\n');
@@ -497,7 +531,7 @@ function handleNativeTouch(action, ptrCount, winX0, winY0, winX1, winY1, evTime)
 // trackpad two-finger swipes / mouse wheel arrive as ACTION_SCROLL (8) events.
 function handleNativeScroll(winX, winY, vs, hs){
   if(vs===0 && hs===0) return;
-  var tx=(winX - SV_W*0.5)/H_SCALE + SV_W*0.5, ty=winY - SV_TOP;
+  var tx=mapX(winX), ty=mapY(winY - SV_TOP);
   var xy=liveXY(tx, ty, SV_W, SV_H);
   sendLine('touch S '+xy[0]+' '+xy[1]+' '+vs.toFixed(3)+' '+hs.toFixed(3)+'\n');
 }
@@ -828,7 +862,10 @@ function ndecFeedKey(sps,pps,idr){
   if(dims && (dims[0]!==W || dims[1]!==H)){
     applyVideoSize(dims[0], dims[1]);
     if(NDEC_LIVE){
-      try{ GB_NDEC.destroy(); }catch(e){}
+      // New stream size (an Offstage window was resized): replace the codec but keep our window. destroy() would
+      // release the ANativeWindow too, and the decoder could then never be rebuilt (MEASURED 2026-11-28: maximizing
+      // left the last small frame stretched over the window).
+      try{ if(GB_NDEC.dropCodec) GB_NDEC.dropCodec(); else GB_NDEC.destroy(); }catch(e){}
       NDEC_LIVE=false;
     }
   }
@@ -1085,8 +1122,8 @@ function ensureSurface(recv, cb){
       var sv=SurfaceView.$new(Java.cast(act, Java.use('android.content.Context')));
       try{ sv.setZOrderOnTop(true); }catch(e){}
       try{
-        sv.setScaleX(H_SCALE);
-        log('LIVE', 'set SurfaceView horizontal scale to ' + H_SCALE.toFixed(2));
+        sv.setScaleX(H_SCALE*FIT_X); sv.setScaleY(FIT_Y);
+        log('LIVE', 'set SurfaceView scale to ' + (H_SCALE*FIT_X).toFixed(2) + 'x' + FIT_Y.toFixed(2));
       }catch(e){ log('WARN', 'setScaleX: ' + e); }
       var LP=Java.use('android.view.ViewGroup$LayoutParams');
       act.addContentView(sv, LP.$new(-1,-1));
@@ -1095,6 +1132,9 @@ function ensureSurface(recv, cb){
         if(tid > 0){ send({gb:'resize', taskId:tid}); log('LIVE','requested portrait resize for taskId='+tid); }
       }catch(e){ log('WARN','taskId resize: '+e); }
       log('LIVE','added SurfaceView to AppCastActivity (hash='+LAST_ACT_HASH+'); waiting for surface…');
+      // A new window: report its size even if it equals the last window's (the phone may still hold another size -
+      // MEASURED 2026-11-28: a small window opened after a maximized one showed the wide stream squeezed into it).
+      LAST_WS='';
       var tries=25;
       (function poll(){
         Java.scheduleOnMainThread(function(){
@@ -1375,6 +1415,11 @@ function watchSurface(sv){
               var w=SVREF.getWidth(), h=SVREF.getHeight();
               if(w>0) SV_W=w;
               if(h>0) SV_H=h;
+              // Report the window's content size: an Offstage app's virtual display follows it (resize, maximize,
+              // full screen), so the app lays out for the window it is shown in.
+              var ws = SV_W + ' ' + SV_H;
+              if(ws !== LAST_WS && SV_W > 0 && SV_H > 0){ LAST_WS = ws; sendLine('winsize ' + ws + '\n'); }
+              updateFit(false);   // letterbox the old picture until the stream catches up with the new shape
               if(ACT_REF){
                 var ac=Java.cast(ACT_REF, Activity);
                 var nowFocused=!!ac.hasWindowFocus();

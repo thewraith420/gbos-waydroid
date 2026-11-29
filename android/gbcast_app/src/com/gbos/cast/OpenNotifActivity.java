@@ -74,6 +74,11 @@ public class OpenNotifActivity extends Activity {
                         ActivityOptions o = ActivityOptions.makeBasic();
                         o.setPendingIntentBackgroundActivityStartMode(
                                 ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
+                        // Started on the cast helper's Offstage display: open the notification there too, not on
+                        // the phone's own screen.
+                        if (getDisplay() != null && getDisplay().getDisplayId() != android.view.Display.DEFAULT_DISPLAY) {
+                            o.setLaunchDisplayId(getDisplay().getDisplayId());
+                        }
                         pi.send(this, 0, null, null, null, null, o.toBundle());
                         Log.i(TAG, "fired notification " + key);
                         if ((n.flags & Notification.FLAG_AUTO_CANCEL) != 0) {
@@ -94,7 +99,11 @@ public class OpenNotifActivity extends Activity {
             Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
             if (launch != null) {
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(launch);
+                ActivityOptions lo = ActivityOptions.makeBasic();
+                if (getDisplay() != null && getDisplay().getDisplayId() != android.view.Display.DEFAULT_DISPLAY) {
+                    lo.setLaunchDisplayId(getDisplay().getDisplayId());
+                }
+                startActivity(launch, lo.toBundle());
             }
         }
     }

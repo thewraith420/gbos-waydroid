@@ -208,6 +208,55 @@ def touch_send_batch(rest_lines):
     return False
 
 
+_density = None
+
+
+def gbos_density():
+    """GBOS's screen density (dpi), asked once (`wm density`: the override if set, else the physical value)."""
+    global _density
+    if _density is None:
+        _density = 180
+        try:
+            out = subprocess.run(["adb", "-s", gbos_env.container(), "shell", "wm", "density"],
+                                 capture_output=True, text=True, timeout=5).stdout
+            nums = [int(t) for t in out.replace(":", " ").split() if t.isdigit()]
+            if nums:
+                _density = nums[-1]
+        except Exception as e:
+            print("density query failed (using 180):", e, flush=True)
+    return _density
+
+
+def vscreen_streaming():
+    """True while the phone's cast helper streams the Offstage display ("vscreen=display<N>" in cast status)."""
+    if TOUCH is None:
+        return False
+    try:
+        with socket.create_connection(TOUCH[:2], timeout=1.5) as s:
+            s.settimeout(1.5)
+            s.sendall(f"{TOUCH[2]} cast status\n".encode())
+            data = b""
+            while b"\n" not in data:
+                chunk = s.recv(256)
+                if not chunk:
+                    break
+                data += chunk
+        return "vscreen=display" in data.decode("utf-8", "replace")
+    except OSError:
+        return False
+
+
+def close_cast_window():
+    """Close the App Cast window in the container: remove its task (each desktop window is a root task)."""
+    cmd = ("id=$(dumpsys activity activities | grep -m1 -o '#[0-9]* type=standard A=[0-9]*:[.]appCastActivity'"
+           " | cut -c2- | cut -d' ' -f1); [ -n \"$id\" ] && am stack remove $id")
+    try:
+        subprocess.Popen(["adb", "-s", gbos_env.container(), "shell", cmd],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        print("close cast window err:", e, flush=True)
+
+
 def touch_send(rest):
     """Send one live-touch/key line to the injector. Persistent connection, TCP_NODELAY, no per-event
     connect. Returns False if it could not be delivered (caller falls back)."""
@@ -334,6 +383,25 @@ def handle(line):
     if p[0] == "keyev":
         handle_keyev(p)
         return
+    if p[0] == "winsize" and len(p) >= 3:
+        # The cast window's content size (feed_live). The phone helper shapes an Offstage app's virtual display to
+        # it, at GBOS's own density, so the app lays out for this window. Ignored while mirroring the phone.
+        try:
+            w, h = int(p[1]), int(p[2])
+        except ValueError:
+            return
+        if _ensure_touch():
+            touch_send(f"cast size {w} {h} {gbos_density()}")
+        return
+    if p[0] == "swipehome":
+        # Swipe-up-for-home in a cast window. On the Offstage display (gb-touch.jar VirtualScreen) there is no home to
+        # go to - it would just show black - so close the cast window instead, the same as its close button. On the
+        # mirrored phone it is the phone's Home key, as before.
+        if vscreen_streaming():
+            print("swipe home on an Offstage window -> closing the cast window", flush=True)
+            close_cast_window()
+            return
+        line, p = "key KEYCODE_HOME", ["key", "KEYCODE_HOME"]
     if PHONE is not None:
         print(line, flush=True)
         phone_send(line)

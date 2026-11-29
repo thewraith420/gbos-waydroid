@@ -67,6 +67,7 @@ public class Main {
     private static long injected;
 
     public static void main(String[] args) throws Exception {
+        PanelPower.recoverAfterKill();
         // A panel left dark by ShellCast privacy must not outlive us (SIGTERM; a kill -9 cannot be caught, and then
         // the power button brings the panel back).
         Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
@@ -181,7 +182,7 @@ public class Main {
                 ShellCast.updateHost(s.getInetAddress().getHostAddress());
                 String v = p[1];
                 try {
-                    if (v.equals("ping")) { out.write("pong v11 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt\n".getBytes()); out.flush(); }
+                    if (v.equals("ping")) { out.write("pong v13 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize\n".getBytes()); out.flush(); }
                     else if (v.equals("fg")) { out.write(("fg " + queryForegroundPackage() + "\n").getBytes()); out.flush(); }
                     else if (v.equals("cast")) {
                         String sub = p.length >= 3 ? p[2] : "status";
@@ -191,6 +192,10 @@ public class Main {
                             ShellCast.stop();
                         } else if ("privacy".equals(sub) && p.length >= 4) {
                             ShellCast.setPrivacy("on".equals(p[3]));
+                        } else if ("size".equals(sub) && p.length >= 6) {
+                            ShellCast.setOffstageSize(Integer.parseInt(p[3]), Integer.parseInt(p[4]), Integer.parseInt(p[5]));
+                        } else if ("vscreen".equals(sub) && p.length >= 4) {
+                            ShellCast.setVscreen("on".equals(p[3]));
                         } else if ("lockprompt".equals(sub) && p.length >= 4) {
                             LockPrompt.forced = "on".equals(p[3]);   // test hook: prompt without locking
                         }
@@ -227,6 +232,14 @@ public class Main {
      * through, so one swipe up both wakes the phone and opens the PIN pad), and ShellCast darkens the panel again.
      * Always returns true: it only ever adds the wake, it never drops the event.
      */
+    /** Wake a dozing phone (KEYCODE_WAKEUP stays on the phone) and let ShellCast darken the panel again. */
+    static void wakePhone(String why) {
+        injectKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_WAKEUP, 0, 0);
+        injectKey(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_WAKEUP, 0, 0);
+        System.out.println("WAKE " + why);
+        ShellCast.afterWake();
+    }
+
     private static long lastWakeAt;
     private static boolean wakeIfDozing() {
         if (!ShellCast.windowOpen()) return true;
@@ -239,6 +252,29 @@ public class Main {
         ShellCast.afterWake();
         try { Thread.sleep(250); } catch (InterruptedException ignored) {}
         return true;
+    }
+
+    private static Method setDisplayId;
+
+    /**
+     * Offstage: aim an injected event at the virtual screen (ShellCast.inputDisplayId) instead of the phone's screen.
+     * Power-ish keys stay on the phone: they are about the phone, not the app.
+     */
+    private static void target(android.view.InputEvent ev, int keyCode) {
+        int d = ShellCast.inputDisplayId();
+        if (d < 0) return;
+        if (keyCode == KeyEvent.KEYCODE_WAKEUP || keyCode == KeyEvent.KEYCODE_SLEEP || keyCode == KeyEvent.KEYCODE_POWER) return;
+        try {
+            if (setDisplayId == null) setDisplayId = android.view.InputEvent.class.getMethod("setDisplayId", int.class);
+            setDisplayId.invoke(ev, d);
+        } catch (Throwable t) {
+            System.out.println("VSCREEN setDisplayId failed: " + t);
+        }
+    }
+
+    /** Touch coordinates arrive in phone-screen pixels; the virtual screen is smaller. */
+    private static float vscreenScale() {
+        return ShellCast.inputDisplayId() >= 0 ? VirtualScreen.inputScale : 1f;
     }
 
     private static void injectKey(int action, int keyCode, int metaState, int repeat) {
@@ -263,6 +299,7 @@ public class Main {
             }
             KeyEvent ev = new KeyEvent(down, now, action, keyCode, repeat, metaState,
                     KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+            target(ev, keyCode);
             try {
                 inject.invoke(inputManager, ev, 0 /* INJECT_INPUT_EVENT_MODE_ASYNC */);
                 injected++;
@@ -280,6 +317,7 @@ public class Main {
             long[] info = e.getValue();
             KeyEvent ev = new KeyEvent(info[0], now, KeyEvent.ACTION_UP, e.getKey(), 0, (int) info[1],
                     KeyCharacterMap.VIRTUAL_KEYBOARD, 0, KeyEvent.FLAG_CANCELED, InputDevice.SOURCE_KEYBOARD);
+            target(ev, e.getKey());
             try {
                 inject.invoke(inputManager, ev, 0 /* INJECT_INPUT_EVENT_MODE_ASYNC */);
                 injected++;
@@ -388,8 +426,11 @@ public class Main {
         pc.setAxisValue(MotionEvent.AXIS_VSCROLL, vs);
         pc.setAxisValue(MotionEvent.AXIS_HSCROLL, hs);
         coords[0] = pc;
+        float k = vscreenScale();
+        if (k != 1f) { coords[0].x *= k; coords[0].y *= k; }
         MotionEvent ev = MotionEvent.obtain(now, now, MotionEvent.ACTION_SCROLL, 1, props, coords,
                 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+        target(ev, 0);
         try {
             inject.invoke(inputManager, ev, 0 /* INJECT_INPUT_EVENT_MODE_ASYNC */);
             injected++;
@@ -412,12 +453,14 @@ public class Main {
             pp.toolType = MotionEvent.TOOL_TYPE_FINGER;
             props[i] = pp;
             PointerCoords pc = new PointerCoords();
-            pc.x = fg[1]; pc.y = fg[2];
+            float k = vscreenScale();
+            pc.x = fg[1] * k; pc.y = fg[2] * k;
             pc.pressure = 1f; pc.size = 1f;
             coords[i] = pc;
         }
         MotionEvent ev = MotionEvent.obtain(downTime, eventTime, action, n, props, coords,
                 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+        target(ev, 0);
         try {
             inject.invoke(inputManager, ev, 0 /* INJECT_INPUT_EVENT_MODE_ASYNC */);
             injected++;
@@ -433,7 +476,45 @@ public class Main {
      * the keyguard is locked, or no app activity is focused. Uses binder reflection directly
      * (no subprocess fork) so 2 s polling has negligible CPU/battery cost.
      */
+    /** Foreground app the cast is showing: the virtual screen's top app while Offstage, else the phone's. */
     private static String queryForegroundPackage() {
+        int d = ShellCast.inputDisplayId();
+        if (d >= 0) {
+            String pkg = topPackageOnDisplay(d);
+            return pkg != null ? pkg : "none";
+        }
+        return foregroundOnPhone();
+    }
+
+    /** Top visible app on a display, via IActivityTaskManager.getAllRootTaskInfosOnDisplay (hidden). */
+    private static String topPackageOnDisplay(int displayId) {
+        try {
+            Object ab = Class.forName("android.os.ServiceManager").getMethod("getService", String.class)
+                    .invoke(null, "activity_task");
+            Object atm = Class.forName("android.app.IActivityTaskManager$Stub")
+                    .getMethod("asInterface", Class.forName("android.os.IBinder")).invoke(null, ab);
+            java.util.List<?> infos = (java.util.List<?>) atm.getClass()
+                    .getMethod("getAllRootTaskInfosOnDisplay", int.class).invoke(atm, displayId);
+            for (Object info : infos) {
+                Object vis = info.getClass().getField("visible").get(info);
+                Object top = info.getClass().getField("topActivity").get(info);
+                if (top != null && Boolean.TRUE.equals(vis)) {
+                    return (String) top.getClass().getMethod("getPackageName").invoke(top);
+                }
+            }
+        } catch (Throwable t) {
+            System.out.println("VSCREEN top-app query failed: " + t);
+        }
+        return null;
+    }
+
+    static boolean isHomeOrSystem(String pkg) {
+        return pkg.equals("android") || pkg.equals("com.android.systemui") || pkg.equals("com.gbos.cast")
+                || pkg.equals("com.google.android.apps.nexuslauncher") || pkg.equals("com.android.launcher3");
+    }
+
+    /** Foreground app on the phone's own screen ("none" when off, locked or nothing focused). */
+    static String foregroundOnPhone() {
         try {
             Class<?> sm = Class.forName("android.os.ServiceManager");
             Class<?> ib = Class.forName("android.os.IBinder");
@@ -496,10 +577,13 @@ public class Main {
                 || pkg.equals("com.android.launcher3")) {
             return;
         }
-        try {
-            injectKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_HOME, 0, 0);
-            injectKey(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_HOME, 0, 0);
-        } catch (Throwable ignored) {}
+        // Offstage: the app lives on our display; Home would act on the phone's screen, which isn't ours to touch.
+        if (ShellCast.inputDisplayId() < 0) {
+            try {
+                injectKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_HOME, 0, 0);
+                injectKey(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_HOME, 0, 0);
+            } catch (Throwable ignored) {}
+        }
         try {
             Class<?> sm = Class.forName("android.os.ServiceManager");
             Class<?> ib = Class.forName("android.os.IBinder");

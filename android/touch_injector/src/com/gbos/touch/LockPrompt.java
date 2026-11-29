@@ -121,7 +121,14 @@ final class LockPrompt {
         long now = System.currentTimeMillis();
         if (!lastWant || !windowOpen) { promptSinceMs = 0; return; }
         if (promptSinceMs == 0) promptSinceMs = now;
-        if (now - Math.max(promptSinceMs, lastKeyMs) > 120_000 || now - lastPokeMs < 3000) return;
+        if (now - Math.max(promptSinceMs, lastKeyMs) > 120_000) return;
+        poke();
+    }
+
+    /** Report user activity (at most every 3 s) so a locked phone's 10 s lock-screen timeout doesn't fire. */
+    static synchronized void poke() {
+        long now = System.currentTimeMillis();
+        if (now - lastPokeMs < 3000) return;
         lastPokeMs = now;
         try {
             if (pm == null) {

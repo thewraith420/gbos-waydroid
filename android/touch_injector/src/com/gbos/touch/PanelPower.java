@@ -18,7 +18,15 @@ import java.lang.reflect.Method;
  */
 final class PanelPower {
     static final int POWER_MODE_OFF = 0;
+    static final int POWER_MODE_DOZE = 1;
     static final int POWER_MODE_NORMAL = 2;
+
+    /**
+     * Present while we hold the panel off. MEASURED 2026-11-28: the helper was killed (-9, by a restart) mid-cast with
+     * the panel off; Android still believed the screen was in its always-on state, never re-applied power, and the
+     * phone sat on a black panel (no AOD) until something woke it. The next helper start repairs it (recoverAfterKill).
+     */
+    private static final String MARKER = "/data/local/tmp/gb-panel-dark";
 
     private static Class<?> displayControl;     // Android 14+
     private static boolean displayControlTried;
@@ -74,6 +82,14 @@ final class PanelPower {
         } catch (Throwable t) {
             System.out.println("PANEL set " + mode + " failed: " + t);
         }
+        if (any) {
+            java.io.File m = new java.io.File(MARKER);
+            if (mode == POWER_MODE_OFF) {
+                try { m.createNewFile(); } catch (Throwable ignored) {}
+            } else {
+                m.delete();
+            }
+        }
         return any;
     }
 
@@ -88,6 +104,27 @@ final class PanelPower {
         } catch (Throwable t) {
             return true;
         }
+    }
+
+    /** At helper start: if a previous helper died holding the panel off, put it back the way Android expects. */
+    static void recoverAfterKill() {
+        java.io.File m = new java.io.File(MARKER);
+        if (!m.exists()) return;
+        m.delete();
+        String wake = "";
+        try {
+            Process p = Runtime.getRuntime().exec(new String[]{"sh", "-c", "dumpsys power | grep -m1 mWakefulness="});
+            try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()))) {
+                String l = r.readLine();
+                if (l != null) wake = l.trim();
+            }
+            p.waitFor();
+        } catch (Throwable ignored) {}
+        if (wake.contains("Awake")) set(POWER_MODE_NORMAL);
+        else if (wake.contains("Dozing")) set(POWER_MODE_DOZE);   // always-on display
+        // Asleep: the panel is meant to be off; Android powers it on at the next wake.
+        new java.io.File(MARKER).delete();
+        System.out.println("PANEL recovered after a helper restart (" + wake + ")");
     }
 
     /** Standalone check: panel off for N seconds (default 4), then on. */

@@ -81,18 +81,38 @@ input_loop() {
           # an argument to another command.
           case "$a$b" in ''|*[!0-9]*) continue ;; esac
           note "tap $a $b"
-          input tap "$a" "$b" ;;
+          offstage_xy "$a" "$b"; input $(offstage_d) tap "$S1" "$S2" ;;
         swipe)
           case "$a$b$c$d${e:-0}" in ''|*[!0-9]*) continue ;; esac
           note "swipe $a $b $c $d"
-          input swipe "$a" "$b" "$c" "$d" "${e:-150}" ;;
+          offstage_xy "$a" "$b" "$c" "$d"; input $(offstage_d) swipe "$S1" "$S2" "$S3" "$S4" "${e:-150}" ;;
         key)
           case "$a" in ''|*[!A-Z0-9_]*) continue ;; esac
           note "key $a"
+          # Offstage: Open / Home is a request to see the phone itself, so the cast goes back to mirroring
+          # it (the Offstage display and its apps stay alive behind, ready for the next app).
+          [ "$a" = KEYCODE_HOME ] && rm -f /data/local/tmp/gb-vscreen-want
+          # While an Offstage app is showing, other keys (edge-swipe Back, ...) are for that app, not the phone.
+          if [ -f /data/local/tmp/gb-vscreen-want ]; then
+            vsd=$(cat /data/local/tmp/gb-vscreen-display 2>/dev/null)
+            case "$vsd" in
+              ''|*[!0-9]*) ;;
+              *) case "$a" in KEYCODE_HOME|KEYCODE_WAKEUP) ;; *) input -d "$vsd" keyevent "$a"; continue ;; esac ;;
+            esac
+          fi
           input keyevent "$a" ;;
         launch)
           case "$a" in ''|*[!a-zA-Z0-9._]*) continue ;; esac
           note "launch $a"
+          # Offstage (gb-touch.jar's VirtualScreen): a specific app goes to our virtual display and the phone -
+          # locked or in someone's hand - is left exactly as it is. Ask the helper for it (want file), wait for the
+          # display (created on demand, ~1-2 s the first time); not there = this session isn't unlocked yet, so fall
+          # through to the normal path (wake, PIN prompt) - the helper moves the app across once it's unlocked.
+          if vsd=$(vscreen_display); then
+            comp=$(cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$a" 2>/dev/null | tail -n 1)
+            case "$comp" in */*) am start --display "$vsd" -n "$comp" >/dev/null 2>&1 ;; esac
+            continue
+          fi
           # A shell `am start` is silently refused while the keyguard is up: the activity never
           # appears and the phone looks untouched (MEASURED 2026-11-01 — an idle Pixel had locked,
           # and launching Calculator from the Phone Hub grid did nothing at all). Wake, dismiss the
@@ -113,6 +133,10 @@ input_loop() {
           # rules), while the now-foreground activity may send the notification's PendingIntent.
           case "$a" in ''|*[!0-9a-f]*) continue ;; esac
           note "opennotif ${#a} hex chars"
+          if vsd=$(vscreen_display); then
+            am start --display "$vsd" -n com.gbos.cast/.OpenNotifActivity --es keyhex "$a" >/dev/null 2>&1
+            continue
+          fi
           input keyevent KEYCODE_WAKEUP
           wm dismiss-keyguard >/dev/null 2>&1 || input keyevent 82 >/dev/null 2>&1
           sleep 0.3
@@ -174,6 +198,40 @@ start_touch() {
     grep -q "TOUCH_FAIL no injection" "$TLOG" 2>/dev/null && return 1   # nothing a different port can fix
     pkill -9 -f "com.gbos.touch.Main $tport " 2>/dev/null
     tport=$((tport + 1)); n=$((n + 1))
+  done
+  return 1
+}
+
+# Offstage (on unless turned off for troubleshooting): ask the cast helper to stream its virtual display (want file) and print that display's id once it
+# exists (up to ~3 s). Fails (prints nothing) when the setting is off or the session isn't unlocked yet.
+# "-d <id>" while an Offstage app is showing (taps and swipes are for it, not the phone's screen), else nothing.
+offstage_d() {
+  [ -f /data/local/tmp/gb-vscreen-want ] || return 0
+  d=$(cat /data/local/tmp/gb-vscreen-display 2>/dev/null)
+  case "$d" in ''|*[!0-9]*) ;; *) echo "-d $d" ;; esac
+}
+
+# Coordinates for an Offstage app, into S1..S4: GBOS sends phone pixels for a phone-shaped window, which the helper's
+# display is smaller than (gb-vscreen-scale = "num den"); scale them. Unchanged when no Offstage app is showing.
+offstage_xy() {
+  S1=$1; S2=$2; S3=$3; S4=$4
+  [ -f /data/local/tmp/gb-vscreen-want ] || return 0
+  read -r num den < /data/local/tmp/gb-vscreen-scale 2>/dev/null || return 0
+  case "$num$den" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$den" -gt 0 ] || return 0
+  S1=$(( ${1:-0} * num / den )); S2=$(( ${2:-0} * num / den ))
+  S3=$(( ${3:-0} * num / den )); S4=$(( ${4:-0} * num / den ))
+}
+
+vscreen_display() {
+  [ -f /data/local/tmp/gb-vscreen-off ] && return 1
+  : > /data/local/tmp/gb-vscreen-want
+  n=0
+  while [ "$n" -lt 30 ]; do
+    d=$(cat /data/local/tmp/gb-vscreen-display 2>/dev/null)
+    case "$d" in ''|*[!0-9]*) ;; *) echo "$d"; return 0 ;; esac
+    sleep 0.1
+    n=$((n + 1))
   done
   return 1
 }

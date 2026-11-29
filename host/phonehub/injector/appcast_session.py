@@ -491,7 +491,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--container", default=gbos_env.container())
     ap.add_argument("--pixel", default=None)
-    ap.add_argument("--target", default="com.android.settings", help="package to mirror")
+    # Default first window: the phone itself (the same "app" as the GBOS widget's Open), not Settings.
+    ap.add_argument("--target", default="gbos.phone.home", help="package to mirror")
     ap.add_argument("--agent-stall", type=int, default=120,
                     help="re-attach in place when no frame arrives for this many seconds while the app "
                          "is alive (0 disables). Catches a wedged agent that reports nothing")
