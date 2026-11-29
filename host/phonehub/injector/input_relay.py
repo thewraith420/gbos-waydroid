@@ -372,7 +372,23 @@ def run(args):
     except Exception as e:
         print("input err:", e, flush=True)
 
+def handle_winsize(p):
+    """The cast window's content size (feed_live). The phone helper shapes an Offstage app's virtual display to it,
+    at GBOS's own density, so the app lays out for this window (ignored while mirroring the phone). Not input, so it
+    is forwarded even while the cast reads as off: MEASURED 2026-11-28, sizes sent during the moment a stream
+    reconnects were dropped and the phone kept a maximized size for a small window."""
+    try:
+        w, h = int(p[1]), int(p[2])
+    except (ValueError, IndexError):
+        return
+    if TOUCH is not None and _ensure_touch():
+        touch_send(f"cast size {w} {h} {gbos_density()}")
+
+
 def handle(line):
+    if line.startswith("winsize "):
+        handle_winsize(line.split())
+        return
     if not cast_active():
         return
     p = line.split()
@@ -382,16 +398,6 @@ def handle(line):
         return
     if p[0] == "keyev":
         handle_keyev(p)
-        return
-    if p[0] == "winsize" and len(p) >= 3:
-        # The cast window's content size (feed_live). The phone helper shapes an Offstage app's virtual display to
-        # it, at GBOS's own density, so the app lays out for this window. Ignored while mirroring the phone.
-        try:
-            w, h = int(p[1]), int(p[2])
-        except ValueError:
-            return
-        if _ensure_touch():
-            touch_send(f"cast size {w} {h} {gbos_density()}")
         return
     if p[0] == "swipehome":
         # Swipe-up-for-home in a cast window. On the Offstage display (gb-touch.jar VirtualScreen) there is no home to
@@ -454,6 +460,9 @@ while True:
             while b"\n" in buf:
                 line_b, buf = buf.split(b"\n", 1)
                 line = line_b.decode("utf-8", "replace").strip()
+                if line.startswith("winsize "):
+                    handle_winsize(line.split())
+                    continue
                 if not cast_active():
                     touch_batch.clear()
                     with _tlock:

@@ -114,7 +114,7 @@ var PIXEL_W=1080, PIXEL_H=2400, VW=1376, VH=736;   // Pixel res + screenrecord f
 // The phone's real screen. PIXEL_W/H is the space click coordinates are sent in: the phone's pixels for a mirrored
 // phone, or the stream's own pixels for an Offstage window (an app on the phone helper's virtual display, which takes
 // this window's shape and size - see applyVideoSize and the winsize report in watchSurface).
-var PHONE_W=1080, PHONE_H=2400, LAST_WS='';
+var PHONE_W=1080, PHONE_H=2400, LAST_WS='', LAST_WS_AT=0;
 function connectInput(){
   if(INPUT_FD>=0){ try{ closef(INPUT_FD); }catch(e){} INPUT_FD=-1; }
   var hosts=[INPUT_HOST]; if(INPUT_HOST!=='127.0.0.1') hosts.push('127.0.0.1');
@@ -1418,7 +1418,11 @@ function watchSurface(sv){
               // Report the window's content size: an Offstage app's virtual display follows it (resize, maximize,
               // full screen), so the app lays out for the window it is shown in.
               var ws = SV_W + ' ' + SV_H;
-              if(ws !== LAST_WS && SV_W > 0 && SV_H > 0){ LAST_WS = ws; sendLine('winsize ' + ws + '\n'); }
+              // Also repeated every ~3 s: a report can be lost (stream reconnecting), and the phone ignores repeats.
+              var nowMs = Date.now();
+              if(SV_W > 0 && SV_H > 0 && (ws !== LAST_WS || nowMs - LAST_WS_AT > 3000)){
+                LAST_WS = ws; LAST_WS_AT = nowMs; sendLine('winsize ' + ws + '\n');
+              }
               updateFit(false);   // letterbox the old picture until the stream catches up with the new shape
               if(ACT_REF){
                 var ac=Java.cast(ACT_REF, Activity);
