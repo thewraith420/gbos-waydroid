@@ -466,6 +466,16 @@ def check_alive_agent(phone_ip, token, preferred_port=None):
     return None
 
 
+def _is_local_address(ip):
+    """True if ip belongs to this machine (binding to it only works for our own addresses)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as t:
+            t.bind((ip, 0))
+        return True
+    except OSError:
+        return False
+
+
 def handle(args, req):
     """REARM -> find adb, start the agent, report, then switch wireless debugging back off."""
     phone_ip = args.phone
@@ -618,6 +628,12 @@ def main():
                     cached = Path(gbos_env.run_path("gb-appcast-phone-ip")).read_text().strip()
                 except Exception:
                     cached = ""
+                # Never adopt one of this laptop's own addresses as "the phone": a status query from the laptop itself
+                # re-pointed the server at the laptop (MEASURED 2026-11-30: CAST_STATUS then answered NO_SHELL_CAST).
+                if _is_local_address(peer):
+                    log(f"refused: {peer} is this laptop")
+                    conn.sendall(b"ERR not-allowed\n")
+                    continue
                 if peer == cached or peer.split(".")[:3] == args.phone.split(".")[:3]:
                     log(f"updating phone IP from {args.phone} to {peer}")
                     args.phone = peer

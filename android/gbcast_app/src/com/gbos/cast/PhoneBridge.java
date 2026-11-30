@@ -229,6 +229,7 @@ final class PhoneBridge {
 
     private void run() {
         long backoff = 2000;
+        int fails = 0;
         while (running) {
             String host = CaptureService.host(listener);
             if (host == null || host.isEmpty()) {
@@ -247,6 +248,7 @@ final class PhoneBridge {
                 if (!"OK".equals(in.readLine())) throw new java.io.IOException("refused");
                 Log.i(TAG, "connected to " + host);
                 backoff = 2000;
+                fails = 0;
                 synchronized (iconsSent) { iconsSent.clear(); }
                 out.clear();
                 sendSnapshot();
@@ -265,8 +267,17 @@ final class PhoneBridge {
                 }
             } catch (Exception e) {
                 if (running) Log.i(TAG, "link to " + host + " ended: " + e.getMessage());
+                fails++;
             } finally {
                 sock = null;
+            }
+            // The saved address is the laptop of the network the app was set up on. MEASURED 2026-11-30: at work the
+            // notification link kept dialling the home address while App Cast (whose helper looks again) worked.
+            // After two failures, ask this network where the laptop is (at most once a minute) and switch to it.
+            if (running && fails >= 2 && Discovery.relocate(listener, host) != null) {
+                fails = 0;
+                backoff = 2000;
+                continue;
             }
             if (running) {
                 sleep(backoff);

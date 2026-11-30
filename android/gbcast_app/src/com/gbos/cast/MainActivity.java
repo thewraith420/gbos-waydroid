@@ -168,10 +168,8 @@ public class MainActivity extends Activity {
             CastTileService.SHELL_ACTIVE = false;
             CastTileService.refreshTiles(this);
             status.setText("Stopping \u2026");
-            final String h = hostBox != null && !hostBox.getText().toString().trim().isEmpty()
-                    ? hostBox.getText().toString().trim() : CaptureService.host(this);
             new Thread(() -> {
-                askRearm(h, "CAST_STOP", 3000);
+                askLaptop(MainActivity.this, "CAST_STOP", 3000);
                 runOnUiThread(() -> status.setText("Stopped."));
             }).start();
         });
@@ -468,129 +466,9 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    /** Broadcast/sweep probe; returns {ip, port} or null. Blocks for at most ~2 s. */
+    /** Broadcast/sweep probe; returns {ip, port} or null. Blocks for at most ~2.5 s. */
     private String[] discover() {
-        DatagramSocket s = null;
-        android.net.wifi.WifiManager.MulticastLock mlock = null;
-        try {
-            try {
-                android.net.wifi.WifiManager wm =
-                        (android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
-                if (wm != null) {
-                    mlock = wm.createMulticastLock("gbcast_discover");
-                    mlock.setReferenceCounted(false);
-                    mlock.acquire();
-                    android.util.Log.i("GBOSCast", "discover: multicast lock acquired");
-                }
-            } catch (Throwable t) {
-                android.util.Log.w("GBOSCast", "discover: multicast lock: " + t);
-            }
-
-            s = new DatagramSocket();
-            s.setBroadcast(true);
-            s.setSoTimeout(500);
-
-            ConnectivityManager cm =
-                    (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
-            Network wifiNet = null;
-            try {
-                for (Network n : cm.getAllNetworks()) {
-                    NetworkCapabilities nc = cm.getNetworkCapabilities(n);
-                    if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                        wifiNet = n;
-                        n.bindSocket(s);
-                        android.util.Log.i("GBOSCast", "discover: probe bound to wifi net " + n);
-                        break;
-                    }
-                }
-            } catch (Exception e) {
-                android.util.Log.i("GBOSCast", "discover: bindSocket failed: " + e);
-            }
-
-            byte[] probe = "GBOSCAST?\n".getBytes(StandardCharsets.UTF_8);
-            java.util.List<InetAddress> targets = new java.util.ArrayList<>();
-            targets.add(InetAddress.getByName("255.255.255.255"));
-
-            // Compute directed subnet broadcast and default gateway from LinkProperties.
-            if (cm != null && wifiNet != null) {
-                try {
-                    android.net.LinkProperties lp = cm.getLinkProperties(wifiNet);
-                    if (lp != null) {
-                        for (android.net.LinkAddress la : lp.getLinkAddresses()) {
-                            InetAddress a = la.getAddress();
-                            if (a instanceof java.net.Inet4Address) {
-                                byte[] ip = a.getAddress();
-                                int prefix = la.getPrefixLength();
-                                if (prefix >= 8 && prefix <= 30) {
-                                    int mask = (int) (0xffffffffL << (32 - prefix));
-                                    byte[] bcast = new byte[4];
-                                    for (int i = 0; i < 4; i++) {
-                                        int bmask = (mask >> (24 - 8 * i)) & 0xff;
-                                        bcast[i] = (byte) ((ip[i] & bmask) | (~bmask & 0xff));
-                                    }
-                                    try { targets.add(InetAddress.getByAddress(bcast)); } catch (Exception ignored) { }
-                                }
-                                // For standard /24 LAN subnets, add a fast unicast sweep so discovery
-                                // succeeds even if the Wi-Fi AP drops or isolates broadcast packets.
-                                if (prefix == 24) {
-                                    for (int h = 1; h < 255; h++) {
-                                        if (h == (ip[3] & 0xff)) continue;
-                                        try {
-                                            targets.add(InetAddress.getByAddress(new byte[]{ip[0], ip[1], ip[2], (byte) h}));
-                                        } catch (Exception ignored) { }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } catch (Exception e) {
-                    android.util.Log.i("GBOSCast", "discover: link properties: " + e);
-                }
-            }
-
-            try {
-                for (java.net.NetworkInterface nif : java.util.Collections.list(
-                        java.net.NetworkInterface.getNetworkInterfaces())) {
-                    if (!nif.isUp() || nif.isLoopback()) continue;
-                    for (java.net.InterfaceAddress ia : nif.getInterfaceAddresses()) {
-                        InetAddress b = ia.getBroadcast();
-                        if (b != null && !targets.contains(b)) targets.add(b);
-                    }
-                }
-            } catch (Exception ignored) { }
-
-            android.util.Log.i("GBOSCast", "discover: sending probe to " + targets.size() + " targets");
-            for (InetAddress t : targets) {
-                try {
-                    s.send(new DatagramPacket(probe, probe.length, t, DISCOVER_PORT));
-                } catch (IOException ignored) { }
-            }
-
-            long deadline = System.currentTimeMillis() + 2500;
-            byte[] buf = new byte[256];
-            while (System.currentTimeMillis() < deadline) {
-                DatagramPacket p = new DatagramPacket(buf, buf.length);
-                try {
-                    s.receive(p);
-                } catch (java.net.SocketTimeoutException te) {
-                    continue;
-                }
-                String reply = new String(p.getData(), 0, p.getLength(), StandardCharsets.UTF_8).trim();
-                android.util.Log.i("GBOSCast", "discover: received reply: " + reply + " from " + p.getAddress());
-                if (!reply.toUpperCase().startsWith("GBOSCAST")) continue;
-                String[] parts = reply.split("\\s+");
-                String port = parts.length > 1 ? parts[1] : String.valueOf(CaptureService.port(this));
-                return new String[]{p.getAddress().getHostAddress(), port};
-            }
-        } catch (Exception e) {
-            android.util.Log.e("GBOSCast", "discover: exception", e);
-        } finally {
-            if (s != null) s.close();
-            if (mlock != null && mlock.isHeld()) {
-                try { mlock.release(); } catch (Exception ignored) { }
-            }
-        }
-        return null;
+        return Discovery.find(this);
     }
 
     private void saveTarget(String host, int port) {
@@ -614,12 +492,22 @@ public class MainActivity extends Activity {
      * every change and after every cast start: the agent starts with privacy on, so a saved "off" must be re-sent.
      */
     static void pushPrivacy(Context c) {
-        final String host = CaptureService.host(c);
         final String msg = privacyPref(c) ? "CAST_PRIVACY_ON" : "CAST_PRIVACY_OFF";
-        new Thread(() -> askRearm(host, msg, 3000)).start();
+        new Thread(() -> askLaptop(c, msg, 3000)).start();
     }
 
     /** One line request/response with the laptop's re-arm server (with explicit timeout). */
+    /** askRearm on the saved laptop; if it doesn't answer, find the laptop on this network once and ask there. */
+    static String askLaptop(Context c, String msg, int timeoutMs) {
+        String host = CaptureService.host(c);
+        String rep = askRearm(host, msg, timeoutMs);
+        if (rep.startsWith("ERR") && !rep.equals("ERR no-reply")) {
+            String moved = Discovery.relocate(c, host);
+            if (moved != null) rep = askRearm(moved, msg, timeoutMs);
+        }
+        return rep;
+    }
+
     static String askRearm(String host, String msg, int timeoutMs) {
         if (host == null || host.isEmpty()) return "ERR no-host";
         Socket s = new Socket();
@@ -663,15 +551,16 @@ public class MainActivity extends Activity {
                 != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 77);
         }
-        final String host = hostBox != null && !hostBox.getText().toString().trim().isEmpty()
-                ? hostBox.getText().toString().trim() : CaptureService.host(this);
         new Thread(() -> {
-            String castRep = askRearm(host, "CAST_STATUS", 2000);
+            String castRep = askLaptop(MainActivity.this, "CAST_STATUS", 2000);
+            final String nowHost = CaptureService.host(MainActivity.this);
             boolean shellOn = castRep.startsWith("SHELL_CAST") && castRep.contains("enabled=true");
             CastTileService.SHELL_ACTIVE = shellOn;
             CastTileService.refreshTiles(MainActivity.this);
             Integer p = probeLocalAgent();
             runOnUiThread(() -> {
+                if (hostBox != null && !nowHost.isEmpty() && !nowHost.equals(hostBox.getText().toString().trim()))
+                    hostBox.setText(nowHost);       // found again on this network
                 if (!autoStarted && !CaptureService.ACTIVE) {
                     if (shellOn) {
                         status.setText("Casting via Shell agent (no red pill).\n"

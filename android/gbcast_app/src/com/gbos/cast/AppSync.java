@@ -135,7 +135,12 @@ final class AppSync {
     }
 
     private static boolean push(Context c, List<Entry> apps) {
-        String host = CaptureService.host(c);
+        if (pushTo(c, CaptureService.host(c), apps)) return true;
+        String moved = Discovery.relocate(c, CaptureService.host(c));
+        return moved != null && pushTo(c, moved, apps);
+    }
+
+    private static boolean pushTo(Context c, String host, List<Entry> apps) {
         try (Socket s = new Socket()) {
             s.connect(new InetSocketAddress(host, PORT), 3000);
             s.setSoTimeout(15000);

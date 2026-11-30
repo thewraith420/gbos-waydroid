@@ -17,7 +17,7 @@ rm -rf build && mkdir -p build/classes build/dex build/signer build/gen build/re
     --manifest AndroidManifest.xml \
     --java build/gen \
     --min-sdk-version 34 --target-sdk-version 35 \
-    --version-code 8 --version-name 1.7 \
+    --version-code 9 --version-name 1.8 \
     --auto-add-overlay \
     -R build/res.zip
 

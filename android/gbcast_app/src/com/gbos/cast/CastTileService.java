@@ -43,10 +43,9 @@ public class CastTileService extends TileService {
     @Override
     public void onStartListening() {
         updateTileState(CaptureService.ACTIVE || SHELL_ACTIVE);
-        final String host = CaptureService.host(this);
         final Handler main = new Handler(Looper.getMainLooper());
         new Thread(() -> {
-            String rep = MainActivity.askRearm(host, "CAST_STATUS", 1500);
+            String rep = MainActivity.askLaptop(CastTileService.this, "CAST_STATUS", 1500);
             if (rep.startsWith("SHELL_CAST")) {
                 boolean on = rep.contains("enabled=true");
                 SHELL_ACTIVE = on;
@@ -61,15 +60,13 @@ public class CastTileService extends TileService {
             stopService(new Intent(this, CaptureService.class));
             SHELL_ACTIVE = false;
             updateTileState(false);
-            final String host = CaptureService.host(this);
-            new Thread(() -> MainActivity.askRearm(host, "CAST_STOP", 3000)).start();
+            new Thread(() -> MainActivity.askLaptop(CastTileService.this, "CAST_STOP", 3000)).start();
             return;
         }
         stopService(new Intent(this, CaptureService.class));
-        final String host = CaptureService.host(this);
         final Handler main = new Handler(Looper.getMainLooper());
         new Thread(() -> {
-            String rep = MainActivity.askRearm(host, "CAST_START", 3500);
+            String rep = MainActivity.askLaptop(CastTileService.this, "CAST_START", 3500);
             if (rep.startsWith("SHELL_CAST")) {
                 SHELL_ACTIVE = true;
                 AppSync.pushAsync(CastTileService.this);
