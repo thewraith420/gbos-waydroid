@@ -112,7 +112,7 @@ final class AppSync {
      * mask-shaped part is the centre 72/108, so draw big and crop that centre; a plain icon just
      * scales to fit.
      */
-    private static byte[] render(Drawable d) {
+    static byte[] render(Drawable d) {   // also used by PhoneBridge for notification icons
         if (d == null) return null;
         Bitmap result;
         if (d instanceof AdaptiveIconDrawable) {

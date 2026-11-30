@@ -101,8 +101,19 @@ final class ShellCast {
     private static volatile boolean quickRestart;
     /** The video connection carried across an Offstage resize (see videoLoop). */
     private static volatile Socket resizeSock;
-    /** Encoder-stall rebuild back-off (see videoLoop). */
-    private static long stallBackoffMs, lastStallRebuildMs;
+    /**
+     * When the laptop last told us no cast window is open (its audio relay closes the handshake without "OK"); 0 while a
+     * window is open or when we can't tell (relay unreachable). Video idles after IDLE_AFTER_MS of "no window": the
+     * encoder and capture used to run nonstop, streaming to a laptop with nothing to show (battery, CPU, Wi-Fi). It
+     * restarts as soon as a window opens (the audio handshake answers "OK", polled every 500 ms).
+     */
+    private static volatile long noWindowSince;
+    private static final long IDLE_AFTER_MS = 20_000;
+
+    private static boolean videoIdle() {
+        long since = noWindowSince;
+        return since > 0 && System.currentTimeMillis() - since > IDLE_AFTER_MS;
+    }
     private static long lastDiscoverMs;
 
     static boolean isEnabled() {
@@ -195,10 +206,105 @@ final class ShellCast {
      * VirtualScreen scales them, by the same aspect test. offstageAlign16 is the fallback for an encoder that refuses.
      * Null until GBOS has reported a window.
      */
+    /**
+     * Offstage density = GBOS's density x zoom (default 1: the same density as GBOS's own apps). "cast zoom F" changes
+     * it live, kept in ZOOM_FILE across restarts. Tried 2026-11-29: 1.5x (denser, tablet-like) looked worse in use.
+     */
+    private static final String ZOOM_FILE = "/data/local/tmp/gb-offstage-zoom";
+    private static volatile float zoom = readZoom();
+
+    private static float readZoom() {
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(ZOOM_FILE))) {
+            float z = Float.parseFloat(r.readLine().trim());
+            if (z >= 0.75f && z <= 3f) return z;
+        } catch (Throwable ignored) {}
+        return 1f;
+    }
+
+    static void setZoom(float z) {
+        if (z < 0.75f || z > 3f) return;
+        zoom = z;
+        reqAt = System.currentTimeMillis();   // re-apply to the open window after the usual settle
+        try (java.io.FileWriter f = new java.io.FileWriter(ZOOM_FILE)) {
+            f.write(z + "\n");
+        } catch (Throwable ignored) {}
+        System.out.println("VSCREEN zoom " + z);
+    }
+
+    private static int offstageDpi() {
+        int[] phone = phoneSizeFor();
+        if (phone != null) return phone[2];
+        return Math.max(120, Math.min(640, Math.round(reqDpi * zoom)));
+    }
+
     private static int[] offstageSize() {
+        int[] phone = phoneSizeFor();
+        if (phone != null) return new int[]{phone[0], phone[1]};
         int w = reqW, h = reqH;
         if (w <= 0 || h <= 0) return null;
         return offstageAlign16 ? new int[]{w & ~15, h & ~15} : new int[]{w & ~1, h & ~1};
+    }
+
+    /**
+     * "Phone size" apps: some apps size themselves from the phone's own display, not the screen they are on. MEASURED
+     * 2026-11-29: Best Buy on a 180 dpi Offstage screen drew everything at 180/420 of its size (the phone is 420 dpi) in the
+     * top-left corner. For packages listed in PHONE_SIZE_FILE (one per line), the Offstage screen takes the phone's exact
+     * size and density, so the app sees a screen identical to the phone's; GBOS letterboxes it into the window. The
+     * stream is then phone-shaped, so GBOS sends clicks in phone pixels, 1:1 here.
+     * Returns {w, h, dpi} when the app on the Offstage display is listed, else null. Re-checked at most once a second.
+     */
+    private static final String PHONE_SIZE_FILE = "/data/local/tmp/gb-offstage-phonesize";
+    private static long phoneSizeCheckedAt, phoneSizeFileMtime = -1;
+    private static java.util.Set<String> phoneSizeApps = new java.util.HashSet<>();
+    private static int[] phoneSizeCached;
+
+    private static synchronized int[] phoneSizeFor() {
+        long now = System.currentTimeMillis();
+        if (now - phoneSizeCheckedAt < 1000) return phoneSizeCached;
+        phoneSizeCheckedAt = now;
+        java.io.File f = new java.io.File(PHONE_SIZE_FILE);
+        if (!f.exists()) {   // first run on this phone: start the list with the apps known to need it
+            try (java.io.FileWriter w = new java.io.FileWriter(f)) {
+                w.write("# Apps that size themselves from the phone's own display: Offstage gives them the phone's exact size\n"
+                        + "# and density. One package per line; re-read automatically.\n"
+                        + "com.bestbuy.android\n");
+            } catch (Throwable ignored) {
+            }
+        }
+        long m = f.exists() ? f.lastModified() : 0;
+        if (m != phoneSizeFileMtime) {
+            phoneSizeFileMtime = m;
+            java.util.Set<String> set = new java.util.HashSet<>();
+            if (m != 0) {
+                try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f))) {
+                    for (String l; (l = r.readLine()) != null; ) {
+                        l = l.split("#", 2)[0].trim();
+                        if (!l.isEmpty()) set.add(l);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            phoneSizeApps = set;
+        }
+        int id = VirtualScreen.id();
+        String top = id >= 0 && !phoneSizeApps.isEmpty() ? Main.topPackageOnDisplay(id) : null;
+        phoneSizeCached = top != null && phoneSizeApps.contains(top) ? phoneDisplay() : null;
+        return phoneSizeCached;
+    }
+
+    /** The phone's own display: {width, height, dpi} in portrait. */
+    private static int[] phoneDisplay() {
+        try {
+            Class<?> g = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            Object dmg = g.getMethod("getInstance").invoke(null);
+            Object di = g.getMethod("getDisplayInfo", int.class).invoke(dmg, 0);
+            int lw = di.getClass().getField("logicalWidth").getInt(di);
+            int lh = di.getClass().getField("logicalHeight").getInt(di);
+            int dpi = di.getClass().getField("logicalDensityDpi").getInt(di);
+            return new int[]{Math.min(lw, lh), Math.max(lw, lh), dpi};
+        } catch (Throwable t) {
+            return null;
+        }
     }
     private static volatile boolean offstageAlign16;
 
@@ -262,11 +368,13 @@ final class ShellCast {
             vscreenWanted = vscreen && new java.io.File(WANT_FILE).exists();
             // Offstage: the phone unlocked during the session opens it. If the app the user just unlocked into is on the
             // phone's screen (launched there through the mirror + PIN prompt), move it to the virtual screen.
-            if (enabled && vscreen && !vscreenUnlocked && PanelPower.isInteractive() && !keyguardLocked()) {
+            // Granted only while a cast window is open: unlocking the phone in hand hours earlier must not open a later
+            // Offstage window without the PIN (a session ends whenever the phone locks with no window open, below).
+            if (window && vscreen && !vscreenUnlocked && PanelPower.isInteractive() && !keyguardLocked()) {
                 vscreenUnlocked = true;
                 System.out.println("VSCREEN session unlocked: switching the stream to the virtual screen");
                 closeQuiet(videoSock);
-                if (window && vscreenWanted) {
+                if (vscreenWanted) {
                     final String fg = Main.foregroundOnPhone();
                     new Thread(new Runnable() {
                         public void run() {
@@ -379,10 +487,13 @@ final class ShellCast {
         return windowManager;
     }
 
+    private static Method isKeyguardLocked;
+
     static boolean keyguardLocked() {
         try {
             Object w = windowManager();
-            return (Boolean) w.getClass().getMethod("isKeyguardLocked").invoke(w);
+            if (isKeyguardLocked == null) isKeyguardLocked = w.getClass().getMethod("isKeyguardLocked");
+            return (Boolean) isKeyguardLocked.invoke(w);
         } catch (Throwable t) {
             return false;
         }
@@ -516,11 +627,17 @@ final class ShellCast {
     private static MediaFormat buildVideoFormat(int w, int h, boolean highProfile) {
         MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
         fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-        fmt.setInteger(MediaFormat.KEY_BIT_RATE, BITRATE);
+        // ~0.2 bits per pixel per frame, 2-12 Mbps: a small window doesn't need 12 Mbps, and the excess only adds Wi-Fi
+        // latency; a maximized Offstage window still gets close to the old fixed rate.
+        fmt.setInteger(MediaFormat.KEY_BIT_RATE, (int) Math.max(2_000_000L, Math.min(BITRATE, (long) w * h * FPS / 5)));
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, FPS);
         fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, IFRAME_SECONDS);
         fmt.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
         fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
+        // Low latency: ask for frames out as soon as they're encoded, and no B-frames (which hold frames back to
+        // reorder them). Hints: an encoder that doesn't know them ignores them.
+        fmt.setInteger(MediaFormat.KEY_LATENCY, 1);
+        fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
         // A surface encoder only emits a frame when the screen changes. MEASURED 2026-11-28: a cast window opened on a
         // still home screen (panel dark for privacy) got no bytes at all, so the new decoder never saw a keyframe and
         // stayed black until a swipe changed the screen. Repeating the last frame keeps a still screen streaming
@@ -542,12 +659,21 @@ final class ShellCast {
     }
 
     private static void videoLoop() {
+        boolean idleLogged = false;
         while (enabled) {
             String host = hostIp;
             if (host == null || host.isEmpty()) {
                 sleepMs(1000);
                 continue;
             }
+            if (videoIdle()) {
+                if (!idleLogged) { System.out.println("SHELL_VIDEO idle: no cast window on the laptop"); idleLogged = true; }
+                closeQuiet(resizeSock);
+                resizeSock = null;
+                sleepMs(200);
+                continue;
+            }
+            idleLogged = false;
             Socket s = null;
             MediaCodec codec = null;
             Surface inputSurface = null;
@@ -586,7 +712,7 @@ final class ShellCast {
                 final boolean vsMode = vscreenActive();
                 final int[] osz = vsMode ? offstageSize() : null;
                 if (osz != null) { capW = osz[0]; capH = osz[1]; }
-                final int dpi = (vsMode && osz != null) ? reqDpi : vscreenDpi(capW);
+                final int dpi = (vsMode && osz != null) ? offstageDpi() : vscreenDpi(capW);
                 activeSize = capW + "x" + capH;
 
                 codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
@@ -621,11 +747,13 @@ final class ShellCast {
 
                 MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
                 byte[] csd = null;
+                byte[] frameBuf = new byte[256 * 1024];   // reused for every frame (grows if a frame is bigger)
                 long lastOutMs = System.currentTimeMillis();
+                boolean sleptDuringSilence = false;
                 while (enabled && !s.isClosed()) {
                     int idx;
                     try {
-                        idx = codec.dequeueOutputBuffer(info, 10000);
+                        idx = codec.dequeueOutputBuffer(info, 50_000);   // returns at once when a frame is ready
                     } catch (IllegalStateException e) {
                         break;
                     }
@@ -634,12 +762,16 @@ final class ShellCast {
                         lastModeCheckMs = nowMs;
                         // The cast window was resized: rebuild at its new shape once it has settled.
                         int[] want = vsMode ? offstageSize() : null;
-                        if (want != null && (want[0] != capW || want[1] != capH || reqDpi != dpi)
+                        if (want != null && (want[0] != capW || want[1] != capH || offstageDpi() != dpi)
                                 && nowMs - reqAt >= 250) {
                             System.out.println("SHELL_VIDEO Offstage window now " + want[0] + "x" + want[1]
-                                    + "@" + reqDpi + "dpi: resizing");
+                                    + "@" + offstageDpi() + "dpi: resizing");
                             quickRestart = true;
                             keepSocket = true;
+                            break;
+                        }
+                        if (videoIdle()) {
+                            System.out.println("SHELL_VIDEO no cast window for " + IDLE_AFTER_MS / 1000 + " s: pausing");
                             break;
                         }
                         if (vscreenActive() != vsMode) {
@@ -661,24 +793,20 @@ final class ShellCast {
                     }
                     if (idx >= 0) {
                         lastOutMs = System.currentTimeMillis();
-                        // A stream that has kept flowing for a minute since the last rebuild: back to a fresh budget.
-                        if (stallBackoffMs > 0 && lastOutMs - lastStallRebuildMs > 60_000) stallBackoffMs = 0;
+                        sleptDuringSilence = false;
                     } else if (System.currentTimeMillis() - lastOutMs > STALL_MS) {
-                        // MEASURED 2026-11-28: the phone dozed (always-on display) and then woke to the lock screen;
-                        // the encoder never produced another byte, so the cast window sat on a 90-minute-old frame
-                        // with the socket still open. With frame repeat on, a healthy encoder emits ~10 frames a second,
-                        // so silence means it is wedged. Rebuild (fresh encoder + capture + keyframe) once the phone is
-                        // awake; while it sleeps there is nothing to show, so just keep waiting.
-                        // Back off when silence comes straight back after a rebuild. MEASURED 2026-11-28: a locked
-                        // phone with its panel dark went silent every few seconds, and rebuilding each time just
-                        // looped (a new stream every ~5 s). A genuine wedge is cured by the first rebuild.
-                        long sinceLast = System.currentTimeMillis() - lastStallRebuildMs;
-                        if (PanelPower.isInteractive() && sinceLast > stallBackoffMs) {
-                            System.out.println("SHELL_VIDEO encoder stalled " + (System.currentTimeMillis() - lastOutMs)
-                                    + " ms with the phone awake; rebuilding (next rebuild no sooner than "
-                                    + Math.min(Math.max(stallBackoffMs * 2, 15_000), 120_000) / 1000 + " s)");
-                            stallBackoffMs = Math.min(Math.max(stallBackoffMs * 2, 15_000), 120_000);
-                            lastStallRebuildMs = System.currentTimeMillis();
+                        // Silence is normal for a still screen. It means a wedged encoder only after the phone slept
+                        // and woke in the meantime - MEASURED 2026-11-28: after a doze to the always-on display the
+                        // encoder never produced another byte and the window sat on a 90-minute-old frame. Rebuild
+                        // then (keeping the connection, as for a resize). Rebuilding on plain silence made still apps
+                        // reconnect every few seconds (a visible blip each time).
+                        if (!PanelPower.isInteractive()) {
+                            sleptDuringSilence = true;
+                        } else if (sleptDuringSilence) {
+                            System.out.println("SHELL_VIDEO no frames since the phone woke: rebuilding the encoder");
+                            sleptDuringSilence = false;
+                            quickRestart = true;
+                            keepSocket = true;
                             break;
                         }
                         lastOutMs = System.currentTimeMillis() - STALL_MS + 1000;   // re-check in ~1 s
@@ -698,12 +826,15 @@ final class ShellCast {
                                 if (buf != null) {
                                     buf.position(info.offset);
                                     buf.limit(info.offset + info.size);
-                                    byte[] data = new byte[info.size];
-                                    buf.get(data);
-                                    byte[] nal = isAnnexB(data) ? data : avccToAnnexB(data);
+                                    if (frameBuf.length < info.size) frameBuf = new byte[info.size + (info.size >> 2)];
+                                    buf.get(frameBuf, 0, info.size);
                                     boolean key = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
-                                    byte[] frame = key ? concat(csd, nal) : nal;
-                                    out.write(frame);
+                                    if (key && csd != null) out.write(csd);
+                                    if (isAnnexB(frameBuf)) {
+                                        out.write(frameBuf, 0, info.size);   // the usual case: no copy
+                                    } else {
+                                        out.write(avccToAnnexB(java.util.Arrays.copyOf(frameBuf, info.size)));
+                                    }
                                     out.flush();
                                 }
                             }
@@ -844,20 +975,28 @@ final class ShellCast {
         Thread t = new Thread(new Runnable() {
             public void run() {
                 byte[] one = new byte[1];
+                long lastBeat = 0;   // the laptop's audio relay sends a heartbeat byte every second (newer hosts)
+                boolean lost = false;
                 while (!s.isClosed()) {
                     try {
                         if (in.read(one) < 0) break;
+                        lastBeat = System.currentTimeMillis();
                     } catch (java.net.SocketTimeoutException timeout) {
-                        // soTimeout (1.5 s) just bounds the wait; keep listening
+                        // 3 s without a heartbeat (once they've started): the laptop slept or left the network.
+                        // TCP alone would take minutes to notice, with the panel dark and the phone kept awake.
+                        if (lastBeat > 0 && System.currentTimeMillis() - lastBeat > 3000) { lost = true; break; }
                     } catch (IOException e) {
                         break;
                     }
                 }
                 if (audioSock == s) {
                     audioLinked = false;
-                    System.out.println("SHELL_AUDIO laptop closed the link (cast window closed)");
+                    System.out.println(lost ? "SHELL_AUDIO laptop went silent (no heartbeat for 3 s): window treated as closed"
+                            : "SHELL_AUDIO laptop closed the link (cast window closed)");
                 }
                 closeQuiet(s);
+                // A silent laptop also stops reading video: drop that connection too rather than block writing to it.
+                if (lost) closeQuiet(videoSock);
             }
         }, "gb-shell-audio-close");
         t.setDaemon(true);
@@ -888,15 +1027,35 @@ final class ShellCast {
                 out.flush();
 
                 InputStream in = s.getInputStream();
-                byte[] ack = new byte[3];
-                int got = 0;
-                while (got < 3) {
-                    int n = in.read(ack, got, 3 - got);
-                    if (n < 0) break;
-                    got += n;
+                // The laptop answers "OK\n" when a cast window is open. With none, a current host holds the connection
+                // and sends "." every 2 s until one opens (then "OK"); an older host just closes it. Either way it is
+                // up with no window, which lets the video idle (noWindowSince).
+                final String okSeq = "OK\n";
+                int matched = 0;
+                long lastLife = System.currentTimeMillis();
+                while (enabled && matched < 3) {
+                    int b;
+                    try {
+                        b = in.read();
+                    } catch (java.net.SocketTimeoutException te) {
+                        if (System.currentTimeMillis() - lastLife > 6000) break;   // laptop silent: reconnect
+                        continue;
+                    }
+                    if (b < 0) {                     // closed without "OK" (older host): no window open
+                        if (noWindowSince == 0) noWindowSince = System.currentTimeMillis();
+                        break;
+                    }
+                    lastLife = System.currentTimeMillis();
+                    if (b == '.') {
+                        if (noWindowSince == 0) noWindowSince = lastLife;
+                        matched = 0;
+                        continue;
+                    }
+                    matched = (b == okSeq.charAt(matched)) ? matched + 1 : (b == 'O' ? 1 : 0);
                 }
-                if (got == 3 && ack[0] == 'O' && ack[1] == 'K' && ack[2] == '\n') {
+                if (matched == 3) {
                     ok = true;
+                    noWindowSince = 0;
                     rec = createRemoteSubmixRecord();
                     rec.startRecording();
                     audioLinked = true;
@@ -916,6 +1075,7 @@ final class ShellCast {
                 }
             } catch (Throwable t) {
                 if (ok && enabled) System.out.println("SHELL_AUDIO stream ended: " + t.getMessage());
+                if (!ok) noWindowSince = 0;   // laptop unreachable or silent: can't tell, so keep video running
             } finally {
                 audioLinked = false;
                 audioSock = null;
@@ -925,7 +1085,7 @@ final class ShellCast {
                 }
                 closeQuiet(s);
             }
-            sleepMs(ok ? 800 : 1200);
+            sleepMs(ok ? 800 : 500);   // 500 ms: a newly opened window is noticed (and video resumes) quickly
         }
     }
 

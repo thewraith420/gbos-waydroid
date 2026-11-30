@@ -1,0 +1,13 @@
+[Unit]
+Description=GBOS phone bridge: the phone's notifications as GNOME notifications, synced both ways (:8093)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 @PHONEHUB@/gb-phone-bridge.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

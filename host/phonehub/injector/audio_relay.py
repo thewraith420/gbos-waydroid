@@ -58,6 +58,7 @@ def drop_current(why):
 def set_windows(n, why):
     was = windows["n"]
     windows["n"] = max(0, n)
+    publish_windows()
     if (was > 0) != (windows["n"] > 0):
         log(f"cast window {'OPEN' if windows['n'] else 'CLOSED'} ({why})")
         if not windows["n"]:
@@ -86,7 +87,9 @@ def reconcile_windows():
     after a run of App Cast session restarts the logcat event stream went silent without ending; the count stayed
     at 'open' for half an hour, the phone kept its panel dark after the cast window closed, and its audio link up."""
     while True:
-        time.sleep(4)
+        # Every 4 s while a window is believed open (a missed close keeps the phone's panel dark), every 20 s otherwise
+        # (a missed open only delays audio): each recount is an adb + dumpsys round trip.
+        time.sleep(4 if windows["n"] > 0 else 20)
         n = count_windows()
         if n is not None and (n > 0) != (windows["n"] > 0):
             set_windows(n, "recount")
@@ -141,6 +144,45 @@ def read_header(conn):
     return buf.decode("ascii", "replace").strip()
 
 
+def wait_for_window(conn):
+    """No cast window yet: hold this connection and answer "OK" the moment one opens, sending "." every 2 s meanwhile so
+    the phone knows the laptop is alive. The phone used to reconnect every 500 ms to ask again (~120 connections a
+    minute, around the clock, while idle). An older phone helper reads the dots as a refusal and reconnects as before."""
+    last = 0.0
+    while windows["n"] <= 0:
+        now = time.time()
+        if now - last >= 2:
+            last = now
+            try:
+                conn.sendall(b".")
+            except OSError:
+                return False
+        time.sleep(0.25)
+    return True
+
+
+def heartbeat(conn):
+    while True:
+        time.sleep(1.0)
+        try:
+            conn.sendall(b"\x00")
+        except OSError:
+            return
+
+
+def publish_windows():
+    """Write the cast-window count to a run file: gb_continuity reads it instead of asking the container over adb
+    every 2 s."""
+    try:
+        path = gbos_env.run_path("gb-appcast-windows")
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(f"{windows['n']}\n")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 def serve(conn, addr):
     ip = addr[0]
     proc = None
@@ -157,8 +199,8 @@ def serve(conn, addr):
         if not (8000 <= rate <= 192000 and 1 <= channels <= 8):
             log(f"refused {ip}: odd format {rate} Hz x{channels}")
             return
-        if windows["n"] <= 0:
-            return                      # no cast window: close silently (no "OK"), the phone keeps its own sound
+        if windows["n"] <= 0 and not wait_for_window(conn):
+            return                      # the phone hung up while there was no cast window
         proc = subprocess.Popen(
             ["pw-cat", "--playback", "--raw", "--format", "s16", "--rate", str(rate),
              "--channels", str(channels), "--latency", f"{LATENCY_MS}ms",
@@ -175,6 +217,10 @@ def serve(conn, addr):
                 except Exception:
                     pass
         conn.sendall(b"OK\n")            # the phone mutes its own speaker only after this
+        # Heartbeat: one byte a second for as long as this window's link lives. If the laptop sleeps or drops off the
+        # network the phone stops hearing it and, within ~3 s, treats the window as closed (panel back on, re-lock,
+        # video paused) instead of waiting minutes for TCP to give up.
+        threading.Thread(target=heartbeat, args=(conn,), daemon=True).start()
         log(f"{ip} connected: {rate} Hz x{channels} -> pw-cat (latency {LATENCY_MS} ms, delay {DELAY_MS} ms)")
         if DELAY_MS:
             proc.stdin.write(b"\0" * (rate * channels * 2 * DELAY_MS // 1000))

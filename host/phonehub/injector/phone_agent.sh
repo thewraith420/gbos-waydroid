@@ -203,7 +203,7 @@ start_touch() {
 }
 
 # Offstage (on unless turned off for troubleshooting): ask the cast helper to stream its virtual display (want file) and print that display's id once it
-# exists (up to ~3 s). Fails (prints nothing) when the setting is off or the session isn't unlocked yet.
+# exists (up to ~6 s: the helper may first resume its video from idle). Fails (prints nothing) when the setting is off or the session isn't unlocked yet.
 # "-d <id>" while an Offstage app is showing (taps and swipes are for it, not the phone's screen), else nothing.
 offstage_d() {
   [ -f /data/local/tmp/gb-vscreen-want ] || return 0
@@ -227,7 +227,7 @@ vscreen_display() {
   [ -f /data/local/tmp/gb-vscreen-off ] && return 1
   : > /data/local/tmp/gb-vscreen-want
   n=0
-  while [ "$n" -lt 30 ]; do
+  while [ "$n" -lt 60 ]; do
     d=$(cat /data/local/tmp/gb-vscreen-display 2>/dev/null)
     case "$d" in ''|*[!0-9]*) ;; *) echo "$d"; return 0 ;; esac
     sleep 0.1

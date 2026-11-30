@@ -102,9 +102,25 @@ is_connected() {
   # Matching the whole package block also hits the phone notifications this app mirrors, which carry their own
   # titles/texts (e.g. "Connected to: …"), so a loose match can read "Connected" while the link is down — or
   # miss it while the link is up, which makes the keeper kick a healthy session and freeze it under jdb.
+  local st=disconnected
   A shell "dumpsys notification --noredact" 2>/dev/null \
     | grep -A 30 "pkg=$APP .*id=1 tag=null" \
-    | grep -q "android.title=String (Connected)"
+    | grep -q "android.title=String (Connected)" && st=connected
+  # Shared with the link daemon and the App Cast session, which used to run this same heavy dumpsys on their own
+  # timers (the daemon every 5 s for the GNOME extension): they read this file while it's fresh.
+  printf '%s %s\n' "$st" "$(date +%s)" > "$GB_RUN/gb-cds-state.tmp" 2>/dev/null \
+    && mv -f "$GB_RUN/gb-cds-state.tmp" "$GB_RUN/gb-cds-state" 2>/dev/null
+  [ "$st" = connected ]
+}
+
+# The phone answers on the LAN: its cast helper port, else ping. Errs on "nearby" when the address is unknown, so a
+# missing state file can never stop the keeper from repairing.
+phone_nearby() {
+  local ip
+  ip=$(cat "${GB_STATE:-$HOME/.cache/gbos}/phone-ip" 2>/dev/null)
+  [ -n "$ip" ] || return 0
+  timeout 2 bash -c "exec 3<>/dev/tcp/$ip/8110" 2>/dev/null && return 0
+  ping -c 1 -W 2 "$ip" >/dev/null 2>&1
 }
 
 is_app_running() {
@@ -352,8 +368,19 @@ kick_native() {
   A shell "am start-foreground-service --user 10 -n $SVC" >/dev/null 2>&1 || true
 }
 
+# GBOS is up and booted (adb answers and boot completed): "not connected" means something only then.
+container_up() {
+  [ "$(A shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]
+}
+
 kick_auto() {
   local retry_on_miss=${1:-0}
+  # Never kick a GBOS that is shutting down or still booting. MEASURED 2026-11-29 16:24-16:26: GBOS was restarting, the
+  # link read "not connected", the keeper chose the legacy jdb kick (the lid state can't be read then) and refreshed Play
+  # services; the refresh outlasted the reboot, the link came back by itself at 16:25:35, and the kick still ran at 16:26:04.
+  # The forced reconnect made Cross-Device create a new CDM association, and system_server crashed on Android's
+  # association-broadcast race (ConcurrentModificationException in DevicePresenceProcessor): framework restart, PIN again.
+  container_up || return 0
   if base_lid_open; then
     kick_native || true
     return 0
@@ -362,7 +389,14 @@ kick_auto() {
   if [ "$retry_on_miss" = 1 ] && [ "$KICK_SEEN" = 0 ] && ! is_connected; then
     log "Gate was forced 0 times: refreshing Play services and kicking again straight away."
     refresh_gms force
-    kick_gate || true
+    # The refresh takes a minute or more and GBOS may have restarted meanwhile: look again before kicking, and choose the
+    # kick for the state GBOS is in now.
+    container_up || return 0
+    if is_connected; then
+      log "Link came back during the Play services refresh; no second kick."
+      return 0
+    fi
+    if base_lid_open; then kick_native || true; else kick_gate || true; fi
   fi
 }
 
@@ -432,6 +466,7 @@ while true; do
 
   if [ -e "$APPCAST_LOCK" ]; then
     if is_connected; then
+      PHONE_AWAY_LOGGED=0     # log the next time the phone leaves, not only the first
       discovery_backoff=120
       ensure_radio
       sleep 15
@@ -447,6 +482,15 @@ while true; do
       continue
     fi
 
+    # Phone out of reach (taken away, other network): CDS dropping is correct, and repairing just restarts Play
+    # services every ~45 s for nothing (MEASURED 2026-11-29: 3 restarts in 7 min with the Pixel elsewhere).
+    if ! phone_nearby; then
+      [ "$PHONE_AWAY_LOGGED" = 1 ] || log "Cross-Device link is DOWN and the phone is not reachable on the LAN — waiting for it to come back (no repair)."
+      PHONE_AWAY_LOGGED=1
+      sleep 60
+      continue
+    fi
+    PHONE_AWAY_LOGGED=0
     log "AppCast session active and Cross-Device link is DOWN — repairing in place (cast preserved)."
     repair_cast_mode || true
     sleep 15
@@ -454,12 +498,22 @@ while true; do
   fi
 
   if is_connected; then
+    PHONE_AWAY_LOGGED=0
     # Steady state: connected and healthy, do not interfere! (Still check the radio, cheaply, so a stack that dies
     # later is noticed before the link does.)
     ensure_radio
     sleep 15
     continue
   fi
+
+  # No link and the phone out of reach: nothing to kick or refresh (see phone_nearby).
+  if ! phone_nearby; then
+    [ "$PHONE_AWAY_LOGGED" = 1 ] || log "Cross-Device link is DOWN and the phone is not reachable on the LAN — waiting for it to come back (no repair)."
+    PHONE_AWAY_LOGGED=1
+    sleep 60
+    continue
+  fi
+  PHONE_AWAY_LOGGED=0
 
   # No link: make sure there is a radio before kicking the discovery gate.
   ensure_radio

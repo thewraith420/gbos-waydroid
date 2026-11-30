@@ -120,7 +120,7 @@ service surfaceflinger /system/bin/sh /system/bin/gb-surfaceflinger.sh
     group graphics drmrpc readproc
     capabilities SYS_NICE
     onrestart restart --only-if-running zygote
-    onrestart restart --only-if-running gb-waydroidplatform
+    onrestart restart --only-if-running gb-helpers
     task_profiles HighPerformance
 
 # Wrap Waydroid's hwcomposer so libgb-hwc-waydroid.so guards create_dmabuf_wl_buffer against invalid/closed
@@ -250,16 +250,19 @@ service gb-audiofix /system/bin/sh /system/bin/gb-audiofix.sh
 on property:sys.boot_completed=1
     start gb-audiofix
 
-# gb-waydroidplatform: standalone `waydroidplatform` (`lineageos.waydroid.IPlatform`) + `IUserMonitor` notifier
-# for user 10 so stock host `waydroid` CLI commands and app drawer `.desktop` shortcuts work natively.
-service gb-waydroidplatform /system/bin/sh /system/bin/gb-waydroidplatform.sh
+# gb-helpers: three small Java helpers in one process (one ART VM instead of three, ~70 MB less memory), see
+# /system/bin/gb-helpers.sh: standalone `waydroidplatform` (`lineageos.waydroid.IPlatform`) + `IUserMonitor` notifier for
+# user 10 (stock host `waydroid` CLI commands and app drawer `.desktop` shortcuts), the Continue On bridge (a
+# CompanionDeviceManager RawTransport to the host's 192.168.240.1:8095, so Android 17's taskbar "Continue on" pill shows
+# the phone's live foreground app), and the eth1 network hold for gb-lan. Replaces gb-waydroidplatform and gb-continuity.
+service gb-helpers /system/bin/sh /system/bin/gb-helpers.sh
     class main
     user root
-    group root system
+    group root system inet
     disabled
 
 on property:sys.boot_completed=1
-    start gb-waydroidplatform
+    start gb-helpers
 
 # gb-lan: container half of the LAN presence (host daemon gb-lan.py creates an ipvlan NIC eth1 on the host's LAN). Applies the static IP
 # the host chose to Android's Ethernet manager before eth1 exists. Idle (just polls) when the host daemon is not installed.
@@ -419,17 +422,6 @@ service gb-fridaserver /system/bin/sh /system/bin/gb-fridaserver.sh
 on property:sys.boot_completed=1
     start gb-fridaserver
 
-# gb-continuity: attaches a CompanionDeviceManager RawTransport to the host continuity bridge
-# (192.168.240.1:8095) so Android 17's native taskbar "Continue on" pill shows the phone's
-# live foreground app and hands off natively or via App Cast.
-service gb-continuity /system/bin/sh /system/bin/gb-continuity.sh
-    class main
-    user root
-    group root inet
-    disabled
-
-on property:sys.boot_completed=1
-    start gb-continuity
 
 # Googlebook Sign-In Unlock Daemon: automatically dismisses MinuteMaid "Checking info..."
 # loading overlay by invoking window.mm.showView() over DevTools unix socket.

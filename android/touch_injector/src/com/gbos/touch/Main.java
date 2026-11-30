@@ -182,7 +182,18 @@ public class Main {
                 ShellCast.updateHost(s.getInetAddress().getHostAddress());
                 String v = p[1];
                 try {
-                    if (v.equals("ping")) { out.write("pong v13 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize\n".getBytes()); out.flush(); }
+                    if (v.equals("ping")) { out.write("pong v15 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize\n".getBytes()); out.flush(); }
+                    else if (v.equals("agentport")) {
+                        // The gesture agent's current port (it falls back to 8100+ when 8099 is still in TIME_WAIT
+                        // after a restart); the laptop relay asks when its connection to the agent is refused.
+                        String ap = "none";
+                        try (java.io.BufferedReader r = new java.io.BufferedReader(
+                                new java.io.FileReader("/data/local/tmp/gb-agent-input.port"))) {
+                            String l = r.readLine();
+                            if (l != null && l.trim().matches("[0-9]{2,5}")) ap = l.trim();
+                        } catch (Throwable ignored) {}
+                        out.write(("agentport " + ap + "\n").getBytes()); out.flush();
+                    }
                     else if (v.equals("fg")) { out.write(("fg " + queryForegroundPackage() + "\n").getBytes()); out.flush(); }
                     else if (v.equals("cast")) {
                         String sub = p.length >= 3 ? p[2] : "status";
@@ -192,6 +203,8 @@ public class Main {
                             ShellCast.stop();
                         } else if ("privacy".equals(sub) && p.length >= 4) {
                             ShellCast.setPrivacy("on".equals(p[3]));
+                        } else if ("zoom".equals(sub) && p.length >= 4) {
+                            try { ShellCast.setZoom(Float.parseFloat(p[3])); } catch (NumberFormatException ignored) {}
                         } else if ("size".equals(sub) && p.length >= 6) {
                             ShellCast.setOffstageSize(Integer.parseInt(p[3]), Integer.parseInt(p[4]), Integer.parseInt(p[5]));
                         } else if ("vscreen".equals(sub) && p.length >= 4) {
@@ -478,16 +491,21 @@ public class Main {
      */
     /** Foreground app the cast is showing: the virtual screen's top app while Offstage, else the phone's. */
     private static String queryForegroundPackage() {
-        int d = ShellCast.inputDisplayId();
+        // The Offstage display's app only while a cast window shows it. With no window, Continue On needs the
+        // phone's own foreground app - MEASURED 2026-11-29: Offstage stays "active" after its window closes (until
+        // Open/Home), so fg reported the empty virtual screen ("none") and Chrome opened on the phone never surfaced.
+        int d = ShellCast.windowOpen() ? ShellCast.inputDisplayId() : -1;
         if (d >= 0) {
+            // No app left on the Offstage display (e.g. it was reopened on the phone, which moves its task back): the
+            // laptop closes the now-blank cast window when it sees this.
             String pkg = topPackageOnDisplay(d);
-            return pkg != null ? pkg : "none";
+            return pkg != null ? pkg : "offstage-empty";
         }
         return foregroundOnPhone();
     }
 
     /** Top visible app on a display, via IActivityTaskManager.getAllRootTaskInfosOnDisplay (hidden). */
-    private static String topPackageOnDisplay(int displayId) {
+    static String topPackageOnDisplay(int displayId) {
         try {
             Object ab = Class.forName("android.os.ServiceManager").getMethod("getService", String.class)
                     .invoke(null, "activity_task");

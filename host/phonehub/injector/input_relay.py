@@ -86,7 +86,43 @@ def phone_send(line):
                 except Exception:
                     pass
             time.sleep(0.1)
+    # Refused every time: the agent may have restarted on another port (8099 lingers in TIME_WAIT after a restart,
+    # so it falls back to 8100+). Ask the touch helper where it is now and retry there once.
+    if isinstance(err, ConnectionRefusedError) and _rediscover_agent():
+        try:
+            with socket.create_connection(PHONE[:2], timeout=2) as s:
+                s.sendall((PHONE[2] + " " + line + "\n").encode())
+            return
+        except OSError as e:
+            err = e
     print("phone input err:", err, flush=True)
+
+
+def _rediscover_agent():
+    """Point PHONE at the gesture agent's current port, as reported by the touch helper ("agentport")."""
+    global PHONE
+    if TOUCH is None:
+        return False
+    try:
+        with socket.create_connection(TOUCH[:2], timeout=1.5) as s:
+            s.settimeout(1.5)
+            s.sendall(f"{TOUCH[2]} agentport\n".encode())
+            data = b""
+            while b"\n" not in data:
+                chunk = s.recv(64)
+                if not chunk:
+                    break
+                data += chunk
+        parts = data.decode("utf-8", "replace").split()
+        if len(parts) >= 2 and parts[0] == "agentport" and parts[1].isdigit():
+            port = int(parts[1])
+            if port != PHONE[1]:
+                print(f"gesture agent moved: port {PHONE[1]} -> {port}", flush=True)
+                PHONE = (PHONE[0], port, PHONE[2])
+                return True
+    except OSError:
+        pass
+    return False
 
 _tlock = threading.Lock()
 _tsock = None
@@ -385,11 +421,16 @@ def handle_winsize(p):
         touch_send(f"cast size {w} {h} {gbos_density()}")
 
 
+# Requests that aren't live input. They pass even while the cast reads as off: the phone's video idles when no window is
+# open, so a newly opened window's launch / Open / notification request arrives before the stream resumes.
+_ALWAYS = ("launch", "opennotif", "key", "swipehome")
+
+
 def handle(line):
     if line.startswith("winsize "):
         handle_winsize(line.split())
         return
-    if not cast_active():
+    if not cast_active() and line.split(" ", 1)[0] not in _ALWAYS:
         return
     p = line.split()
     if not p: return
@@ -462,6 +503,9 @@ while True:
                 line = line_b.decode("utf-8", "replace").strip()
                 if line.startswith("winsize "):
                     handle_winsize(line.split())
+                    continue
+                if not cast_active() and line.split(" ", 1)[0] in _ALWAYS:
+                    handle(line)
                     continue
                 if not cast_active():
                     touch_batch.clear()

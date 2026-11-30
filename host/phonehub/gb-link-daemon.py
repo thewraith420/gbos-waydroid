@@ -8,6 +8,7 @@ import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "lib"))
 import gbos_env  # noqa: E402  shared runtime config: private run dir, container/LAN discovery
 import gb_continuity  # noqa: E402  Android 17 Task Continuity ("Continue on") bridge
+import base64
 import json
 import os
 import re
@@ -25,15 +26,30 @@ RECONNECT_SCRIPT = Path(__file__).resolve().parent / "gb-reconnect.sh"
 _continuity = None
 
 
+def _cached_cds_state(max_age=20):
+    """'connected'/'disconnected' from the keeper's gb-cds-state file if it is fresh, else None."""
+    try:
+        st, ts = open(gbos_env.run_path("gb-cds-state")).read().split()
+        if time.time() - int(ts) <= max_age and st in ("connected", "disconnected"):
+            return st
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def get_status():
     status = {"cds": "disconnected", "phone": "none", "appcast": "inactive", "cast": "off"}
-    # Check CDS
+    # Check CDS: the keeper publishes the state it checks every 15 s (gb-cds-state); ask the container only when that
+    # is stale. This ran a full `dumpsys notification` every 5 s for the GNOME extension.
+    cached = _cached_cds_state()
+    if cached is not None:
+        status["cds"] = cached
     try:
-        r = subprocess.run(
+        r = None if cached is not None else subprocess.run(
             ["adb", "-s", gbos_env.container(), "shell", "dumpsys notification --noredact"],
             capture_output=True, text=True, timeout=3
         )
-        lines = r.stdout.splitlines()
+        lines = r.stdout.splitlines() if r is not None else []
         for i, line in enumerate(lines):
             if "pkg=com.google.ambient.streaming" in line and "id=1 tag=null" in line:
                 for sub in lines[i + 1 : i + 45]:
@@ -68,6 +84,14 @@ def get_status():
     except Exception:
         pass
 
+    # No live stream doesn't mean casting is off: the phone pauses its video while no cast window is open. Ask its
+    # cast helper whether casting is enabled (it answers "cast enabled=true video=off ..." while idling).
+    if not cast_active and _phone_cast_enabled(status["phone"]):
+        cast_active = True
+        status["cast"] = "on"
+        status["appcast"] = "idle"
+        return status
+
     # Check AppCast session (only treat session log as live while phone cast is on)
     if not cast_active:
         status["appcast"] = "off"
@@ -87,6 +111,44 @@ def get_status():
             pass
 
     return status
+
+
+_cast_cache = {"t": 0.0, "v": False}
+
+
+def _phone_cast_enabled(phone_ip):
+    """True if the phone's cast helper reports casting enabled. Cached 15 s: the GNOME extension asks every 5 s, and with
+    the phone away each ask waited out a 1 s connect timeout."""
+    now = time.time()
+    if now - _cast_cache["t"] < 15:
+        return _cast_cache["v"]
+    _cast_cache["v"] = _phone_cast_enabled_uncached(phone_ip)
+    _cast_cache["t"] = now
+    return _cast_cache["v"]
+
+
+def _phone_cast_enabled_uncached(phone_ip):
+    try:
+        ip = phone_ip if phone_ip and phone_ip != "none" else \
+            open(os.path.join(gbos_env.STATE, "phone-ip")).read().strip()
+        token = open(os.path.join(gbos_env.STATE, "agent-token")).read().strip()
+    except Exception:
+        return False
+    if not ip or not token:
+        return False
+    try:
+        with socket.create_connection((ip, 8110), timeout=1.0) as s:
+            s.settimeout(1.0)
+            s.sendall(f"{token} cast status\n".encode())
+            data = b""
+            while b"\n" not in data:
+                chunk = s.recv(256)
+                if not chunk:
+                    break
+                data += chunk
+        return "enabled=true" in data.decode("utf-8", "replace")
+    except OSError:
+        return False
 
 
 def _run_container_shell(shell_cmd):
@@ -179,6 +241,26 @@ def handle_client(conn, addr):
             else:
                 _open_app_in_cast(arg, force_standalone=force_standalone)
                 conn.sendall((json.dumps({"status": "opened", "pkg": arg}) + "\n").encode())
+        elif verb == "OPEN_NOTIF":
+            # A phone notification clicked in GNOME (gb-phone-bridge): open it in a cast window - Offstage on the phone -
+            # through the notification's own tap action, like a tapped GBOS mirror (feed_live -> agent opennotif).
+            # arg = "<pkg> <base64 of the phone's notification key>" (keys hold '|' and other shell-hostile characters).
+            try:
+                pkg, key_b64 = arg.split(None, 1)
+                key = base64.b64decode(key_b64, validate=True).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                pkg, key = "", ""
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,256}", pkg) or not key or len(key) > 1024:
+                conn.sendall(b'{"error":"invalid_notification"}\n')
+            else:
+                _wake_and_start_ambient(
+                    "am start --user 10 -f 0x10008000 -n com.google.ambient.streaming/"
+                    ".multidevicesync.appcast.receiver.AppCastActivity"
+                    " --es deviceId b1c2d3e4-0000-4a4a-b4b4-c5c5c5c5c5c5"
+                    f" --es packageName {shlex.quote(pkg)} --es notificationKey {shlex.quote(key)} --el sessionId 12345",
+                    force_standalone=force_standalone,
+                )
+                conn.sendall((json.dumps({"status": "opened", "pkg": pkg}) + "\n").encode())
         elif verb == "CONTINUITY_STATUS":
             st = _continuity.status() if _continuity else {"transport": "disabled"}
             conn.sendall((json.dumps(st) + "\n").encode())

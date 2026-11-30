@@ -54,12 +54,7 @@ final class LockPrompt {
     }
 
     private static boolean keyguardLocked() {
-        try {
-            Object w = wm();
-            return w != null && (Boolean) w.getClass().getMethod("isKeyguardLocked").invoke(w);
-        } catch (Throwable t) {
-            return false;
-        }
+        return ShellCast.keyguardLocked();   // one cached binder lookup for both
     }
 
     /**

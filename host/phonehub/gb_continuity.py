@@ -20,6 +20,9 @@ from pathlib import Path
 
 MSG_ONEWAY_TASK_CONTINUITY = 0x43678884
 
+# The phone's cast helper answers this while an Offstage window is open but its virtual display has no app left.
+OFFSTAGE_EMPTY = "offstage-empty"
+
 IGNORED_PACKAGES = {
     "",
     "none",
@@ -257,6 +260,8 @@ class _PhoneFgClient:
             line = data.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
             if line.startswith("fg "):
                 pkg = line[3:].strip()
+                if pkg == OFFSTAGE_EMPTY:
+                    return OFFSTAGE_EMPTY
                 if pkg in IGNORED_PACKAGES:
                     return None
                 if re.fullmatch(r"[A-Za-z0-9._-]{1,256}", pkg):
@@ -321,6 +326,9 @@ class ContinuityBridge:
         self._override_pkg = None    # optional manual override for testing
         self._override_until = 0.0
         self._fg_client = _PhoneFgClient(gbos_env)
+        self._open_pkg = None        # app the open cast window is showing (closed with the window)
+        self._empty_polls = 0        # consecutive "Offstage display empty" answers
+        self._no_close = False       # window closed because its app went back to the phone: don't stop it
 
     def status(self):
         with self._lock:
@@ -447,8 +455,23 @@ class ContinuityBridge:
                 pass
             print("[gb-continuity] container transport disconnected", flush=True)
 
+    def _close_cast_window(self):
+        """Close the App Cast window in the container (each desktop window is a root task)."""
+        try:
+            self.run_container_shell(
+                "id=$(dumpsys activity activities | grep -m1 -o '#[0-9]* type=standard A=[0-9]*:[.]appCastActivity'"
+                " | cut -c2- | cut -d' ' -f1); [ -n \"$id\" ] && am stack remove $id")
+        except Exception as e:
+            print(f"[gb-continuity] closing the cast window failed: {e}", flush=True)
+
     def _is_appcast_open(self):
-        """True if an AppCastActivity window is currently open on GBOS."""
+        """True if an AppCastActivity window is currently open on GBOS. Read from the count the audio relay publishes
+        (it tracks windows anyway); asking the container over adb every 2 s was a steady idle cost."""
+        try:
+            with open(self.gbos_env.run_path("gb-appcast-windows")) as f:
+                return int(f.read().strip() or "0") > 0
+        except (OSError, ValueError):
+            pass
         try:
             r = self.run_container_shell("dumpsys window windows | grep -q AppCastActivity")
             return r.returncode == 0
@@ -472,10 +495,14 @@ class ContinuityBridge:
             if self._appcast_open and not now_open:
                 with self._lock:
                     self._handed_off_pkg = None
-                fg_now = self._fg_client.poll()
-                if fg_now is not None:
-                    self._fg_client.close_app(fg_now)
+                # Close the app the window was showing - remembered while it was open. Asking the phone now would get
+                # its own foreground app (the window is gone), and stop whatever the user has open on the phone.
+                if self._open_pkg is not None and not self._no_close:
+                    self._fg_client.close_app(self._open_pkg)
                     self._push_pkg(None)
+                self._open_pkg = None
+                self._no_close = False
+                self._empty_polls = 0
                 self._appcast_open = False
                 continue
             self._appcast_open = now_open
@@ -484,6 +511,19 @@ class ContinuityBridge:
                 self._push_pkg(ov_pkg)
                 continue
             pkg = self._fg_client.poll()
+            if pkg == OFFSTAGE_EMPTY:
+                # The Offstage window's app left (reopened on the phone, or it finished): the window would only show
+                # black. Close it after two answers in a row (~4 s; an app switch passes through empty briefly), and
+                # don't stop the app on the way out - it is on the phone now.
+                self._empty_polls += 1
+                if now_open and self._empty_polls >= 2:
+                    print("[gb-continuity] Offstage window has no app left -> closing it", flush=True)
+                    self._no_close = True
+                    self._close_cast_window()
+                continue
+            self._empty_polls = 0
+            if now_open and pkg is not None:
+                self._open_pkg = pkg
             with self._lock:
                 if self._handed_off_pkg is not None:
                     if pkg == self._handed_off_pkg:

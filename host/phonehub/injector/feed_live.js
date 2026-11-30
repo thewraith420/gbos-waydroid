@@ -1341,6 +1341,12 @@ function phoneOpen(pkg, nkey, why){
 function reopenInPlace(why, markClosedHash){
   log('WATCH', why+' — re-skinning in place (own decoder, no recast)');
   if(markClosedHash) LAST_CLOSED_ACT_HASH=markClosedHash;
+  // Let go of the old window's surface NOW, before anything can rebuild the decoder on it. MEASURED 2026-11-29: a
+  // keyframe with a new size arrived mid re-skin, the codec was rebuilt on the outgoing window's ANativeWindow
+  // (dropCodec keeps the window, for resizes), the activity then freed that surface, and ambient aborted
+  // ("incStrong() ... strong refs = 0 ... Double owned?") - taking the Cross-Device link with it. Without a window
+  // the next keyframe just waits until the new surface is attached.
+  if(ndecAvailable()){ try{ GB_NDEC.destroy(); }catch(e){} NDEC_LIVE=false; ndecInitTried=0; }
   SVREF=null; ACT_REF=null; OUR_RECEIVER_PTR=null; OUR_INNER_RECEIVER_PTR=null;
   REATTACHING=true;
   attachToReceiver(RECV);

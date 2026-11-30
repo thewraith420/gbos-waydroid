@@ -233,9 +233,11 @@ ensure_ambient() {
 }
 
 kill_stale_relays() {
-    pkill -f 'host_relay\.py' 2>/dev/null || true
-    pkill -f 'phone_rearm\.py' 2>/dev/null || true
-    pkill -f 'input_relay\.py' 2>/dev/null || true
+    # Anchored to the interpreter and script path: a bare 'host_relay\.py' also killed any shell or editor whose command
+    # line merely mentioned the name.
+    pkill -f '^[^ ]*python[0-9.]* [^ ]*/host_relay\.py' 2>/dev/null || true
+    pkill -f '^[^ ]*python[0-9.]* [^ ]*/phone_rearm\.py' 2>/dev/null || true
+    pkill -f '^[^ ]*python[0-9.]* [^ ]*/input_relay\.py' 2>/dev/null || true
     rm -f $GB_RUN/gb-input-relay.pid
 }
 
@@ -480,6 +482,10 @@ supervise() {
                 log "session exited (see $SESSLOG); restarting in ${delay}s"
                 break
             fi
+            # Backstop only: the session notices ambient dying itself (Frida detach) and exits, which the kill -0 check above
+            # catches within 5 s. Asking the container every 5 s as well was 12 adb round trips a minute.
+            WATCH_TICK=$(( ${WATCH_TICK:-0} + 1 ))
+            [ $(( WATCH_TICK % 6 )) = 0 ] || continue
             local cur; cur=$(ambient_pid)
             if [ -n "$SESS_AMBIENT" ] && [ -n "$cur" ] && [ "$cur" != "$SESS_AMBIENT" ]; then
                 log "ambient was replaced (pid $SESS_AMBIENT -> $cur); re-attaching"

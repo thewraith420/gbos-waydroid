@@ -84,17 +84,26 @@ public class Main {
     public static void main(String[] args) {
         try {
             Looper.prepareMainLooper();
-            sContext = initSystemContext();
-            PlatformBinder binder = new PlatformBinder(sContext);
-            registerPlatformService(binder);
-            Log.i(TAG, "registered service " + SERVICE_NAME + " (" + PLATFORM_IFACE + "), targetUser=" + resolveTargetUser(sContext));
-            startUserMonitorLoop(sContext);
+            start(initSystemContext());
             Looper.loop();
         } catch (Throwable t) {
             Log.e(TAG, "fatal startup error", t);
             t.printStackTrace();
             System.exit(1);
         }
+    }
+
+    /**
+     * Register the service and start the user monitor with an existing system context, without touching the main looper or
+     * exiting: the entry point when this runs inside the shared gb-helpers process (com.gbos.helpers.Main), which owns the
+     * one-per-process setup (main looper, ActivityThread.systemMain()).
+     */
+    public static void start(Context ctx) throws Exception {
+        sContext = ctx;
+        PlatformBinder binder = new PlatformBinder(sContext);
+        registerPlatformService(binder);
+        Log.i(TAG, "registered service " + SERVICE_NAME + " (" + PLATFORM_IFACE + "), targetUser=" + resolveTargetUser(sContext));
+        startUserMonitorLoop(sContext);
     }
 
     private static Context initSystemContext() throws Exception {

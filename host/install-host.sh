@@ -77,7 +77,7 @@ do_system() {
 }
 
 # ---------------------------------------------------------------- phonehub (user)
-USER_UNITS=(gb-hub-link gb-appcast gb-audio gb-discover gb-link-daemon gb-autostop)
+USER_UNITS=(gb-hub-link gb-appcast gb-audio gb-discover gb-link-daemon gb-autostop gb-phone-bridge)
 
 lock_field() {   # lock_field NAME COLUMN  (1-based, '|' separated)
     awk -F'|' -v n="$1" -v c="$2" '{gsub(/^ +| +$/, "", $1)} $1 == n {gsub(/^ +| +$/, "", $c); print $c; exit}' "$LOCK"

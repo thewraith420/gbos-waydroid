@@ -114,12 +114,24 @@ EOC
         # Wi-Fi network request and the Wi-Fi stack never joins ("CMD_START_CONNECT but no requests and not connected, bailing"; found 2026-10-25).
         # So: drop eth1 for the join (at most once per 5 minutes), then bring it back (gb-lan re-applies its address).
         now=$(date +%s)
-        if [ $((now - ${LASTDANCE:-0})) -ge 300 ] && [ -d /sys/class/net/eth1 ]; then
+        # Only when wlan0 can actually SEE our access point: the drop is for the "eth1 already satisfied the Wi-Fi request"
+        # case. MEASURED 2026-11-29: with the radio pair not hearing each other (scans: 0 APs) this dropped eth1 for ~35 s
+        # every 5 minutes for hours - each time cutting the Cross-Device LAN path and sending gb-lan into a re-apply storm -
+        # and could never help. Backs off (5, 10, 20 ... 60 min) while joins keep failing.
+        visible=0; cmd wifi list-scan-results 2>/dev/null | grep -F -q "$want" && visible=1
+        if [ $visible = 0 ]; then
+          [ "$NOTVIS_LOGGED" = 1 ] || echo "wifi not connected and '$want' not in wlan0's scan results (radio pair not linked?): leaving eth1 alone"
+          NOTVIS_LOGGED=1
+          join "$want" ""
+        elif [ $((now - ${LASTDANCE:-0})) -ge ${DANCE_GAP:-300} ] && [ -d /sys/class/net/eth1 ]; then
+          NOTVIS_LOGGED=0
           LASTDANCE=$now
+          DANCE_GAP=$(( ${DANCE_GAP:-300} * 2 )); [ $DANCE_GAP -gt 3600 ] && DANCE_GAP=3600
           echo "wifi not connected: dropping eth1 for the join"
           ip link set eth1 down; sleep 3; join "$want" ""
           w=0; while [ $w -lt 8 ]; do sleep 4; cmd wifi status 2>/dev/null | grep -q 'Wifi is connected to' && break; w=$((w+1)); done
           ip link set eth1 up; echo "eth1 restored (wifi: $(cmd wifi status 2>/dev/null | grep -c 'Wifi is connected to'))"
+          cmd wifi status 2>/dev/null | grep -q 'Wifi is connected to' && DANCE_GAP=300
         else
           join "$want" ""
         fi

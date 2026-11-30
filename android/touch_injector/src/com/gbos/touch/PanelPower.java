@@ -94,14 +94,22 @@ final class PanelPower {
     }
 
     /** Whether the phone is awake (screen on as far as the framework knows). True if it cannot tell. */
+    private static Object powerManager;
+    private static Method isInteractiveM;
+
+    /** Cached: called on every touch-down and key press while a cast window is open, and twice a second besides. */
     static boolean isInteractive() {
         try {
-            Object b = Class.forName("android.os.ServiceManager").getMethod("getService", String.class)
-                    .invoke(null, "power");
-            Object pm = Class.forName("android.os.IPowerManager$Stub").getMethod("asInterface", IBinder.class)
-                    .invoke(null, b);
-            return (Boolean) pm.getClass().getMethod("isInteractive").invoke(pm);
+            if (isInteractiveM == null) {
+                Object b = Class.forName("android.os.ServiceManager").getMethod("getService", String.class)
+                        .invoke(null, "power");
+                powerManager = Class.forName("android.os.IPowerManager$Stub").getMethod("asInterface", IBinder.class)
+                        .invoke(null, b);
+                isInteractiveM = powerManager.getClass().getMethod("isInteractive");
+            }
+            return (Boolean) isInteractiveM.invoke(powerManager);
         } catch (Throwable t) {
+            isInteractiveM = null;   // service restarted? look it up again next time
             return true;
         }
     }

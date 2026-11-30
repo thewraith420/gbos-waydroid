@@ -493,9 +493,14 @@ def main():
     ap.add_argument("--pixel", default=None)
     # Default first window: the phone itself (the same "app" as the GBOS widget's Open), not Settings.
     ap.add_argument("--target", default="gbos.phone.home", help="package to mirror")
-    ap.add_argument("--agent-stall", type=int, default=120,
-                    help="re-attach in place when no frame arrives for this many seconds while the app "
-                         "is alive (0 disables). Catches a wedged agent that reports nothing")
+    # Off by default (2026-11-29). Re-attaching unloads frida-agent, and that unload crashed ambient (SIGSEGV in the
+    # agent's code under __dl_call_function), taking the Cross-Device link down: at 10:29:56 this check fired on an
+    # agent whose heartbeats had silently stopped hours earlier, two minutes after the last window closed - the phone
+    # now pauses video with no window, so "no frames" is the normal idle state. Explicit detaches/script deaths still
+    # re-attach (below), and a dead ambient still ends the session.
+    ap.add_argument("--agent-stall", type=int, default=0,
+                    help="re-attach in place when no frame and no heartbeat arrive for this many seconds while "
+                         "the app is alive (0 = off, the default: the unload this needs can crash the app)")
     ap.add_argument("--max-agent-reattach", type=int, default=5,
                     help="give up and end the session after this many successful in-place re-attaches "
                          "in one session (guards a crash loop)")
@@ -609,9 +614,9 @@ def main():
             adb(serial, "reverse", "tcp:8099", "tcp:8099")
             adb(serial, "reverse", "tcp:8100", "tcp:8100")
             # Clean up any leftover relays from an earlier session before binding
-            subprocess.run(["pkill", "-f", "host_relay\\.py"], stderr=subprocess.DEVNULL)
-            subprocess.run(["pkill", "-f", "phone_rearm\\.py"], stderr=subprocess.DEVNULL)
-            subprocess.run(["pkill", "-f", "input_relay\\.py"], stderr=subprocess.DEVNULL)
+            subprocess.run(["pkill", "-f", r"^[^ ]*python[0-9.]* [^ ]*/host_relay\.py"], stderr=subprocess.DEVNULL)
+            subprocess.run(["pkill", "-f", r"^[^ ]*python[0-9.]* [^ ]*/phone_rearm\.py"], stderr=subprocess.DEVNULL)
+            subprocess.run(["pkill", "-f", r"^[^ ]*python[0-9.]* [^ ]*/input_relay\.py"], stderr=subprocess.DEVNULL)
             time.sleep(0.2)
             ilog = open(gbos_env.run_path("appcast_input_relay.log"), "w")
             # Relays listen on the LAN address when one was found, so the container does not depend
@@ -839,7 +844,14 @@ def main():
         time.sleep(0.5)
 
     def cds_connected():
-        """The Cross-Device link state, read the way the keeper does: the app's own ongoing notification."""
+        """The Cross-Device link state, read the way the keeper does: the app's own ongoing notification. The keeper
+        publishes it every 15 s (gb-cds-state); only ask the container ourselves when that's stale."""
+        try:
+            st, ts = open(gbos_env.run_path("gb-cds-state")).read().split()
+            if time.time() - int(ts) <= 20 and st in ("connected", "disconnected"):
+                return st == "connected"
+        except (OSError, ValueError):
+            pass
         try:
             out = subprocess.run(["adb", "-s", serial, "shell", "dumpsys notification --noredact"],
                                  capture_output=True, text=True, timeout=20).stdout
@@ -971,6 +983,7 @@ def main():
     last_frames, last_frame_t = rig.frames, time.time()
     agent_reattaches = 0
     reattach_deadline = None    # set while trying; bounds how long we keep asking
+    last_pid_check = 0.0
     while True:
         time.sleep(0.5)
         now = time.time()
@@ -980,10 +993,17 @@ def main():
         if rig.stream_end:
             reason = f"stream-end ({rig.stream_end.get('reason')})"
             break
-        cur = ambient_pid(serial)
-        if cur != pid:
-            reason = f"AMBIENT DIED (pid {pid} -> {cur})"
+        # Frida reports the app's death at once (detach reason process-terminated / process-replaced); `adb shell pidof`
+        # every 0.5 s was ~120 adb round trips a minute just to notice the same thing. Keep pidof as a 5 s backstop.
+        if rig.detached_reason in ("process-terminated", "process-replaced"):
+            reason = f"AMBIENT DIED (agent detached: {rig.detached_reason})"
             break
+        if now - last_pid_check >= 5:
+            last_pid_check = now
+            cur = ambient_pid(serial)
+            if cur != pid:
+                reason = f"AMBIENT DIED (pid {pid} -> {cur})"
+                break
         if args.duration and now - started >= args.duration:
             break
         if rig.frames != last_frames:

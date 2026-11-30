@@ -222,8 +222,7 @@ BAKED = [
 BAKED_V02 = {
     "system/bin/gb-surfaceflinger.sh": "multi-window mode", "system/lib64/libgb-sf-waydroid.so": "multi-window mode",
     "system/bin/gb-hwcomposer.sh": "multi-window mode", "vendor/lib64/libgb-hwc-waydroid.so": "multi-window mode",
-    "system/bin/gb-waydroidplatform.sh": "multi-window mode", "system/etc/waydroid-platform.jar": "multi-window mode",
-    "system/bin/gb-continuity.sh": "Continue On", "system/etc/gb-continuity.jar": "Continue On",
+    "system/bin/gb-helpers.sh": "multi-window mode and Continue On", "system/etc/gb-helpers.jar": "multi-window mode and Continue On",
 }
 
 
