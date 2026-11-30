@@ -308,7 +308,8 @@ class _PhoneFgClient:
 # ── Continuity Bridge Service ────────────────────────────────────────────────
 
 class ContinuityBridge:
-    def __init__(self, gbos_env, run_container_shell, open_app_cb, port=8095):
+    def __init__(self, gbos_env, run_container_shell, open_app_cb, port=8095, on_candidate=None):
+        self._on_candidate = on_candidate    # told the Continue On app (or None) whenever it changes
         self.gbos_env = gbos_env
         self.run_container_shell = run_container_shell
         self.open_app_cb = open_app_cb
@@ -361,6 +362,11 @@ class ContinuityBridge:
             return False
 
     def _push_pkg(self, pkg):
+        self._push_pkg_locked(pkg)
+        if self._on_candidate is not None:
+            self._on_candidate(self._current_pkg)
+
+    def _push_pkg_locked(self, pkg):
         with self._lock:
             if self._conn is None:
                 self._current_pkg = None
@@ -454,6 +460,8 @@ class ContinuityBridge:
             except OSError:
                 pass
             print("[gb-continuity] container transport disconnected", flush=True)
+            if self._on_candidate is not None:
+                self._on_candidate(None)
 
     def _close_cast_window(self):
         """Close the App Cast window in the container (each desktop window is a root task)."""
@@ -522,8 +530,14 @@ class ContinuityBridge:
                     self._close_cast_window()
                 continue
             self._empty_polls = 0
-            if now_open and pkg is not None:
-                self._open_pkg = pkg
+            if now_open:
+                # With a window open, fg reports the Offstage screen's app: the one that window already shows. Offering
+                # it as Continue On too only duplicates the window in the taskbar, so remember it (to close it on the
+                # phone with the window) and clear the pill instead.
+                if pkg is not None:
+                    self._open_pkg = pkg
+                self._push_pkg(None)
+                continue
             with self._lock:
                 if self._handed_off_pkg is not None:
                     if pkg == self._handed_off_pkg:
@@ -555,6 +569,8 @@ class ContinuityBridge:
                     old = self._conn
                     self._conn = conn
                     self._current_pkg = None
+                if self._on_candidate is not None:
+                    self._on_candidate(None)
                 if old is not None:
                     try:
                         old.close()

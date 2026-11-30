@@ -8,6 +8,7 @@ import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "lib"))
 import gbos_env  # noqa: E402  shared runtime config: private run dir, container/LAN discovery
 import gb_continuity  # noqa: E402  Android 17 Task Continuity ("Continue on") bridge
+import gb_continue_dock  # noqa: E402  Continue On as a launcher in the Linux taskbar
 import base64
 import json
 import os
@@ -285,8 +286,11 @@ def handle_client(conn, addr):
 
 def main():
     global _continuity
+    dock = gb_continue_dock.ContinueDock(
+        gbos_env, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "gb-continue-open"))
+    dock.start()
     _continuity = gb_continuity.ContinuityBridge(
-        gbos_env, _run_container_shell, _open_app_in_cast, port=CONTINUITY_PORT
+        gbos_env, _run_container_shell, _open_app_in_cast, port=CONTINUITY_PORT, on_candidate=dock.update
     )
     _continuity.start()
 

@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""gb-continue-open PKG: open a phone app in an App Cast window (the "Continue <app>" taskbar launcher runs this)."""
+import os
+import re
+import socket
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import gbos_env  # noqa: E402
+
+pkg = sys.argv[1] if len(sys.argv) > 1 else ""
+if not re.fullmatch(r"[A-Za-z0-9._-]{1,256}", pkg):
+    sys.exit("usage: gb-continue-open PACKAGE")
+with socket.create_connection((gbos_env.BRIDGE_IP, 8092), timeout=5) as s:
+    s.sendall(f"OPEN_APP {pkg}\n".encode())
+    print(s.makefile().readline().strip())
