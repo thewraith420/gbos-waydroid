@@ -185,7 +185,7 @@ class Bridge:
 
     def _open_or_prompt(self, pkg, key):
         """A clicked phone notification: open it in App Cast, or with GBOS off, ask whether to boot GBOS first. A dialog,
-        not a second notification: Bob found the notification's buttons too easy to miss (they only show when expanded)."""
+        not a second notification: its buttons were too easy to miss (they only show when expanded)."""
         if gbos_running():
             open_offstage(pkg, key)
             return
