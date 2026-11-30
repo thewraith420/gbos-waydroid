@@ -261,8 +261,12 @@ Only for Intel + NVIDIA machines: [gpu/README.md](../gpu/README.md). Run `gpu/gb
 
 ## Updating
 
-* Newer scripts or apps from this repository: `git pull`, re-run `prepare` (it skips finished stages), stop Waydroid,
-  `sudo ./bake-apps.sh`, start Waydroid. **Do not** re-run `try.sh` for this.
+* Newer scripts or apps from this repository: `git pull`, re-run `prepare` (it skips finished stages and rebuilds any app
+  whose sources changed), stop Waydroid, `sudo ./bake-apps.sh`, start Waydroid. **Do not** re-run `try.sh` for this.
+* With Phone Hub, also refresh the PC and phone sides: `host/install-host.sh phonehub` (new user services, such as the
+  notification bridge, and the new phone helper), then the installer's **Set up your phone** step (or
+  `gb-phone-setup.sh`) to update GBOS Cast on the phone, then **Re-arm touch forwarding** in GBOS Cast once so the phone
+  runs the new helper.
 * Re-run `try.sh` only for a clean rebuild or a new Googlebook build (it resets Waydroid, see step 3).
 * If you (or an app) ran `waydroid upgrade` or `waydroid init`, Waydroid's container config was rewritten and Android
   will not boot cleanly: run `sudo ./restore-container-tweaks.sh` (non-destructive, it keeps backups), and

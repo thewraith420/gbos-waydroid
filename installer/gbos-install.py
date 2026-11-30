@@ -34,7 +34,7 @@ ROOT = os.path.dirname(HERE)
 LOCK = os.path.join(ROOT, "sources.lock")
 
 CORE = ["googlebook_recovery", "waydroid_atv_system", "waydroid_atv_vendor", "chromium_webview"]
-TOOLS = ["tool_aapt2", "tool_apksig", "tool_r8", "tool_android_all"]
+TOOLS = ["tool_aapt2", "tool_apksig", "tool_r8", "tool_android_all", "tool_smali", "tool_baksmali"]
 NVIDIA = ["waydroid_nvidia_host", "waydroid_nvidia_guest"]
 
 # Rough scratch need in GiB (downloads ~9.6, extracted partitions ~8, donor tree ~3, headroom).
@@ -1075,6 +1075,21 @@ APK_OUT = {"svc_stub_apk": "serviceability-stub.apk", "audioctl_app": "audioctl.
            "gb_helpers": "gb-helpers.jar"}
 
 
+# Apps whose build also compiles other apps' sources (see their build.sh).
+APP_SOURCE_DEPS = {"gb_helpers": ["waydroid_platform", "continuity_bridge", "ethcfg_app"]}
+
+
+def newest_source(W, app):
+    """mtime of the newest source file of APP (and of the apps its build compiles), ignoring build output."""
+    newest = 0.0
+    for d in [app] + APP_SOURCE_DEPS.get(app, []):
+        for dp, dns, fns in os.walk(os.path.join(W, d)):
+            dns[:] = [x for x in dns if x != "build"]
+            for fn in fns:
+                newest = max(newest, os.path.getmtime(os.path.join(dp, fn)))
+    return newest
+
+
 def stage_apps(a, W, D, lock, st):
     """Lay out the toolchain where the apps' build.sh expect it and build + sign the system apps."""
     if not shutil.which("javac") or not shutil.which("keytool"):
@@ -1091,6 +1106,8 @@ def stage_apps(a, W, D, lock, st):
             shutil.copyfileobj(src, out)
         os.chmod(aapt2, 0o755)
     for name, dst in [("tool_apksig", os.path.join(tools, "apksig-8.13.2.jar")),
+                      ("tool_smali", os.path.join(tools, "smali-2.5.2.jar")),          # services.jar crash fix
+                      ("tool_baksmali", os.path.join(tools, "baksmali-2.5.2.jar")),
                       ("tool_r8", os.path.join(sp, "r8-8.5.35.jar")),
                       ("tool_android_all", os.path.join(sp, "android-all-16-robolectric-13921718.jar"))]:
         if not os.path.exists(dst):
@@ -1103,8 +1120,10 @@ def stage_apps(a, W, D, lock, st):
     for app in todo:
         d = os.path.join(W, app)
         out = APK_OUT.get(app)
-        if out and os.path.exists(os.path.join(d, "build", out)):
-            say("skip   %s (built)" % app)
+        built = os.path.join(d, "build", out) if out else None
+        # Skip only a build that is newer than its sources (an update brings newer sources: rebuild those apps).
+        if built and os.path.exists(built) and os.path.getmtime(built) >= newest_source(W, app):
+            say("skip   %s (built, up to date)" % app)
             continue
         say("build  %s" % app)
         run(["bash", "build.sh"], cwd=d, quiet=True)
@@ -1180,7 +1199,7 @@ def cmd_prepare(a):
 
     # 4) patched libraries and binaries derived from the user's own system_a
     run([sys.executable, os.path.join(HERE, "derive_patched.py"), "--system-a", os.path.join(W, "system_a.img"),
-         "--out", W, "--recipe", os.path.join(ROOT, "recipe")])
+         "--out", W, "--recipe", os.path.join(ROOT, "recipe"), "--tools", tools])
     # bake-apps.sh applies its own in-line patch on top of libselinux-gb.so (see recipe/PATCHES.md)
     shutil.copyfile(os.path.join(W, "libselinux-gb.so"), os.path.join(W, "libselinux.orig.so"))
 

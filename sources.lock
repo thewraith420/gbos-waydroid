@@ -20,6 +20,9 @@ tool_aapt2 | https://dl.google.com/android/maven2/com/android/tools/build/aapt2/
 tool_apksig | https://dl.google.com/android/maven2/com/android/tools/build/apksig/8.13.2/apksig-8.13.2.jar | 506969 | c070ed1394629d74641aa0906f60b2ffa1ee77e6366a1f93437f59717b1aeb89 | APK signer library
 tool_r8 | https://dl.google.com/android/maven2/com/android/tools/r8/8.5.35/r8-8.5.35.jar | 16745967 | 4733945987ee0a840fafc34080b135259e01678412e07212b23f706334290294 | D8 dexer
 tool_android_all | https://repo1.maven.org/maven2/org/robolectric/android-all/16-robolectric-13921718/android-all-16-robolectric-13921718.jar | 196985634 | 8b74a0a137330658d2f33f0dc715d42734f74ba8b2d7014fc2e95aa40d3f682d | Android 16 API jar (compile-time only)
+# Dex rewriter for the services.jar crash fix (recipe/patch-services-cdm-race.py). Upstream smali 2.5.2 release jars.
+tool_smali | https://bitbucket.org/JesusFreke/smali/downloads/smali-2.5.2.jar | 965667 | 9544299578b16f771d8aa8eaefe0d3718ca03478c16f3c356f2fcf1366bfb116 | smali assembler
+tool_baksmali | https://bitbucket.org/JesusFreke/smali/downloads/baksmali-2.5.2.jar | 1278692 | d3116248cce4f82ec5a31eb7f95ee75daff42ddf6eed0ab573973dc53fbad2e5 | smali disassembler
 # framework-res.apk is NOT downloaded: it is taken from the user's own Googlebook system_a (/system/framework/framework-res.apk).
 
 # Phone Hub host side. frida-server runs as root inside the container, so it is pinned and verified before use.

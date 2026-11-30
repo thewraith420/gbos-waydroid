@@ -110,6 +110,12 @@ fi
 if [ -f "$W/gb-surfaceflinger.sh" ]; then
     install -D -m 755 "$W/gb-surfaceflinger.sh" "$OV/system/bin/gb-surfaceflinger.sh"
 fi
+# services.jar with the companion-device race fixed (patch-services-cdm-race.py, built by derive_patched.py): a Cross-Device
+# reconnect no longer crashes system_server. The image's precompiled services.odex no longer matches, so ART runs this jar
+# through the JIT (correct, a little slower to start). An older work dir without it simply keeps the stock jar.
+if [ -f "$W/services-gb.jar" ]; then
+    install -D -m 644 "$W/services-gb.jar" "$OV/system/framework/services.jar"
+fi
 if [ -f "$W/libgb-sf-waydroid.so" ]; then
     install -D -m 644 "$W/libgb-sf-waydroid.so" "$OV/system/lib64/libgb-sf-waydroid.so"
 fi

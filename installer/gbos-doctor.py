@@ -257,6 +257,12 @@ def check_overlay(a):
              "re-run Prepare from v0.2.0 or later, then stop Waydroid and sudo ./bake-apps.sh")
     else:
         ok("overlay", "multi-window and Continue On files are baked")
+    # v0.3.0: services.jar with the companion-device race fixed (a Cross-Device reconnect used to crash system_server).
+    if not os.path.isfile(os.path.join(lower, "system/framework/services.jar")):
+        warn("overlay", "the Cross-Device reconnect crash fix is not baked (system/framework/services.jar)",
+             "re-run Prepare from v0.3.0 or later, then stop Waydroid and sudo ./bake-apps.sh")
+    else:
+        ok("overlay", "the Cross-Device reconnect crash fix is baked")
     # A copy of a baked file in the writable layer WINS over the baked one: a "fix" that does nothing.
     shadows = []
     for dp, _, fs in os.walk(lower):
@@ -279,7 +285,7 @@ def check_overlay(a):
 
 
 SYSTEM_UNITS = ["gb-lan", "gb-wifi-host", "gb-bt-bridge"]
-USER_UNITS = ["gb-hub-link", "gb-appcast", "gb-audio", "gb-discover", "gb-link-daemon", "gb-autostop", "gbos-venus"]
+USER_UNITS = ["gb-hub-link", "gb-appcast", "gb-audio", "gb-discover", "gb-link-daemon", "gb-autostop", "gb-phone-bridge", "gbos-venus"]
 
 
 def check_services(a, home):

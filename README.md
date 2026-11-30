@@ -7,9 +7,12 @@ Run the Android 17 "Googlebook" system image from a Lenovo Googlebook 15 recover
   and GBOS apps appear in your app drawer and open in their own windows next to your Linux apps.
 * **Your phone on your PC.** Phone Hub links GBOS to your Android phone: notifications, Do Not Disturb, phone files, and
   **App Cast**, which streams phone apps into a window you control with your mouse and keyboard, with the sound on your
-  PC. **Continue On** picks up the app you have open on the phone.
-* **Phone Hub in the GNOME top bar.** An optional GNOME Shell extension shows the link and opens any phone app in App
-  Cast.
+  PC. Cast apps run on their own window-shaped screen on the phone (**Offstage**), so the phone itself stays free and the
+  app lays out for your window instead of a stretched phone screen. **Continue On** picks up the app you have open on
+  the phone.
+* **Phone Hub in your Linux desktop.** An optional GNOME Shell extension shows the link and opens any phone app in App
+  Cast, and the phone's notifications appear as normal desktop notifications: reply from the PC, clear one anywhere and
+  it clears everywhere, click one to open it in an App Cast window. GBOS can run in the background for all of this.
 
 **Unofficial and experimental.** This is a hobby bring-up, developed and tested on one laptop and one phone. It is not
 affiliated with or endorsed by Google, Lenovo or the Waydroid project. "Googlebook", "Android", "Pixel" and
@@ -166,6 +169,10 @@ tile to open the app), and open a phone app from App Cast in GBOS or from the GN
 the PC while an App Cast window is open, and on the phone when none is. Put the **Phone Hub widget** on the GBOS desktop
 to see the link and reconnect it in one click.
 
+From then on the phone's notifications also show up as desktop notifications on the PC (the `gb-phone-bridge` user
+service; GBOS Cast connects to it by itself). Every app's notifications are mirrored unless its package name is listed,
+one per line, in `~/.config/gbos/notification-blocklist`.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/11-phone-dark.png">
   <img alt="The pair-your-phone page listing the steps" src="assets/screenshots/11-phone-light.png" width="760">
@@ -225,7 +232,10 @@ machine (a Pixel Slate with an 8th-gen CPU) has reached the desktop with working
 | Linux Terminal (Debian VM through Android's virtualization framework) | VM boots, networking works |
 | Phone Hub: link to a Pixel, notification sync, Do Not Disturb sync, Task Continuity ("Continue On"), Quick Access to phone files | works |
 | GNOME Shell Phone Hub extension & GBOS desktop widget (`com.gbos.hub`) | works (top-bar status indicator, searchable phone app launcher, standalone App Cast launch) |
-| Phone Hub **app streaming** (App Cast): portrait `720×1600` phone stream in a Wayland window, smooth touch/scroll & physical keyboard forwarding, auto-switching PC/phone audio, no status-bar red pill | works through `ShellCast` (`gb-touch.jar`), `host_relay`, and `feed_live` |
+| Phone Hub **app streaming** (App Cast): phone apps in a resizable window, touch/scroll & physical keyboard forwarding, auto-switching PC/phone audio, no status-bar red pill | works through `ShellCast` (`gb-touch.jar`), `host_relay`, and `feed_live` |
+| **Offstage**: cast apps run on a virtual screen the shape and density of the window, phone screen untouched; apps that size themselves from the phone's own display get the phone's exact size (list in `/data/local/tmp/gb-offstage-phonesize` on the phone) | works (one phone app at a time) |
+| Phone notifications as **desktop notifications** (reply, two-way clearing, click opens the notification's own screen in App Cast) | works (GNOME; other desktops with a freedesktop notification server should work, untested) |
+| Cross-Device reconnects no longer crash Android's framework (a companion-device race in `services.jar`, fixed by `patch-services-cdm-race.py`) | works; fix deployed 2026-11-29, so watch for regressions |
 | First-run setup wizard | only its sign-in step runs (the "Finish Googlebook setup" notification); the rest is disabled on purpose, it needs a Google security-chip service that does not exist here |
 
 Why app streaming takes our own route: the official stream is refused because the phone verifies a hardware
@@ -245,6 +255,10 @@ attestation GBOS cannot provide. Instead the phone-side companion stack pushes H
   the command, so you can run it in a terminal.
 * **The phone setup step (`gb-phone-setup.sh`)** installs GBOS Cast, grants permissions, enables notification access,
   and reads every change back.
+* **One phone app at a time.** Opening a second phone app replaces the first in the App Cast window; Google's App Cast
+  window can only exist once, so several at once would need a viewer of our own.
+* **After a long time away from home** the Cross-Device link can stay at "Looking for your nearby devices" even with the
+  phone back on the LAN. Restarting GBOS clears it; the link keeper does not yet do that by itself.
 * Only tested on one machine (a 13th-gen Intel laptop with an NVIDIA hybrid GPU). Reports from other hardware are welcome.
 
 The prebuilt Android binaries (`input-bridge`, `vpd-stub`, `libgb-sf-waydroid.so`, `libgb-hwc-waydroid.so`, and the

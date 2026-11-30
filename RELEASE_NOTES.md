@@ -1,38 +1,95 @@
-# GBOS on Waydroid — v0.2.0-pre
+# GBOS on Waydroid — v0.3.0-pre
 
 Preview release. Run the Android 17 "Googlebook" system image inside Waydroid on an ordinary
-Linux PC, integrate it into your Linux desktop with multi-window mode and the GNOME Shell Phone Hub
-extension, and link it to your Android phone with Phone Hub / App Cast.
+Linux PC, integrate it into your Linux desktop, and link it to your Android phone with Phone Hub /
+App Cast.
 
-**Preview quality.** Core upgrades in this release were built and exercised on the developer's
-installed laptop + Pixel setup, while a clean install was verified end to end through `gbos-doctor.py`
-in earlier releases. Expect to read the docs and do some troubleshooting. Back up first: `try.sh`
-resets Waydroid.
+**Preview quality.** Everything new here was built and run on the developer's installed laptop +
+Pixel setup; a clean install was verified end to end through `gbos-doctor.py` in earlier releases.
+Expect to read the docs and do some troubleshooting. Back up first: `try.sh` resets Waydroid.
 
 **Prerequisite:** a working Waydroid install, binder included. GBOS builds on it and does not
 install Waydroid for you.
 
 ## What's in this release
 
-- **Source** (`gbos-0.2.0-pre-src.tar.gz`): the whole repository, which includes the installer,
-  recipe, native helpers, Android app sources, host services, GNOME Shell extension, the optional
-  hybrid-GPU mode, the optional kernel add-ons, and the docs.
+- **Source** (`gbos-0.3.0-pre-src.tar.gz`): the whole repository: installer, recipe, native
+  helpers, Android app sources, host services, GNOME Shell extension, optional hybrid-GPU mode,
+  optional kernel add-ons, and the docs.
 - **Prebuilt Android binaries** (`input-bridge`, `vpd-stub`, `libgb-sf-waydroid.so`,
-  `libgb-hwc-waydroid.so`, `vulkan.hybrid64.so`). `libgb-sf-waydroid.so` and
-  `libgb-hwc-waydroid.so` are new in this release for Waydroid multi-window mode; the other three
-  are unchanged from `v0.1.4-pre`. The four core Android binaries are reproducible NDK r27c builds;
-  the GPU shim is the exact binary tested on-device. All five match the committed
+  `libgb-hwc-waydroid.so`, `vulkan.hybrid64.so`). `input-bridge` is new (the stuck-mouse fix
+  below); the other four are unchanged from `v0.2.0-pre`. The four core binaries are reproducible
+  NDK r27c builds; the GPU shim is the exact binary tested on-device. All five match the committed
   [`prebuilt.sha256`](prebuilt.sha256), and the installer checks every download against it.
 
 ```sh
 installer/gbos-install.py fetch-prebuilt \
-  --url https://github.com/thewraith420/gbos-waydroid/releases/download/v0.2.0-pre --dest DIR
+  --url https://github.com/thewraith420/gbos-waydroid/releases/download/v0.3.0-pre --dest DIR
 ```
 
 If you'd rather not use them, build from source. `prepare --ndk auto` fetches the NDK and
 compares what it builds against the published checksums.
 
-## New since v0.1.4-pre
+## New since v0.2.0-pre
+
+- **No more framework crash on Cross-Device reconnects.** Android's companion-device code replays
+  present devices to a new listener while another thread changes the same sets, and the
+  `ConcurrentModificationException` killed `system_server` (GBOS restarts its framework and logs you
+  out). This happened on Cross-Device reconnects, several times a day. The new
+  `recipe/patch-services-cdm-race.py` rewrites only that method in your own image's `services.jar`
+  (copies instead of live iterators, and a caught exception instead of a crash). It's reproducible
+  and pinned like the other patched files, built by `prepare` with smali/baksmali 2.5.2 (fetched and
+  sha256-checked), and installed by `bake-apps.sh`. `gbos-doctor.py` reports whether it is baked.
+- **Phone notifications on the Linux desktop.** GBOS Cast `1.7` streams the phone's notifications to
+  the new `gb-phone-bridge` user service, which shows them as normal desktop notifications. You can
+  reply from the PC. Clearing a notification anywhere clears it on the phone, the PC and in GBOS.
+  Clicking one opens that notification's own screen in an App Cast window, even with GBOS running in
+  the background. To leave an app out, add its package to `~/.config/gbos/notification-blocklist`.
+- **Offstage.** Cast phone apps now run on a virtual screen on the phone, shaped and scaled like your
+  App Cast window, so the phone's own screen stays free. They lay out for your window instead of
+  showing a stretched phone screen, and follow resizes. Apps that size themselves from the phone's
+  real display (Best Buy, for one) get the phone's exact size and density, letterboxed. The list is
+  `/data/local/tmp/gb-offstage-phonesize` on the phone. Swiping up to home closes the window, and
+  Continue On closes a window whose app is gone.
+- **Steadier Cross-Device link.** The fake Wi-Fi no longer takes GBOS's LAN interface down every 5
+  minutes, which was what caused the regular link drops. The link keeper also stops repairing while
+  the phone is away, won't kick while GBOS boots or shuts down, and shares its link state so other
+  services don't each run heavy checks. The audio link waits for a window instead of reconnecting
+  twice a second.
+- **One shared helper process** (`gb-helpers`): the multi-window platform service, the Continue On
+  bridge and the LAN hold now run as threads in one Android process, saving about 70–100 MB of RAM.
+- **Phone helper `v15`** (`gb-touch.jar`): Offstage, phone-size apps, a 1 s audio heartbeat, encoder
+  rebuilds only after the phone slept, and the panel turned back on after a hard kill.
+- **Input:** the mouse no longer goes dead after a lost touch lift (`input-bridge`).
+- **Installer:** `prepare` now rebuilds any app whose sources changed (it used to skip anything
+  built before, so updates kept old apps). The health check knows about the crash fix and the
+  notification bridge.
+
+Known limits: one phone app at a time. After a long time away, the Cross-Device link can stay at
+"Looking for your nearby devices" until GBOS is restarted.
+
+### Upgrading from v0.2.0-pre
+
+You don't need to reinstall, and don't re-run `try.sh`: it resets Waydroid. Instead:
+
+```sh
+git pull
+installer/gbos-install.py fetch-prebuilt --url https://github.com/thewraith420/gbos-waydroid/releases/download/v0.3.0-pre --dest DIR
+installer/gbos-install.py prepare --downloads D --work WORK --prebuilt DIR --phone-hub
+host/install-host.sh phonehub --work WORK
+waydroid session stop && sudo waydroid container stop
+cd WORK && sudo ./bake-apps.sh
+```
+
+`prepare` downloads two small new tools (smali and baksmali, about 2 MB together) and builds the
+patched `services.jar`. Then start Waydroid. Next, run `host/phonehub/gb-phone-setup.sh` over
+wireless debugging (or USB) to upgrade the phone to GBOS Cast `1.7`, and tap
+**Re-arm touch forwarding** once to load phone helper `v15`. Finally, check with
+`installer/gbos-doctor.py`.
+
+## Earlier releases
+
+### v0.2.0-pre
 
 - **Waydroid multi-window mode and host app drawer integration.** Open GBOS and App Cast windows
   directly on the Linux desktop alongside native apps instead of only inside the full-screen GBOS
@@ -62,26 +119,6 @@ compares what it builds against the published checksums.
   `TCP_NODELAY` batched live touch (`D`/`M`/`U`), live freeform App Cast window geometry tracking,
   and cast-coupled input gating so turning GBOS Cast off disconnects touch forwarding and ignores
   stale window input until casting resumes.
-
-### Upgrading from v0.1.4-pre
-
-You don't need to reinstall, and don't re-run `try.sh`: it resets Waydroid. Instead:
-
-```sh
-installer/gbos-install.py fetch-prebuilt --url https://github.com/thewraith420/gbos-waydroid/releases/download/v0.2.0-pre --dest DIR
-installer/gbos-install.py prepare --downloads D --work WORK --prebuilt DIR --phone-hub
-host/install-host.sh phonehub --work WORK
-host/install-host.sh gnome-extension          # optional, for GNOME Shell
-waydroid session stop && sudo waydroid container stop
-cd WORK && sudo ./bake-apps.sh
-```
-
-Then start Waydroid (`waydroid session start`), run `host/phonehub/gb-phone-setup.sh` over wireless
-debugging (or USB) to upgrade the phone to `GBOS Cast` `v1.4`, and tap **Re-arm touch forwarding**
-once to refresh `gb-touch.jar` (`v7`). Log out and back in on GNOME Wayland after installing or
-updating the GNOME extension.
-
-## Earlier releases
 
 ### v0.1.4-pre
 
@@ -172,6 +209,9 @@ sound, Wi-Fi, adb, and the widget.
   screenshots; the commands they run were tested from the command line.
 - **The kernel add-ons on real old hardware:** the only such test machine is retired. The emulation is tested under QEMU
   (above); how fast GBOS runs on an old CPU is not known.
+- **The new pieces in this release** were run on the developer's install, not from a clean one. The
+  `services.jar` fix was built through `derive_patched.py` from the recovery image (reproducible, matches its pin)
+  and runs on that install; the notification bridge and Offstage work there with one Pixel.
 - **The optional hybrid-GPU mode** was not part of the clean run.
 - **Only one machine tested:** a 13th-gen Intel laptop with an NVIDIA hybrid GPU.
 

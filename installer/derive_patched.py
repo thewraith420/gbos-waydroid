@@ -57,6 +57,10 @@ OUTPUTS = {
     "bpfloader-gb": (("erofs", "/system/bin/bpfloader"),
                      [("srcdst", "patch-bpfloader.py")],
                      "029390bb0ecaf2918038a221e60beae95420df9876e1fc27367aad0583f85ba2"),
+    # Needs java + smali/baksmali 2.5.2 in --tools (rewrites classes.dex; reproducible single-threaded).
+    "services-gb.jar": (("erofs", "/system/framework/services.jar"),
+                        [("srcdst", "patch-services-cdm-race.py")],
+                        "020cc831dc93a86d6d783e64585177cc18300dc5dc13de582bbd00e40832741e"),
 }
 
 
@@ -110,7 +114,10 @@ def main():
     ap.add_argument("--out", required=True, help="work directory that receives the *-gb files")
     ap.add_argument("--recipe", default=os.path.join(here, "..", "recipe"), help="directory holding patch-*.py")
     ap.add_argument("--only", nargs="*", help="build only these outputs")
+    ap.add_argument("--tools", default=None,
+                    help="directory with smali-2.5.2.jar and baksmali-2.5.2.jar (default: OUT/svc_analysis/tools)")
     a = ap.parse_args()
+    os.environ["GBOS_TOOLS"] = a.tools or os.path.join(a.out, "svc_analysis", "tools")
     for tool in ("dump.erofs", "unzip"):
         if not shutil.which(tool):
             sys.exit("%s not found (install erofs-utils / unzip)" % tool)
