@@ -743,13 +743,52 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
     }
 });
 
+// The phone bridge (gb-phone-bridge.py) asks "Boot GBOS / Do Nothing" in a zenity dialog when a phone notification is
+// clicked with GBOS off. That click happens inside GNOME's notification list, whose grab swallowed the first click on
+// the dialog, and GNOME's focus-stealing prevention left the dialog unfocused. From inside the shell: close the list and
+// focus the dialog as soon as it appears.
+const GBOS_PROMPT_APP_ID = 'com.gbos.BootPrompt';   // host/phonehub/gb-boot-prompt
+
+function _isGbosDialog(win) {
+    return win && (win.get_wm_class() ?? '') === GBOS_PROMPT_APP_ID;
+}
+
+function _focusGbosDialog(win) {
+    try {
+        Main.panel.closeCalendar();
+        Main.activateWindow(win);
+        console.log('[gbos-phonehub] boot prompt: closed the notification list and focused it');
+    } catch (e) {
+        logError(e, 'gbos-phonehub: could not focus the GBOS dialog');
+    }
+}
+
 export default class GbosPhoneHubExtension extends Extension {
     enable() {
         this._indicator = new GbosPhoneHubIndicator();
         Main.panel.addToStatusArea(this.uuid, this._indicator);
+        // A Wayland window's app id can arrive just after 'window-created': look a few times over the first second.
+        this._winCreatedId = global.display.connect('window-created', (_d, win) => {
+            let tries = 0;
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
+                if (_isGbosDialog(win)) {
+                    _focusGbosDialog(win);
+                    return GLib.SOURCE_REMOVE;
+                }
+                if (++tries < 20)
+                    return GLib.SOURCE_CONTINUE;
+                if ((win.get_title() ?? '') === 'GBOS is off')
+                    console.log(`[gbos-phonehub] boot prompt not matched: wm_class=${win.get_wm_class()}`);
+                return GLib.SOURCE_REMOVE;
+            });
+        });
     }
 
     disable() {
+        if (this._winCreatedId) {
+            global.display.disconnect(this._winCreatedId);
+            this._winCreatedId = 0;
+        }
         this._indicator?.destroy();
         this._indicator = null;
     }

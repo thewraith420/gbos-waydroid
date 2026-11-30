@@ -125,7 +125,9 @@ class Bridge:
         actions = ["default", "Open"]
         if n.get("reply"):
             actions += ["reply", "Reply"]
-        hints = {"urgency": GLib.Variant("y", 0 if n.get("silent") else 1)}
+        # Resident: clicking keeps it in the panel (GNOME otherwise deletes a clicked notification, so one clicked while
+        # GBOS was off was simply lost). The phone removes it once it is really opened, and remove() mirrors that.
+        hints = {"urgency": GLib.Variant("y", 0 if n.get("silent") else 1), "resident": GLib.Variant("b", True)}
         if os.path.exists(icon):
             hints["image-path"] = GLib.Variant("s", "file://" + icon)
         if n.get("silent") or n.get("ongoing"):
@@ -160,6 +162,7 @@ class Bridge:
     def remove(self, key):
         cur = self.by_key.pop(key, None)
         if cur:
+            self.activated.discard(cur["id"])
             self.by_id.pop(cur["id"], None)
             self._close(cur["id"])
 
@@ -176,9 +179,26 @@ class Bridge:
         pkg = self.by_key.get(key, {}).get("pkg", "")
         self.activated.add(nid)
         if action == "default":
-            threading.Thread(target=open_offstage, args=(pkg, key), daemon=True).start()
+            threading.Thread(target=self._open_or_prompt, args=(pkg, key), daemon=True).start()
         elif action == "reply":
             threading.Thread(target=self._ask_reply, args=(key,), daemon=True).start()
+
+    def _open_or_prompt(self, pkg, key):
+        """A clicked phone notification: open it in App Cast, or with GBOS off, ask whether to boot GBOS first. A dialog,
+        not a second notification: Bob found the notification's buttons too easy to miss (they only show when expanded)."""
+        if gbos_running():
+            open_offstage(pkg, key)
+            return
+        if _boot_lock.locked():
+            return                     # already booting for an earlier click
+        try:
+            r = subprocess.run([os.path.join(os.path.dirname(os.path.abspath(__file__)), "gb-boot-prompt")],
+                               capture_output=True, timeout=600)
+        except (OSError, subprocess.SubprocessError) as e:
+            log(f"could not ask about booting GBOS: {e}")
+            return
+        if r.returncode == 0:
+            boot_and_open(pkg, key)
 
     def _on_closed(self, _c, _s, _p, _i, _sig, params):
         nid, reason = params.unpack()
@@ -285,6 +305,63 @@ class Bridge:
             os.replace(tmp, os.path.join(ICON_DIR, pkg + ".png"))
         except (OSError, ValueError):
             pass
+
+
+_boot_lock = threading.Lock()      # one GBOS boot at a time
+
+
+def gbos_running():
+    try:
+        r = subprocess.run(["waydroid", "status"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return True                    # can't tell: try the normal open rather than prompting wrongly
+    return "RUNNING" in r.stdout.split("Session:", 1)[-1].split("\n", 1)[0]
+
+
+def _notify_info(summary, body):
+    subprocess.run(["notify-send", "-a", "GBOS", "-i", "phone-symbolic", summary, body], capture_output=True)
+
+
+def _wait_for_cast_ready(log_offset, timeout=360):
+    """True once the App Cast supervisor has attached after this boot and the Cross-Device link is up."""
+    sup = gbos_env.run_path("gb-appcast-supervisor.log")
+    cds = gbos_env.run_path("gb-cds-state")
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        time.sleep(3)
+        try:
+            with open(sup, "rb") as f:
+                f.seek(log_offset if os.path.getsize(sup) >= log_offset else 0)
+                attached = b"attached to ambient" in f.read()
+            linked = open(cds).read().startswith("connected")
+        except OSError:
+            continue
+        if attached and linked:
+            return True
+    return False
+
+
+def boot_and_open(pkg, key):
+    """Boot GBOS in the background, then open the clicked notification once App Cast is attached."""
+    if not _boot_lock.acquire(blocking=False):
+        return
+    try:
+        sup = gbos_env.run_path("gb-appcast-supervisor.log")
+        offset = os.path.getsize(sup) if os.path.exists(sup) else 0
+        log("GBOS was off: booting it for a notification click")
+        subprocess.Popen(["setsid", "-f", "waydroid", "session", "start"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _notify_info("Starting GBOS", "The notification will open when GBOS is ready (about a minute).")
+        if _wait_for_cast_ready(offset):
+            time.sleep(3)              # let the session finish wiring its hooks
+            open_offstage(pkg, key)
+        else:
+            log("GBOS did not become ready in time; notification not opened")
+            _notify_info("GBOS is taking a while", "Click the notification again once GBOS is up.")
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"boot-and-open failed: {e}")
+    finally:
+        _boot_lock.release()
 
 
 def open_offstage(pkg, key):

@@ -12,7 +12,8 @@ Run the Android 17 "Googlebook" system image from a Lenovo Googlebook 15 recover
   the phone.
 * **Phone Hub in your Linux desktop.** An optional GNOME Shell extension shows the link and opens any phone app in App
   Cast, and the phone's notifications appear as normal desktop notifications: reply from the PC, clear one anywhere and
-  it clears everywhere, click one to open it in an App Cast window. **Continue On** shows up in your taskbar too: the
+  it clears everywhere, click one to open it in an App Cast window (with GBOS off, you're asked whether to boot it
+  first; notifications still arrive and clear without GBOS). **Continue On** shows up in your taskbar too: the
   app open on the phone appears as a launcher with a small phone badge, and one click continues it in App Cast. GBOS
   can run in the background for all of this.
 
