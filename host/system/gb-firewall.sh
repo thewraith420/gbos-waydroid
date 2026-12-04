@@ -13,6 +13,13 @@
 #   gb-firewall.sh status   what it would do now, and why
 #
 # First run without TRUSTED: the networks connected at that moment are written to it as trusted.
+#
+# You don't edit TRUSTED by hand: the installer gives it to your user (gb-firewall.sh own USER), and gb-trust-network
+# (Phone Hub) asks you with a notification whenever you join a network it hasn't seen, writing "Name" (trusted) or
+# "!Name" (asked, not trusted) lines. The watcher re-applies within seconds of the file changing. Letting the desktop
+# user write it gives nothing away: that user can already reach the phone link from this laptop.
+#
+#   gb-firewall.sh own USER   create TRUSTED if missing and make USER its owner (run by the installer, as root)
 set -u
 
 TRUSTED=${GB_FIREWALL_TRUSTED:-/etc/gbos/trusted-networks}
@@ -25,7 +32,9 @@ log() { echo "[gb-firewall] $*"; }
 
 # Active connection names, without loopback and bridges (the container's own links: waydroid0, lxcbr0).
 active_networks() {
-    nmcli -t -f NAME,TYPE con show --active 2>/dev/null | while IFS=: read -r name type; do
+    local line name type
+    nmcli -t -e no -f NAME,TYPE con show --active 2>/dev/null | while IFS= read -r line; do
+        name=${line%:*}; type=${line##*:}           # a name may contain ':', the type never does
         case "$type" in loopback|bridge) continue ;; esac
         [ -n "$name" ] && printf '%s\n' "$name"
     done
@@ -75,6 +84,19 @@ apply() {
     log "untrusted network ($(active_networks | paste -sd, - | sed 's/^$/none/')): phone-link ports closed"
 }
 
+own() {
+    local u="$1"
+    id "$u" >/dev/null 2>&1 || { echo "no such user: $u" >&2; exit 2; }
+    seed_trusted
+    # drop placeholder lines like "<work network>" left from hand edits
+    sed -i '/^[[:space:]]*<.*>[[:space:]]*$/d' "$TRUSTED"
+    chown "$u" "$TRUSTED"
+    chmod 644 "$TRUSTED"
+    log "$TRUSTED now belongs to $u (gb-trust-network manages it)"
+}
+
+mtime() { stat -c %Y "$TRUSTED" 2>/dev/null || echo 0; }
+
 off() {
     $IPT -D INPUT -j "$CHAIN" 2>/dev/null || true
     $IPT -F "$CHAIN" 2>/dev/null || true
@@ -93,11 +115,20 @@ case "${1:-}" in
         ;;
     watch)
         apply
-        # Every connection change prints a line; re-apply after a short quiet spell (a switch prints several).
-        nmcli monitor 2>/dev/null | while IFS= read -r _; do
-            while IFS= read -r -t 2 _; do :; done
-            apply
+        seen=$(mtime)
+        # Every connection change prints a line; re-apply after a short quiet spell (a switch prints several). Also
+        # re-apply when the trusted list changes (no inotify tools assumed: look at its time every few seconds).
+        nmcli monitor 2>/dev/null | while :; do
+            if IFS= read -r -t 3 _; then
+                while IFS= read -r -t 2 _; do :; done
+                seen=$(mtime); apply
+            elif [ $? -le 128 ]; then
+                exit 1                          # nmcli went away: let systemd restart us
+            elif [ "$(mtime)" != "$seen" ]; then
+                seen=$(mtime); apply
+            fi
         done
         ;;
-    *) echo "usage: $0 apply|watch|off|status" >&2; exit 2 ;;
+    own) [ $# -ge 2 ] || { echo "usage: $0 own USER" >&2; exit 2; }; own "$2" ;;
+    *) echo "usage: $0 apply|watch|off|status|own USER" >&2; exit 2 ;;
 esac

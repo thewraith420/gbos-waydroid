@@ -1211,14 +1211,45 @@ final class ShellCast {
         }
     }
 
-    /** Broadcast + /24 unicast sweep of "GBOSCAST?" on UDP 8096 over Wi-Fi; the laptop's address, or null. */
+    private static volatile String lastFound;
+    private static volatile long lastFoundMs;
+
+    /**
+     * The laptop's address as far as this helper can vouch for it: the current cast target (set only by token-carrying
+     * connections or signed discovery), else a fresh signed discovery, kept 15 s so a burst of asks probes once. Null
+     * if neither knows.
+     */
+    static String trustedLaptop() {
+        String h = hostIp;
+        if (h != null) return h;
+        synchronized (ShellCast.class) {
+            if (System.currentTimeMillis() - lastFoundMs < 15_000L) return lastFound;
+            lastFound = discoverHost();
+            lastFoundMs = System.currentTimeMillis();
+            return lastFound;
+        }
+    }
+
+    /**
+     * Broadcast + /24 unicast sweep of "GBOSCAST? <challenge>" on UDP 8096 over Wi-Fi; the laptop's address, or null.
+     *
+     * Only a reply signed for this challenge counts: "GBOSCAST <video> <input> <hmac>", the HMAC-SHA256 under the token
+     * of "GBOSCAST|<challenge>|<video>|<input>". FOUND 2026-12-03: the first reply starting "GBOSCAST" was taken, so on
+     * a network without the laptop anything that answered became "the laptop" and could ask for the screen and audio.
+     * The token itself never travels here; a fresh challenge per probe stops replays.
+     */
     static String discoverHost() {
         DatagramSocket ds = null;
         try {
             ds = new DatagramSocket();
             ds.setBroadcast(true);
             ds.setSoTimeout(300);
-            byte[] probe = "GBOSCAST?\n".getBytes("US-ASCII");
+            String token = Main.TOKEN;
+            if (token == null || token.isEmpty()) return null;
+            byte[] nb = new byte[16];
+            new java.security.SecureRandom().nextBytes(nb);
+            String nonce = hex(nb);
+            byte[] probe = ("GBOSCAST? " + nonce + "\n").getBytes("US-ASCII");
             List<InetAddress> targets = new ArrayList<>();
             targets.add(InetAddress.getByName("255.255.255.255"));
             for (NetworkInterface nif : java.util.Collections.list(NetworkInterface.getNetworkInterfaces())) {
@@ -1250,7 +1281,13 @@ final class ShellCast {
                     continue;
                 }
                 String reply = new String(p.getData(), 0, p.getLength(), "US-ASCII").trim();
-                if (reply.toUpperCase().startsWith("GBOSCAST")) return p.getAddress().getHostAddress();
+                if (!reply.startsWith("GBOSCAST ")) continue;
+                String[] f = reply.split(" ");
+                if (f.length == 4 && discoveryMacOk(token, nonce, f[1], f[2], f[3])) {
+                    return p.getAddress().getHostAddress();
+                }
+                System.out.println("SHELL_VIDEO ignored an unsigned/forged discovery reply from "
+                        + p.getAddress().getHostAddress());
             }
         } catch (Throwable t) {
             System.out.println("SHELL_VIDEO discovery failed: " + t);
@@ -1258,6 +1295,24 @@ final class ShellCast {
             if (ds != null) ds.close();
         }
         return null;
+    }
+
+    private static boolean discoveryMacOk(String token, String nonce, String video, String input, String macHex) {
+        try {
+            javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+            mac.init(new javax.crypto.spec.SecretKeySpec(token.getBytes("UTF-8"), "HmacSHA256"));
+            byte[] want = mac.doFinal(("GBOSCAST|" + nonce + "|" + video + "|" + input).getBytes("UTF-8"));
+            return java.security.MessageDigest.isEqual(hex(want).getBytes("US-ASCII"),
+                    macHex.toLowerCase(java.util.Locale.ROOT).getBytes("US-ASCII"));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static String hex(byte[] b) {
+        StringBuilder sb = new StringBuilder(b.length * 2);
+        for (byte x : b) sb.append(String.format("%02x", x & 0xff));
+        return sb.toString();
     }
 
     private static AudioRecord createRemoteSubmixRecord() throws Exception {

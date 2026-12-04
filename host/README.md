@@ -8,12 +8,14 @@ Installed by `install-host.sh`; see its header for all options.
 | `system/gb-lan.py` | root service `gb-lan` | Puts the container on your LAN (an ipvlan NIC, `eth1`) so a phone on the same network can see it. Phone Hub needs this. |
 | `system/wifi-hwsim.sh` | root service `gb-wifi-host` | Creates a virtual Wi-Fi radio (`mac80211_hwsim`) and moves it into the container so Android believes it has Wi-Fi. Phone Hub needs this. |
 | `system/gb-bt-bridge.py` | root service `gb-bt-bridge` | Optional. Shares the host's Bluetooth adapter with the container. |
+| `system/gb-firewall.sh` | root service `gb-firewall` | Recommended. Keeps the phone-link ports closed except on networks you trusted (`/etc/gbos/trusted-networks`). |
 | `phonehub/gb-hub-link.sh` | user service `gb-hub-link` | The Cross-Device link keeper: notices when the link to the phone is down and repairs it. |
 | `phonehub/appcast_up.sh` + `injector/` | user service `gb-appcast` | The App Cast supervisor: waits for the container, frida-server and the link, then attaches the cast session and keeps it attached. |
 | `injector/audio_relay.py` | user service `gb-audio` | Plays the phone's cast audio on this PC (port 8101). |
 | `injector/discover_host.py` | user service `gb-discover` | Lets the phone app find this PC without typing an IP (UDP 8096). |
 | `phonehub/gb-link-daemon.py` + `gb_continuity.py` | user service `gb-link-daemon` | Backend for the GBOS home-screen widget, the GNOME Phone Hub extension (port 8092), and Android 17 Task Continuity ("Continue On", bridge port 8095). |
 | `gnome-extension/gbos-phonehub@thewraith420` | GNOME Shell user extension | Top-bar link/cast status indicator, searchable phone app launcher grid, and standalone App Cast launch (`install-host.sh gnome-extension`). |
+| `phonehub/gb-network-trust.py` | user service `gb-network-trust` | Asks with a notification the first time you join a network that isn't on the firewall's list: *Trust this network* or *Not this one*. `gb-network-trust.py list / trust / untrust / forget` to change it later. |
 | `phonehub/gb-autostop.sh` | user service `gb-autostop` | Finishes a shutdown: stops the Waydroid session when Android powers itself off. |
 | `phonehub/gb-userfixes.sh`, `set-main-user.py` | run by hand, once | First-run provisioning: the settings inside Android's data that Phone Hub needs (see [INSTALL](../docs/INSTALL.md#6-first-boot-the-main-user-then-sign-in)). |
 
@@ -28,7 +30,7 @@ Installed by `install-host.sh`; see its header for all options.
 ```sh
 host/install-host.sh phonehub --work WORKDIR                                            # as your user
 host/install-host.sh gnome-extension                                                    # optional: GNOME Shell panel indicator
-sudo host/install-host.sh system lan wifi                                              # root; add `bt` if wanted
+sudo host/install-host.sh system lan wifi firewall                                     # root; add `bt` if wanted
 ```
 
 The Phone Hub part copies itself to `~/.local/share/gbos/phonehub`, builds a Python environment with the pinned
@@ -72,6 +74,9 @@ journalctl --user -u gb-hub-link -u gb-appcast -f     # the services' own logs
 ## Trust model (read this before exposing the PC on an untrusted network)
 
 This is built for a home or office LAN, not for a hostile one.
+
+* With the `firewall` part the phone-link ports are open only on networks you trusted. You are asked once per
+  network (`gb-network-trust`); the list is a plain file owned by your user, so no `sudo` is needed to change it.
 
 * The video, audio and discovery listeners accept any RFC1918 peer. The audio channel uses a fixed shared token.
 * The input relay (the one that can drive your phone) only accepts connections from this PC and the container,

@@ -22,8 +22,52 @@ final class Discovery {
     private Discovery() {
     }
 
-    /** Broadcast/sweep probe; returns {ip, port} or null. Blocks for at most ~2.5 s. */
+    static final int HELPER_PORT = 8110;
+
+    /**
+     * Ask the phone helper (gb-touch.jar, over this phone's own loopback) where the laptop is. Its answer is an address
+     * it can vouch for: one the laptop reached it from with the shared token, or a discovery reply signed with that
+     * token. Null if the helper is not running or does not know. Blocks for at most ~3.5 s.
+     */
+    static String fromHelper() {
+        java.net.Socket s = new java.net.Socket();
+        try {
+            s.connect(new java.net.InetSocketAddress(InetAddress.getLoopbackAddress(), HELPER_PORT), 500);
+            s.setSoTimeout(3500);
+            s.getOutputStream().write("laptop\n".getBytes(StandardCharsets.US_ASCII));
+            String line = new java.io.BufferedReader(new java.io.InputStreamReader(s.getInputStream(),
+                    StandardCharsets.US_ASCII)).readLine();
+            if (line == null) return null;
+            String[] f = line.trim().split("\\s+");
+            if (f.length != 2 || !f[0].equals("laptop") || f[1].equals("none")) return null;
+            // A literal IPv4/IPv6 address only, never a name to resolve.
+            if (!f[1].matches("[0-9a-fA-F:.]{2,45}")) return null;
+            return f[1];
+        } catch (IOException e) {
+            return null;
+        } finally {
+            try { s.close(); } catch (IOException ignored) { }
+        }
+    }
+
+    /**
+     * The laptop's address: the helper's vouched-for answer when it is running, else (helper down, e.g. right after a
+     * phone reboot) the open network probe. Returns {ip, port} or null.
+     */
     static String[] find(Context ctx) {
+        String ip = fromHelper();
+        if (ip != null) {
+            android.util.Log.i("GBOSCast", "discover: helper says the laptop is at " + ip);
+            return new String[]{ip, String.valueOf(CaptureService.port(ctx))};
+        }
+        return probe(ctx);
+    }
+
+    /**
+     * Broadcast/sweep probe; returns {ip, port} or null. Blocks for at most ~2.5 s. Unauthenticated: anything on the
+     * network can answer, so only a person pressing Find uses it, never an automatic move.
+     */
+    static String[] probe(Context ctx) {
         DatagramSocket s = null;
         android.net.wifi.WifiManager.MulticastLock mlock = null;
         try {
@@ -163,17 +207,13 @@ final class Discovery {
             if (now - lastRelocate < 60_000) return null;
             lastRelocate = now;
         }
-        String[] hp = find(ctx);
-        if (hp == null || hp[0].equals(failedHost)) return null;
-        int port;
-        try {
-            port = Integer.parseInt(hp[1]);
-        } catch (NumberFormatException e) {
-            port = CaptureService.port(ctx);
-        }
-        save(ctx, hp[0], port);
-        android.util.Log.i("GBOSCast", "laptop moved: " + failedHost + " -> " + hp[0] + " (discovery)");
-        return hp[0];
+        // Only the helper's vouched-for answer: an automatic move to whatever answered an open probe would send
+        // notifications and the app list to any machine on the network that claims to be the laptop.
+        String ip = fromHelper();
+        if (ip == null || ip.equals(failedHost)) return null;
+        save(ctx, ip, CaptureService.port(ctx));
+        android.util.Log.i("GBOSCast", "laptop moved: " + failedHost + " -> " + ip + " (helper)");
+        return ip;
     }
 
     /** Save a found laptop as the app's target (the same preference the Find button writes). */

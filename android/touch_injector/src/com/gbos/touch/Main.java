@@ -47,6 +47,8 @@ import java.util.List;
  *   CLASSPATH=gb-touch.jar app_process /system/bin com.gbos.touch.Main <port> <token> [allowedIp]
  */
 public class Main {
+    /** The shared secret with the laptop; also keys discovery replies (ShellCast.discoverHost). */
+    static volatile String TOKEN;
     private static Object inputManager;
     private static Method inject;
 
@@ -83,6 +85,7 @@ public class Main {
         if (args.length < 2) { System.out.println("usage: Main <port> <token> [allowedIp]"); System.exit(1); }
         int port = Integer.parseInt(args[0]);
         String token = args[1];
+        TOKEN = token;
         String allowed = args.length > 2 ? args[2] : null;
 
         if (!setup()) { System.out.println("TOUCH_FAIL no injection entry point"); System.exit(3); }
@@ -215,12 +218,22 @@ public class Main {
             OutputStream out = s.getOutputStream();
             String line;
             while ((line = in.readLine()) != null) {
+                if ("laptop".equals(line.trim()) && s.getInetAddress().isLoopbackAddress()) {
+                    // The GBOS Cast app on this phone asks where the laptop is. No token: the answer is not secret,
+                    // and only this phone can ask. What it gets is an address the helper trusts (one the laptop
+                    // reached it from with the token, or a discovery reply signed with it), not whatever answered an
+                    // open probe on this network.
+                    String ip = ShellCast.trustedLaptop();
+                    out.write(("laptop " + (ip != null ? ip : "none") + "\n").getBytes("US-ASCII"));
+                    out.flush();
+                    continue;
+                }
                 String[] p = line.trim().split("\\s+");
                 if (p.length < 2 || !token.equals(p[0])) continue;
                 ShellCast.updateHost(s.getInetAddress().getHostAddress());
                 String v = p[1];
                 try {
-                    if (v.equals("ping")) { out.write("pong v39 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock\n".getBytes()); out.flush(); }
+                    if (v.equals("ping")) { out.write("pong v41 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop\n".getBytes()); out.flush(); }
                     else if (v.equals("target") && p.length >= 3) {
                         if ("mirror".equals(p[2])) {
                             CONN_TARGET.set(1);
@@ -253,6 +266,13 @@ public class Main {
                     else if (v.equals("fg")) { out.write(("fg " + queryForegroundPackage() + "\n").getBytes()); out.flush(); }
                     else if (v.equals("cast")) {
                         String sub = p.length >= 3 ? p[2] : "status";
+                        if ("discover".equals(sub)) {
+                            // Diagnostic: run one (signed) discovery and report it; nothing changes.
+                            String found = ShellCast.discoverHost();
+                            out.write(("discover " + (found != null ? found : "none") + "\n").getBytes());
+                            out.flush();
+                            continue;
+                        }
                         if ("start".equals(sub)) {
                             ShellCast.start(p.length >= 4 ? p[3] : s.getInetAddress().getHostAddress());
                         } else if ("stop".equals(sub)) {

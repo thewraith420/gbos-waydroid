@@ -67,10 +67,16 @@ do_system() {
         install -D -m 755 "$HERE/system/$f" "$sbin/$f"
         install -D -m 644 "$HERE/system/units/$u" "$unitdir/$u"
         say "installed $c: $sbin/$f, $unitdir/$u"
+        if [ "$c" = firewall ] && [ -z "$STAGE" ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+            "$sbin/gb-firewall.sh" own "$SUDO_USER"     # so gb-trust-network can ask and record, no sudo needed
+        fi
     done
     ctl daemon-reload
     if [ "$REMOVE" = 0 ]; then
         for c in "${COMPONENTS[@]}"; do ctl enable --now "${SYS_UNIT[$c]}"; done
+        # the firewall watcher is safe to restart (it just re-applies), so a re-install replaces a running old copy;
+        # lan/wifi are not restarted under a running container
+        for c in "${COMPONENTS[@]}"; do if [ "$c" = firewall ]; then ctl restart "${SYS_UNIT[$c]}"; fi; done
         say ""
         say "The container halves (gb-lan.sh, gb-wifi.sh, the apps) are installed by recipe/bake-apps.sh."
         say "Restart Waydroid afterwards so the container picks everything up."
@@ -78,7 +84,7 @@ do_system() {
 }
 
 # ---------------------------------------------------------------- phonehub (user)
-USER_UNITS=(gb-hub-link gb-appcast gb-audio gb-discover gb-link-daemon gb-autostop gb-phone-bridge gb-phone-files)
+USER_UNITS=(gb-hub-link gb-appcast gb-audio gb-discover gb-link-daemon gb-autostop gb-phone-bridge gb-phone-files gb-network-trust)
 
 lock_field() {   # lock_field NAME COLUMN  (1-based, '|' separated)
     awk -F'|' -v n="$1" -v c="$2" '{gsub(/^ +| +$/, "", $1)} $1 == n {gsub(/^ +| +$/, "", $c); print $c; exit}' "$LOCK"

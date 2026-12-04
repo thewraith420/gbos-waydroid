@@ -13,13 +13,20 @@ The app broadcasts a one-line probe on the LAN; this answers it with the port it
 video to. The reply's SOURCE ADDRESS is the laptop's current IP, so the app never has to be told
 an address, and a DHCP change needs no edit on the phone.
 
-    phone  ->  UDP broadcast :8096   "GBOSCAST?"
-    laptop ->  UDP unicast back      "GBOSCAST <video_port> <input_port>"
+    phone  ->  UDP broadcast :8096   "GBOSCAST? <challenge>"
+    laptop ->  UDP unicast back      "GBOSCAST <video_port> <input_port> <hmac>"
+
+The phone helper (v40+) only accepts a reply signed for its challenge: HMAC-SHA256 under the shared token of
+"GBOSCAST|<challenge>|<video_port>|<input_port>", so nothing else on the network can pose as this laptop. A probe
+without a challenge (the GBOS Cast app, older helpers) still gets the plain reply.
 
 No mDNS: this host has no working mDNS (`adb mdns services` lists nothing), and a plain
 broadcast has no daemon dependency on either side.
 """
+import hashlib
+import hmac
 import os
+import re
 import socket
 import sys
 import threading
@@ -31,6 +38,9 @@ import gbos_env  # noqa: E402
 PORT = int(os.environ.get("GB_DISCOVER_PORT", "8096"))
 VIDEO_PORT = int(os.environ.get("GB_PHONE_VIDEO_PORT", "8098"))
 INPUT_PORT = int(os.environ.get("GB_PHONE_INPUT_PORT", "8100"))
+
+
+_NONCE = re.compile(r"[0-9a-f]{16,64}")
 
 
 def log(msg):
@@ -66,7 +76,16 @@ def main():
         msg = data.decode("utf-8", "replace").strip()
         if "GBOSCAST" not in msg.upper():
             continue
-        reply = f"GBOSCAST {VIDEO_PORT} {INPUT_PORT}\n".encode()
+        parts = msg.split()
+        if len(parts) == 2 and _NONCE.fullmatch(parts[1]):
+            token = gbos_env._read_trimmed(os.path.join(gbos_env.STATE, "agent-token"))
+            if not token:
+                continue                        # nothing to sign with: a reply would be refused anyway
+            mac = hmac.new(token.encode(), f"GBOSCAST|{parts[1]}|{VIDEO_PORT}|{INPUT_PORT}".encode(),
+                           hashlib.sha256).hexdigest()
+            reply = f"GBOSCAST {VIDEO_PORT} {INPUT_PORT} {mac}\n".encode()
+        else:
+            reply = f"GBOSCAST {VIDEO_PORT} {INPUT_PORT}\n".encode()
         try:
             s.sendto(reply, addr)
             log(f"probe from {addr[0]} -> replied video={VIDEO_PORT}")
