@@ -202,6 +202,7 @@ def _push_touch_files(pixel):
     """The live touch injector is a jar run through app_process; ship it with the agent script."""
     if TOUCH_JAR.exists():
         adb(pixel, "push", str(TOUCH_JAR), "/data/local/tmp/gb-touch.jar")
+        phone_rearm.push_files_keystore(pixel)
         return True
     log(f"WARN: {TOUCH_JAR} missing — build it with touch_injector/build.sh (gestures use tap/swipe)")
     return False
@@ -402,9 +403,14 @@ class Rig:
                 return
             if gb == "resize":
                 tid = payload.get("taskId")
+                mode = payload.get("mode") or "portrait"
                 if tid:
-                    adb(self.serial, "shell", "am", "task", "resize", str(tid), "772", "80", "1148", "960")
-                    log(f"auto-resized task {tid} to 376x880 portrait")
+                    if mode == "desktop":
+                        adb(self.serial, "shell", "am", "task", "resize", str(tid), "320", "120", "1600", "885")
+                        log(f"auto-resized task {tid} to 1280x765 desktop")
+                    else:
+                        adb(self.serial, "shell", "am", "task", "resize", str(tid), "772", "80", "1148", "960")
+                        log(f"auto-resized task {tid} to 376x880 portrait")
                 return
             return
         if isinstance(payload, str):

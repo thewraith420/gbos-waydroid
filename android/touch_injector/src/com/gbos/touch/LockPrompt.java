@@ -63,7 +63,7 @@ final class LockPrompt {
      * frontend dump) and that flag is what blacks out our capture. The fingerprint lock screen and the "touch the
      * sensor" overlay are not secure and mirror fine, so they get no prompt. ~30 ms; only run while locked.
      */
-    private static boolean pinPadUp() {
+    static boolean pinPadUp() {
         Process p = null;
         try {
             p = Runtime.getRuntime().exec(new String[]{"dumpsys", "SurfaceFlinger", "--frontend"});
@@ -120,10 +120,10 @@ final class LockPrompt {
         poke();
     }
 
-    /** Report user activity (at most every 3 s) so a locked phone's 10 s lock-screen timeout doesn't fire. */
+    /** Report user activity (at most every 2 s) so a locked phone's 10 s lock-screen timeout doesn't fire. */
     static synchronized void poke() {
         long now = System.currentTimeMillis();
-        if (now - lastPokeMs < 3000) return;
+        if (now - lastPokeMs < 2000) return;
         lastPokeMs = now;
         try {
             if (pm == null) {
@@ -136,8 +136,8 @@ final class LockPrompt {
             for (Method m : pm.getClass().getMethods()) {
                 if (!m.getName().equals("userActivity")) continue;
                 Class<?>[] ps = m.getParameterTypes();
-                if (ps.length == 4) { m.invoke(pm, 0, t, 0, 0); return; }        // (displayId, time, event, flags)
-                if (ps.length == 3) { m.invoke(pm, t, 0, 0); return; }           // older: (time, event, flags)
+                if (ps.length == 4) { m.invoke(pm, 0, t, 2, 0); return; }        // USER_ACTIVITY_EVENT_TOUCH
+                if (ps.length == 3) { m.invoke(pm, t, 2, 0); return; }           // older: (time, event, flags)
             }
         } catch (Throwable e) {
             System.out.println("LOCK keep-awake failed: " + (e.getCause() != null ? e.getCause() : e));

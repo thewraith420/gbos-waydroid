@@ -23,6 +23,8 @@ Behaviour (chosen 2026-11-29):
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "lib"))
 import gbos_env  # noqa: E402
+import gb_phone_extras  # noqa: E402  phone battery + Do Not Disturb sync
+import gb_phone_media  # noqa: E402  phone now-playing as an MPRIS player
 import base64
 import ipaddress
 import json
@@ -38,7 +40,7 @@ from gi.repository import Gio, GLib  # noqa: E402
 
 PORT = int(os.environ.get("GB_PHONE_BRIDGE_PORT", "8093"))
 TOKEN = os.environ.get("GB_PHONE_TOKEN", "gbos-cast-v1")     # = CaptureService.INPUT_TOKEN on the phone
-LINK_DAEMON = (gbos_env.BRIDGE_IP, 8092)
+LINK_DAEMON = ("127.0.0.1", 8092)
 BLOCKLIST = os.path.expanduser("~/.config/gbos/notification-blocklist")
 ICON_DIR = os.path.join(gbos_env.STATE, "phone-icons")
 PHONE_SILENT_S = 10          # no heartbeat for this long = phone gone (its notifications stay until it says otherwise)
@@ -96,6 +98,11 @@ class Bridge:
         # screen instead of the notification's own screen (MEASURED 2026-11-29 21:26: cancel 0.84 s ahead of the open).
         self.activated = set()
         self.conn = None          # the phone's socket
+        self.media = gb_phone_media.PhoneMedia(
+            self.bus, self.send, log, playing_file=gbos_env.run_path("gb-phone-media-playing")
+        )
+        self.extras = gb_phone_extras.PhoneExtras(self.phone_ip, log)
+        self.extras.start()
         os.makedirs(ICON_DIR, exist_ok=True)
         self.bus.signal_subscribe(NOTIF_BUS, NOTIF_IFACE, "ActionInvoked", NOTIF_PATH, None,
                                   Gio.DBusSignalFlags.NONE, self._on_action)
@@ -184,10 +191,11 @@ class Bridge:
             threading.Thread(target=self._ask_reply, args=(key,), daemon=True).start()
 
     def _open_or_prompt(self, pkg, key):
-        """A clicked phone notification: open it in App Cast, or with GBOS off, ask whether to boot GBOS first. A dialog,
-        not a second notification: its buttons were too easy to miss (they only show when expanded)."""
+        """A clicked phone notification: open it in App Cast or native Direct Offstage; ask to boot GBOS only if needed."""
         if gbos_running():
             open_offstage(pkg, key)
+            return
+        if try_open_direct(pkg):
             return
         if _boot_lock.locked():
             return                     # already booting for an earlier click
@@ -228,6 +236,14 @@ class Bridge:
             ok = self.send({"t": "reply", "key": key, "text": text})
             log(f"reply {'sent' if ok else 'NOT sent (phone not connected)'}")
 
+    def phone_ip(self):
+        """The connected phone's address, or None."""
+        c = self.conn
+        try:
+            return c.getpeername()[0] if c is not None else None
+        except OSError:
+            return None
+
     # ---- phone connection
     def serve(self, conn, addr):
         ip = addr[0]
@@ -240,6 +256,11 @@ class Bridge:
             if f.readline(256).decode("utf-8", "replace").strip() != f"GBPHONE1 {TOKEN}":
                 log(f"refused {ip}: bad handshake")
                 return
+            if not gbos_env.trusted_phone(ip):
+                # The handshake's password is shared and public: without this, anything on the network could post
+                # notifications on the desktop and receive the replies typed to them.
+                log(f"refused {ip}: not our phone")
+                return
             conn.sendall(b"OK\n")
             with self.lock:
                 old, self.conn = self.conn, conn
@@ -249,6 +270,7 @@ class Bridge:
                 except OSError:
                     pass
             log(f"phone connected from {ip}")
+            threading.Thread(target=self._record_phone_ip, args=(ip,), daemon=True).start()
             threading.Thread(target=self._heartbeat, args=(conn,), daemon=True).start()
             for raw in f:
                 try:
@@ -264,18 +286,30 @@ class Bridge:
                     GLib.idle_add(self._main, self.reconcile, m.get("keys") or [])
                 elif t == "icon":
                     self._save_icon(m.get("pkg", ""), m.get("png", ""))
+                elif t == "media":
+                    GLib.idle_add(self._main, self.media.update, m)
                 elif t == "hello":
                     log(f"phone says hello: {m.get('dev', '?')} v{m.get('v')}")
+                    if m.get("dev"):
+                        self.media.identity = str(m["dev"])[:40]
         except (OSError, socket.timeout) as e:
             log(f"phone link ended: {type(e).__name__}")
         finally:
             with self.lock:
-                if self.conn is conn:
+                gone = self.conn is conn
+                if gone:
                     self.conn = None
+            if gone:
+                GLib.idle_add(lambda: (self.media.clear(), False)[1])
             try:
                 conn.close()
             except OSError:
                 pass
+
+    @staticmethod
+    def _record_phone_ip(ip):
+        if gbos_env.record_phone_ip(ip, verify_helper=True):
+            log(f"phone IP updated -> {ip}")
 
     @staticmethod
     def _main(fn, arg):
@@ -362,6 +396,19 @@ def boot_and_open(pkg, key):
         log(f"boot-and-open failed: {e}")
     finally:
         _boot_lock.release()
+
+
+def try_open_direct(pkg):
+    """Open `pkg` directly in a native Offstage window via loopback link daemon; returns True if opened."""
+    if not pkg:
+        return False
+    try:
+        with socket.create_connection(LINK_DAEMON, timeout=5) as s:
+            s.sendall(f"OPEN_APP {pkg}\n".encode())
+            rep = s.recv(512).decode("utf-8", "replace").strip()
+            return json.loads(rep).get("status") == "opened"
+    except (OSError, ValueError):
+        return False
 
 
 def open_offstage(pkg, key):

@@ -1,13 +1,17 @@
 package com.gbos.cast;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.drawable.AdaptiveIconDrawable;
 import android.graphics.drawable.Drawable;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 
 import java.io.BufferedOutputStream;
@@ -47,20 +51,78 @@ final class AppSync {
     private static final int TRIES = 12;
     private static final long RETRY_MS = 10_000;
 
+    /** Resend at least this often even with no install/uninstall seen (labels and icons change with updates too). */
+    private static final long STALE_MS = 12 * 3600_000L;
+    /** Installs come in bursts (Play updates several apps at once): one push this long after the last change. */
+    private static final long SETTLE_MS = 20_000;
+
     private static volatile boolean running;
+    /** The laptop's list may be out of date: true from process start until a push succeeds, and after each change. */
+    private static volatile boolean dirty = true;
+    private static volatile long lastOk;
+    private static BroadcastReceiver pkgReceiver;
+    private static final Handler main = new Handler(Looper.getMainLooper());
 
     private AppSync() {}
 
+    /** On every (re)connection to the laptop: push only if something changed or the last push is old. */
+    static void pushIfStale(Context c) {
+        if (dirty || System.currentTimeMillis() - lastOk > STALE_MS) pushAsync(c);
+    }
+
+    /** Watch installs / uninstalls / updates for as long as the notification listener runs (it's what keeps this
+     * process alive); each burst ends in one push, so a newly installed app shows on the laptop by itself. */
+    static synchronized void watchPackages(Context c) {
+        if (pkgReceiver != null) return;
+        final Context app = c.getApplicationContext();
+        final Runnable later = () -> pushAsync(app);
+        pkgReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context ctx, Intent i) {
+                // an update is REMOVED(replacing) + ADDED(replacing): the ADDED is enough
+                if (Intent.ACTION_PACKAGE_REMOVED.equals(i.getAction())
+                        && i.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return;
+                dirty = true;
+                main.removeCallbacks(later);
+                main.postDelayed(later, SETTLE_MS);
+            }
+        };
+        IntentFilter f = new IntentFilter();
+        f.addAction(Intent.ACTION_PACKAGE_ADDED);
+        f.addAction(Intent.ACTION_PACKAGE_REMOVED);
+        f.addDataScheme("package");
+        app.registerReceiver(pkgReceiver, f, Context.RECEIVER_EXPORTED);
+        Log.i(TAG, "watching app installs for the laptop's app list");
+    }
+
+    static synchronized void unwatchPackages(Context c) {
+        if (pkgReceiver == null) return;
+        try {
+            c.getApplicationContext().unregisterReceiver(pkgReceiver);
+        } catch (IllegalArgumentException ignored) {
+        }
+        pkgReceiver = null;
+    }
+
     static void pushAsync(Context c) {
-        if (running) return;
+        if (running) {
+            dirty = true;       // the running push may have collected before this change: the next connect resends
+            return;
+        }
         running = true;
+        dirty = false;
         final Context app = c.getApplicationContext();
         Thread t = new Thread(() -> {
+            boolean ok = false;
             try {
                 List<Entry> apps = collect(app);
                 Log.i(TAG, "collected " + apps.size() + " launcher apps");
                 for (int i = 1; i <= TRIES; i++) {
-                    if (push(app, apps)) return;
+                    if (push(app, apps)) {
+                        ok = true;
+                        lastOk = System.currentTimeMillis();
+                        return;
+                    }
                     try {
                         Thread.sleep(RETRY_MS);
                     } catch (InterruptedException e) {
@@ -71,6 +133,7 @@ final class AppSync {
             } catch (Throwable e) {
                 Log.e(TAG, "app sync failed", e);
             } finally {
+                if (!ok) dirty = true;
                 running = false;
             }
         }, "gbos-appsync");

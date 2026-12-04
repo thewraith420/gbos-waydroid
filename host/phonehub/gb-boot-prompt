@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """gb-boot-prompt: the "GBOS is off: Boot GBOS / Do Nothing" question for a phone notification clicked with GBOS off.
 
-Exit status 0 = Boot GBOS, 1 = Do Nothing (or closed). Its own window instead of zenity, so the GNOME extension can
-recognise it by a fixed app id (com.gbos.BootPrompt), close GNOME's notification list and focus it: zenity 4.1's
-question box did not carry its --title on the window, so the extension never matched it. A libadwaita alert dialog, so
-it follows the desktop's light/dark style and accent colour like any GNOME dialog.
+Exit status 0 = confirm action (e.g. Boot GBOS / Launch Full GBOS UI), 1 = cancel/do nothing (or closed).
+Its own window instead of zenity, so the GNOME extension can recognise it by a fixed app id (com.gbos.BootPrompt),
+close GNOME's notification list and focus it: zenity 4.1's question box did not carry its --title on the window,
+so the extension never matched it. A libadwaita alert dialog, so it follows the desktop's light/dark style and
+accent colour like any GNOME dialog.
 """
+import argparse
 import sys
 
 import gi
@@ -15,30 +17,44 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib  # noqa: E402
 
 APP_ID = "com.gbos.BootPrompt"
-result = {"boot": False}
 
 
-def on_activate(app):
-    # Presented without a parent, the alert dialog gets its own window: a normal GNOME alert, nothing behind it.
-    dialog = Adw.AlertDialog(heading="GBOS is off",
-                             body="GBOS isn't running, so this notification can't open on the laptop.")
-    dialog.add_response("nothing", "Do Nothing")
-    dialog.add_response("boot", "Boot GBOS")
-    dialog.set_response_appearance("boot", Adw.ResponseAppearance.SUGGESTED)
-    dialog.set_default_response("boot")
-    dialog.set_close_response("nothing")        # Esc / closing the window
-
-    def on_response(_d, response):
-        result["boot"] = response == "boot"
-        app.release()
-
-    dialog.connect("response", on_response)
-    app.hold()                                  # the dialog's window isn't an application window
-    dialog.present(None)
+def parse_args():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--heading", default="GBOS is off")
+    ap.add_argument("--body", default="GBOS isn't running, so this notification can't open on the laptop.")
+    ap.add_argument("--confirm", default="Boot GBOS")
+    ap.add_argument("--cancel", default="Do Nothing")
+    return ap.parse_args()
 
 
-GLib.set_prgname(APP_ID)                        # the Wayland app id the GNOME extension matches
-app = Adw.Application(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
-app.connect("activate", on_activate)
-app.run([])
-sys.exit(0 if result["boot"] else 1)
+def main():
+    opts = parse_args()
+    result = {"boot": False}
+
+    def on_activate(app):
+        # Presented without a parent, the alert dialog gets its own window: a normal GNOME alert, nothing behind it.
+        dialog = Adw.AlertDialog(heading=opts.heading, body=opts.body)
+        dialog.add_response("nothing", opts.cancel)
+        dialog.add_response("boot", opts.confirm)
+        dialog.set_response_appearance("boot", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("boot")
+        dialog.set_close_response("nothing")        # Esc / closing the window
+
+        def on_response(_d, response):
+            result["boot"] = response == "boot"
+            app.release()
+
+        dialog.connect("response", on_response)
+        app.hold()                                  # the dialog's window isn't an application window
+        dialog.present(None)
+
+    GLib.set_prgname(APP_ID)                        # the Wayland app id the GNOME extension matches
+    app = Adw.Application(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
+    app.connect("activate", on_activate)
+    app.run([])
+    sys.exit(0 if result["boot"] else 1)
+
+
+if __name__ == "__main__":
+    main()

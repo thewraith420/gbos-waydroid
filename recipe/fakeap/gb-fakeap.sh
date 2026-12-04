@@ -118,9 +118,13 @@ EOC
         # case. MEASURED 2026-11-29: with the radio pair not hearing each other (scans: 0 APs) this dropped eth1 for ~35 s
         # every 5 minutes for hours - each time cutting the Cross-Device LAN path and sending gb-lan into a re-apply storm -
         # and could never help. Backs off (5, 10, 20 ... 60 min) while joins keep failing.
+        # Android never scans on its own here (no request reaches the Wi-Fi stack), so the result list stayed empty and
+        # this check never passed: Wi-Fi then never joined at all (FOUND 2026-11-30; the radios hear each other fine, one
+        # scan showed the host's network at -30 dBm and the next pass joined). Ask for a scan first.
+        cmd wifi start-scan >/dev/null 2>&1; sleep 6
         visible=0; cmd wifi list-scan-results 2>/dev/null | grep -F -q "$want" && visible=1
         if [ $visible = 0 ]; then
-          [ "$NOTVIS_LOGGED" = 1 ] || echo "wifi not connected and '$want' not in wlan0's scan results (radio pair not linked?): leaving eth1 alone"
+          [ "$NOTVIS_LOGGED" = 1 ] || echo "wifi not connected and '$want' not in wlan0's scan results even after a scan: leaving eth1 alone"
           NOTVIS_LOGGED=1
           join "$want" ""
         elif [ $((now - ${LASTDANCE:-0})) -ge ${DANCE_GAP:-300} ] && [ -d /sys/class/net/eth1 ]; then

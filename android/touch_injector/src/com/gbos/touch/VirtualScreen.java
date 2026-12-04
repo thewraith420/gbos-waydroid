@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
+import android.hardware.display.VirtualDisplayConfig;
 import android.os.Looper;
 import android.os.Process;
 import android.view.Surface;
@@ -30,7 +31,8 @@ import java.lang.reflect.Method;
 final class VirtualScreen {
     // DisplayManager.VIRTUAL_DISPLAY_FLAG_* (several are @hide)
     private static final int PUBLIC = 1, OWN_CONTENT_ONLY = 1 << 3, SUPPORTS_TOUCH = 1 << 6,
-            ROTATES_WITH_CONTENT = 1 << 7, DESTROY_CONTENT_ON_REMOVAL = 1 << 8, TRUSTED = 1 << 10,
+            ROTATES_WITH_CONTENT = 1 << 7, DESTROY_CONTENT_ON_REMOVAL = 1 << 8,
+            SHOULD_SHOW_SYSTEM_DECORATIONS = 1 << 9, TRUSTED = 1 << 10,
             OWN_DISPLAY_GROUP = 1 << 11, ALWAYS_UNLOCKED = 1 << 12, TOUCH_FEEDBACK_DISABLED = 1 << 13,
             OWN_FOCUS = 1 << 14, DEVICE_DISPLAY_GROUP = 1 << 15;
 
@@ -41,6 +43,7 @@ final class VirtualScreen {
     private static VirtualDisplay vd;
     private static volatile int id = -1;
     private static int curW, curH, curDpi;
+    private static boolean curDecorated;
     /** Laptop touches arrive in the phone screen's pixels; times this gives virtual screen pixels. */
     static volatile float inputScale = 1f;
     private static Context context;
@@ -52,21 +55,76 @@ final class VirtualScreen {
         return id;
     }
 
+    static int height() {
+        return curH;
+    }
+
+    static int dpi() {
+        return curDpi;
+    }
+
     /** Create the display (once) or point it at a new encoder surface. */
     static synchronized int attach(Surface surface, int w, int h, int dpi) throws Exception {
+        return attach(surface, w, h, dpi, false);
+    }
+
+    /** Create the display (once) or point it at a new encoder surface, optionally decorated for Desktop Mode. */
+    static synchronized int attach(Surface surface, int w, int h, int dpi, boolean decorated) throws Exception {
+        if (vd != null && decorated != curDecorated) {
+            try { vd.release(); } catch (Throwable ignored) {}
+            vd = null;
+            id = -1;
+            curDecorated = false;
+            writeIdFile(null);
+        }
         if (vd == null) {
             DisplayManager dm = DisplayManager.class.getDeclaredConstructor(Context.class).newInstance(context());
             // No ROTATES_WITH_CONTENT: the display keeps the cast window's shape. With it, a portrait-locked app
             // (Facebook) rotated a wide 1920x930 display to portrait and the picture came out squeezed sideways,
             // with touches mapped through the rotation (MEASURED 2026-11-28). Without it, such apps are letterboxed.
             int flags = PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL
-                    | TRUSTED | OWN_DISPLAY_GROUP | ALWAYS_UNLOCKED | TOUCH_FEEDBACK_DISABLED | OWN_FOCUS
-                    | DEVICE_DISPLAY_GROUP;
-            vd = dm.createVirtualDisplay("gbos-vscreen", w, h, dpi, surface, flags);
+                    | TRUSTED | OWN_DISPLAY_GROUP | ALWAYS_UNLOCKED | TOUCH_FEEDBACK_DISABLED | OWN_FOCUS;
+            if (decorated) {
+                flags |= SHOULD_SHOW_SYSTEM_DECORATIONS;
+            } else {
+                flags |= DEVICE_DISPLAY_GROUP;
+            }
+            VirtualDisplayConfig.Builder b = new VirtualDisplayConfig.Builder("gbos-vscreen", w, h, dpi)
+                    .setSurface(surface)
+                    .setFlags(flags);
+            if (decorated) {
+                try { b.setHomeSupported(true); } catch (Throwable t) { System.out.println("VSCREEN setHomeSupported: " + t); }
+            }
+            try {
+                vd = dm.createVirtualDisplay(b.build());
+            } catch (Throwable t) {
+                if (!decorated) throw t;
+                System.out.println("VSCREEN desktop flags fallback (" + t + ")");
+                b.setFlags(flags | DEVICE_DISPLAY_GROUP);
+                vd = dm.createVirtualDisplay(b.build());
+            }
             id = vd.getDisplay().getDisplayId();
-            curW = w; curH = h; curDpi = dpi;
+            if (decorated) {
+                try {
+                    Class<?> sm = Class.forName("android.os.ServiceManager");
+                    Object wb = sm.getMethod("getService", String.class).invoke(null, "window");
+                    if (wb != null) {
+                        Object wm = Class.forName("android.view.IWindowManager$Stub")
+                                .getMethod("asInterface", Class.forName("android.os.IBinder")).invoke(null, wb);
+                        try { wm.getClass().getMethod("setShouldShowSystemDecors", int.class, boolean.class).invoke(wm, id, true); }
+                        catch (Throwable t) { System.out.println("VSCREEN setShouldShowSystemDecors: " + t); }
+                        try { wm.getClass().getMethod("setDisplayImePolicy", int.class, int.class).invoke(wm, id, 0 /* DISPLAY_IME_POLICY_LOCAL */); }
+                        catch (Throwable t) { System.out.println("VSCREEN setDisplayImePolicy: " + t); }
+                    }
+                } catch (Throwable t) {
+                    System.out.println("VSCREEN wm desktop config: " + t);
+                }
+            }
+            curW = w; curH = h; curDpi = dpi; curDecorated = decorated;
             writeIdFile(String.valueOf(id));
-            System.out.println("VSCREEN display " + id + " created " + w + "x" + h + "@" + dpi + "dpi");
+            System.out.println("VSCREEN display " + id + " created " + w + "x" + h + "@" + dpi + "dpi"
+                    + (decorated ? " (desktop)" : ""));
+            if (decorated) DesktopSupport.onDesktopDisplayCreated(id);
         } else {
             // New encoder surface first, then the new shape: resizing a display that has no surface left it never
             // drawing into the next one (MEASURED 2026-11-28: every stream after the first resize sent no frames).
@@ -78,6 +136,8 @@ final class VirtualScreen {
                 System.out.println("VSCREEN display " + id + " resized to " + w + "x" + h + "@" + dpi + "dpi");
             }
         }
+        // Keep ID_FILE in sync even across re-attaches/resizes (a mode switch may have removed it mid-transition).
+        writeIdFile(String.valueOf(id));
         // GBOS sends click coordinates in phone pixels for a phone-shaped stream and in stream pixels for a
         // window-shaped one (it tells them apart by aspect; ShellCast.offstageSize keeps the two distinct).
         int[] ph = phoneSize();
@@ -97,6 +157,58 @@ final class VirtualScreen {
         }
     }
 
+    /** Create an independent non-singleton VirtualDisplay for an external Offstage session. */
+    static synchronized VirtualDisplay createStandalone(String name, Surface surface, int w, int h, int dpi) throws Exception {
+        return createStandalone(name, surface, w, h, dpi, false);
+    }
+
+    /** Create an independent non-singleton VirtualDisplay, optionally decorated for Desktop Mode. */
+    static synchronized VirtualDisplay createStandalone(
+            String name, Surface surface, int w, int h, int dpi, boolean decorated) throws Exception {
+        DisplayManager dm = DisplayManager.class.getDeclaredConstructor(Context.class).newInstance(context());
+        int flags = PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL
+                | TRUSTED | OWN_DISPLAY_GROUP | ALWAYS_UNLOCKED | TOUCH_FEEDBACK_DISABLED | OWN_FOCUS;
+        if (decorated) {
+            flags |= SHOULD_SHOW_SYSTEM_DECORATIONS;
+        } else {
+            flags |= DEVICE_DISPLAY_GROUP;
+        }
+        VirtualDisplayConfig.Builder b = new VirtualDisplayConfig.Builder("gbos-" + name, w, h, dpi)
+                .setSurface(surface)
+                .setFlags(flags);
+        if (decorated) {
+            try { b.setHomeSupported(true); } catch (Throwable t) { System.out.println("VSCREEN setHomeSupported: " + t); }
+        }
+        VirtualDisplay out;
+        try {
+            out = dm.createVirtualDisplay(b.build());
+        } catch (Throwable t) {
+            if (!decorated) throw t;
+            System.out.println("VSCREEN desktop flags fallback (" + t + ")");
+            b.setFlags(flags | DEVICE_DISPLAY_GROUP);
+            out = dm.createVirtualDisplay(b.build());
+        }
+        int newId = out.getDisplay().getDisplayId();
+        if (decorated) {
+            try {
+                Class<?> sm = Class.forName("android.os.ServiceManager");
+                Object wb = sm.getMethod("getService", String.class).invoke(null, "window");
+                if (wb != null) {
+                    Object wm = Class.forName("android.view.IWindowManager$Stub")
+                            .getMethod("asInterface", Class.forName("android.os.IBinder")).invoke(null, wb);
+                    try { wm.getClass().getMethod("setShouldShowSystemDecors", int.class, boolean.class).invoke(wm, newId, true); }
+                    catch (Throwable t) { System.out.println("VSCREEN setShouldShowSystemDecors: " + t); }
+                    try { wm.getClass().getMethod("setDisplayImePolicy", int.class, int.class).invoke(wm, newId, 0); }
+                    catch (Throwable t) { System.out.println("VSCREEN setDisplayImePolicy: " + t); }
+                }
+            } catch (Throwable t) {
+                System.out.println("VSCREEN wm desktop config: " + t);
+            }
+            DesktopSupport.onDesktopDisplayCreated(newId);
+        }
+        return out;
+    }
+
     /** End of an Offstage session: close the display and the apps on it. */
     static synchronized void release(String why) {
         writeIdFile(null);
@@ -105,10 +217,11 @@ final class VirtualScreen {
         System.out.println("VSCREEN display " + id + " released (" + why + ")");
         vd = null;
         id = -1;
+        curDecorated = false;
     }
 
     /** The phone's screen in portrait pixels (the coordinate space of a mirrored cast). */
-    private static int[] phoneSize() {
+    static int[] phoneSize() {
         try {
             Class<?> g = Class.forName("android.hardware.display.DisplayManagerGlobal");
             Object dmg = g.getMethod("getInstance").invoke(null);
@@ -135,6 +248,13 @@ final class VirtualScreen {
      * createVirtualDisplay needs a Context that resolves system services (ShellContext wraps null). Build the system
      * context the way scrcpy does: a fresh ActivityThread installed as current, presented as com.android.shell.
      */
+    /** The shell's system context (built once), for other helper features (PhoneExtras). */
+    static Context systemContext() throws Exception {
+        synchronized (VirtualScreen.class) {
+            return context();
+        }
+    }
+
     private static Context context() throws Exception {
         if (context != null) return context;
         if (Looper.getMainLooper() == null) Looper.prepareMainLooper();
@@ -162,15 +282,29 @@ final class VirtualScreen {
 
     /** Start pkg's launcher activity on our display (moves its task here if it already runs on the phone). */
     static void launch(String pkg) {
-        int d = id;
-        if (d < 0 || pkg == null || !pkg.matches("[A-Za-z0-9._]{1,256}")) return;
+        launch(pkg, false);
+    }
+
+    /**
+     * fresh: clear the app's task and start it again (FLAG_ACTIVITY_NEW_TASK | CLEAR_TASK), so its window is rebuilt for
+     * the display as it is now. Used after a density switch: MEASURED 2026-12-01, YT Music keeps parts of its UI (top
+     * bar, mini-player, nav bar) at the density its window was created at, so they came out tiny or huge after Offstage
+     * switched between the phone's density and its own. Playback carries on (it lives in the app's service).
+     */
+    static void launch(String pkg, boolean fresh) {
+        launchOnDisplay(id, pkg, fresh);
+    }
+
+    /** Start or cleanly relaunch pkg on any VirtualDisplay id. */
+    static void launchOnDisplay(int displayId, String pkg, boolean fresh) {
+        if (displayId < 0 || pkg == null || !pkg.matches("[A-Za-z0-9._]{1,256}")) return;
         try {
             java.lang.Process p = Runtime.getRuntime().exec(new String[]{"sh", "-c",
                     "c=$(cmd package resolve-activity --brief -a android.intent.action.MAIN"
                             + " -c android.intent.category.LAUNCHER " + pkg + " | tail -n 1);"
-                            + " case \"$c\" in */*) am start --display " + d + " -n \"$c\" >/dev/null 2>&1 ;; esac"});
+                            + " case \"$c\" in */*) am start --display " + displayId + (fresh ? " -f 0x10008000" : "") + " -n \"$c\" >/dev/null 2>&1 ;; esac"});
             p.waitFor();
-            System.out.println("VSCREEN launched " + pkg + " on display " + d);
+            System.out.println("VSCREEN " + (fresh ? "restarted " : "launched ") + pkg + " on display " + displayId);
         } catch (Throwable t) {
             System.out.println("VSCREEN launch " + pkg + " failed: " + t);
         }

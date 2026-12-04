@@ -12,8 +12,16 @@ framework and logs the user out). Seen 3 times in one day of reconnects.
 
 The patch iterates copies (new ArrayList(entrySet()), new ArrayList(set)) and catches a
 ConcurrentModificationException from the copy itself (logs "GBOS: presence changed ..." and skips the rest of
-the replay) instead of crashing. No other method changes. The method's smali must match the known build exactly,
-otherwise this stops.
+the replay) instead of crashing.
+
+Second race, same service (MEASURED 2026-11-30, a Cross-Device reconnect after a network change):
+AssociationStore.broadcastChange() calls mRemoteListeners.broadcast() without a lock, so two association changes
+at once make RemoteCallbackList throw "beginBroadcast() called while already in a broadcast"; the exception goes
+back over binder to the caller and crashed the Cross-Device app. The patch runs that one broadcast() under a lock on
+the RemoteCallbackList, so a second broadcast waits for the first. The listener interface is oneway
+(IOnAssociationsChangedListener transacts with FLAG_ONEWAY), so the lock is held only while the calls are queued.
+
+No other methods change. Each method's smali must match the known build exactly, otherwise this stops.
 
 Rewrites classes.dex with baksmali/smali 2.5.2 (single-threaded, so the result is reproducible) and repacks the
 jar with every other entry byte-identical. Needs java and the two jars in $GBOS_TOOLS (smali-2.5.2.jar,
@@ -28,6 +36,41 @@ import zipfile
 CLASS = "com/android/server/companion/devicepresence/DevicePresenceProcessor.smali"
 SIG = (".method public setOnDevicePresenceEventListener([ILjava/lang/String;"
        "Landroid/companion/IOnDevicePresenceEventListener;)V")
+
+STORE_CLASS = "com/android/server/companion/association/AssociationStore.smali"
+STORE_SIG = ".method private broadcastChange(ILandroid/companion/AssociationInfo;)V"
+STORE_EDITS = [
+    # one more local register for the exception handler (p-registers renumber themselves)
+    ("""    .registers 9
+    .param p1, "changeType"    # I""",
+     """    .registers 10
+    .param p1, "changeType"    # I"""),
+    ("""    invoke-virtual {v4, v5}, Landroid/os/RemoteCallbackList;->broadcast(Ljava/util/function/BiConsumer;)V
+""",
+     """    monitor-enter v4
+
+    :try_start_gbos_bcast
+    invoke-virtual {v4, v5}, Landroid/os/RemoteCallbackList;->broadcast(Ljava/util/function/BiConsumer;)V
+
+    monitor-exit v4
+    :try_end_gbos_bcast
+    .catchall {:try_start_gbos_bcast .. :try_end_gbos_bcast} :catchall_gbos_bcast
+"""),
+    ("""    throw v1
+.end method""",
+     """    throw v1
+
+    :catchall_gbos_bcast
+    move-exception v6
+
+    :try_start_gbos_bcast_exit
+    monitor-exit v4
+    :try_end_gbos_bcast_exit
+    .catchall {:try_start_gbos_bcast_exit .. :try_end_gbos_bcast_exit} :catchall_gbos_bcast
+
+    throw v6
+.end method"""),
+]
 
 EDITS = [
     # outer loop over a copy of the map's entries; the try range starts here
@@ -103,8 +146,23 @@ def patch_smali(path):
     open(path, "w").write(s[:start] + m + s[end:])
 
 
+def patch_store(path):
+    s = open(path).read()
+    start = s.index(STORE_SIG)
+    end = s.index(".end method", start) + len(".end method")
+    m = s[start:end]
+    if "gbos_bcast" in m:
+        sys.exit("AssociationStore already patched")
+    for a, b in STORE_EDITS:
+        if m.count(a) != 1:
+            sys.exit("AssociationStore.broadcastChange differs from the supported build; not patching")
+        m = m.replace(a, b)
+    open(path, "w").write(s[:start] + m + s[end:])
+
+
 def java(jar, *args, heap="1600m"):
-    r = subprocess.run(["java", "-Xmx" + heap, "-jar", jar, *args], stdout=subprocess.PIPE,
+    heap = os.environ.get("GBOS_SMALI_HEAP", heap)     # lower it on a busy machine (e.g. 1100m)
+    r = subprocess.run(["nice", "java", "-Xmx" + heap, "-jar", jar, *args], stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, text=True)
     if r.returncode != 0:
         sys.exit("%s failed:\n%s" % (os.path.basename(jar), r.stdout[-4000:]))
@@ -133,6 +191,7 @@ def main():
                 f.write(z.read("classes.dex"))
         java(baksmali, "d", "-j", "1", os.path.join(work, "classes.dex"), "-o", os.path.join(work, "smali"), heap="1200m")
         patch_smali(os.path.join(work, "smali", CLASS))
+        patch_store(os.path.join(work, "smali", STORE_CLASS))
         java(smali, "a", "-j", "1", "-a", "30", os.path.join(work, "smali"), "-o", os.path.join(work, "new.dex"))
         new_dex = open(os.path.join(work, "new.dex"), "rb").read()
         with zipfile.ZipFile(src) as a, zipfile.ZipFile(dst, "w") as out:

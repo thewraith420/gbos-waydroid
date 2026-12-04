@@ -34,10 +34,41 @@ LATENCY_MS = int(os.environ.get("GB_AUDIO_LATENCY_MS", "60"))
 DELAY_MS = int(os.environ.get("GB_AUDIO_DELAY_MS", "0"))
 TOKEN = "gbos-cast-v1"          # same value as CaptureService.INPUT_TOKEN
 ACT = "com.google.ambient.streaming/.multidevicesync.appcast.receiver.AppCastActivity"
+OFFSTAGE_PID_FILE = gbos_env.run_path("gb-offstage-viewer.pid")
+OFFSTAGE_DIR = gbos_env.run_path("offstage")
 
 lock = threading.Lock()
-current = {"conn": None, "proc": None}
+current = {"conn": None, "proc": None, "mode": None}
 windows = {"n": 0}              # live AppCastActivity instances (a re-skin briefly has two)
+
+
+def offstage_open():
+    """True while any standalone libadwaita Offstage viewer process is alive."""
+    candidates = [OFFSTAGE_PID_FILE]
+    try:
+        for name in os.listdir(OFFSTAGE_DIR):
+            if name.endswith(".pid"):
+                candidates.append(os.path.join(OFFSTAGE_DIR, name))
+    except OSError:
+        pass
+    for path in candidates:
+        try:
+            pid = int(open(path).read().strip())
+            if pid > 0:
+                os.kill(pid, 0)
+                return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
+def desired_mode():
+    """Return 'OK' for Waydroid App Cast, 'OA' for standalone Offstage audio, or None if idle."""
+    if windows["n"] > 0:
+        return "OK"
+    if offstage_open():
+        return "OA"
+    return None
 
 
 def adb(*args, timeout=15):
@@ -61,8 +92,10 @@ def set_windows(n, why):
     publish_windows()
     if (was > 0) != (windows["n"] > 0):
         log(f"cast window {'OPEN' if windows['n'] else 'CLOSED'} ({why})")
-        if not windows["n"]:
-            drop_current("no cast window")
+        with lock:
+            cur_mode = current["mode"]
+        if not windows["n"] or (windows["n"] > 0 and cur_mode == "OA"):
+            drop_current("cast window mode changed")
 
 
 def initial_windows():
@@ -144,21 +177,36 @@ def read_header(conn):
     return buf.decode("ascii", "replace").strip()
 
 
+def watch_offstage():
+    """Poll standalone Offstage viewer PID so audio attaches/drops cleanly without Waydroid AppCastActivity."""
+    was = False
+    while True:
+        is_open = offstage_open()
+        if is_open != was:
+            was = is_open
+            log(f"offstage viewer {'OPEN' if is_open else 'CLOSED'}")
+            if not is_open and windows["n"] <= 0:
+                drop_current("offstage viewer closed")
+        time.sleep(0.5)
+
+
 def wait_for_window(conn):
-    """No cast window yet: hold this connection and answer "OK" the moment one opens, sending "." every 2 s meanwhile so
+    """No cast window yet: hold this connection and answer 'OK' or 'OA' the moment one opens, sending '.' every 2 s meanwhile so
     the phone knows the laptop is alive. The phone used to reconnect every 500 ms to ask again (~120 connections a
     minute, around the clock, while idle). An older phone helper reads the dots as a refusal and reconnects as before."""
     last = 0.0
-    while windows["n"] <= 0:
+    while True:
+        mode = desired_mode()
+        if mode is not None:
+            return mode
         now = time.time()
         if now - last >= 2:
             last = now
             try:
                 conn.sendall(b".")
             except OSError:
-                return False
+                return None
         time.sleep(0.25)
-    return True
 
 
 def heartbeat(conn):
@@ -190,6 +238,10 @@ def serve(conn, addr):
         if not private_peer(ip):
             log(f"refused {ip}: not a LAN address")
             return
+        if not gbos_env.trusted_phone(ip):
+            # The header's password is shared and public; the sender must be our proven phone.
+            log(f"refused {ip}: not our phone")
+            return
         hdr = read_header(conn)
         parts = (hdr or "").split()
         if len(parts) != 4 or parts[0] != "GBAUD1" or parts[1] != TOKEN:
@@ -199,16 +251,12 @@ def serve(conn, addr):
         if not (8000 <= rate <= 192000 and 1 <= channels <= 8):
             log(f"refused {ip}: odd format {rate} Hz x{channels}")
             return
-        if windows["n"] <= 0 and not wait_for_window(conn):
+        mode = desired_mode() or wait_for_window(conn)
+        if mode is None:
             return                      # the phone hung up while there was no cast window
-        proc = subprocess.Popen(
-            ["pw-cat", "--playback", "--raw", "--format", "s16", "--rate", str(rate),
-             "--channels", str(channels), "--latency", f"{LATENCY_MS}ms",
-             "--media-role", "Movie", "-"],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         with lock:
             old_conn, old_proc = current["conn"], current["proc"]
-            current.update(conn=conn, proc=proc)
+            current.update(conn=conn, proc=None, mode=mode)
         # a new cast replaces the old one at once
         for obj, how in ((old_conn, "close"), (old_proc, "kill")):
             if obj is not None:
@@ -216,20 +264,29 @@ def serve(conn, addr):
                     getattr(obj, how)()
                 except Exception:
                     pass
-        conn.sendall(b"OK\n")            # the phone mutes its own speaker only after this
+        conn.sendall((mode + "\n").encode("ascii"))  # the phone mutes its own speaker only after this
         # Heartbeat: one byte a second for as long as this window's link lives. If the laptop sleeps or drops off the
         # network the phone stops hearing it and, within ~3 s, treats the window as closed (panel back on, re-lock,
         # video paused) instead of waiting minutes for TCP to give up.
         threading.Thread(target=heartbeat, args=(conn,), daemon=True).start()
-        log(f"{ip} connected: {rate} Hz x{channels} -> pw-cat (latency {LATENCY_MS} ms, delay {DELAY_MS} ms)")
-        if DELAY_MS:
-            proc.stdin.write(b"\0" * (rate * channels * 2 * DELAY_MS // 1000))
+        log(f"{ip} connected ({mode}): {rate} Hz x{channels} -> pw-cat (latency {LATENCY_MS} ms, delay {DELAY_MS} ms)")
         conn.settimeout(None)
         total = 0
         while True:
             data = conn.recv(8192)
             if not data:
                 break
+            if proc is None:
+                proc = subprocess.Popen(
+                    ["pw-cat", "--playback", "--raw", "--format", "s16", "--rate", str(rate),
+                     "--channels", str(channels), "--latency", f"{LATENCY_MS}ms",
+                     "--media-role", "Movie", "-"],
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                with lock:
+                    if current["conn"] is conn:
+                        current["proc"] = proc
+                if DELAY_MS:
+                    proc.stdin.write(b"\0" * (rate * channels * 2 * DELAY_MS // 1000))
             total += len(data)
             proc.stdin.write(data)
             proc.stdin.flush()
@@ -243,7 +300,7 @@ def serve(conn, addr):
             pass
         with lock:
             if current["conn"] is conn:
-                current.update(conn=None, proc=None)
+                current.update(conn=None, proc=None, mode=None)
         if proc is not None:
             try:
                 proc.stdin.close()
@@ -259,6 +316,7 @@ def main():
     srv.listen(4)
     threading.Thread(target=watch_windows, daemon=True).start()
     threading.Thread(target=reconcile_windows, daemon=True).start()
+    threading.Thread(target=watch_offstage, daemon=True).start()
     log(f"listening on :{PORT} (pw-cat latency {LATENCY_MS} ms, delay {DELAY_MS} ms)")
     while True:
         conn, addr = srv.accept()

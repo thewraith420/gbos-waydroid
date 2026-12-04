@@ -51,13 +51,17 @@ final class PhoneBridge {
     private volatile boolean running = true;
     private volatile Socket sock;
 
+    private final PhoneMedia media;
+
     private PhoneBridge(NotificationListenerService l) {
         listener = l;
+        media = new PhoneMedia(l, this::queue);
     }
 
     static synchronized void start(NotificationListenerService l) {
         if (instance != null) instance.stop();
         instance = new PhoneBridge(l);
+        instance.media.start();
         Thread t = new Thread(instance::run, "gb-phone-bridge");
         t.setDaemon(true);
         t.start();
@@ -84,6 +88,7 @@ final class PhoneBridge {
 
     private void stop() {
         running = false;
+        media.stop();
         try { if (sock != null) sock.close(); } catch (Exception ignored) { }
     }
 
@@ -194,6 +199,8 @@ final class PhoneBridge {
             }
         } else if ("reply".equals(t) && !key.isEmpty()) {
             reply(key, m.optString("text"));
+        } else if ("mediactl".equals(t)) {
+            media.control(m.optString("cmd"));
         }
     }
 
@@ -252,6 +259,8 @@ final class PhoneBridge {
                 synchronized (iconsSent) { iconsSent.clear(); }
                 out.clear();
                 sendSnapshot();
+                media.resend();
+                AppSync.pushIfStale(listener);
                 Thread reader = new Thread(() -> readLoop(in, s), "gb-phone-bridge-in");
                 reader.setDaemon(true);
                 reader.start();

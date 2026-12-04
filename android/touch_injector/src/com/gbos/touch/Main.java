@@ -68,10 +68,17 @@ public class Main {
 
     public static void main(String[] args) throws Exception {
         PanelPower.recoverAfterKill();
+        TabletMode.recoverAfterKill();
+        MirrorPortrait.recoverAfterKill();
         // A panel left dark by ShellCast privacy must not outlive us (SIGTERM; a kill -9 cannot be caught, and then
         // the power button brings the panel back).
         Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
-            public void run() { ShellCast.restorePanel("touch injector exiting"); }
+            public void run() {
+                ShellCast.restorePanel("touch injector exiting");
+                TabletMode.shutdownRestore();    // restore phone's own screen size without blocking exit
+                MirrorPortrait.shutdownRestore();
+                OffstageStream.stop();
+            }
         }));
         if (args.length < 2) { System.out.println("usage: Main <port> <token> [allowedIp]"); System.exit(1); }
         int port = Integer.parseInt(args[0]);
@@ -92,6 +99,8 @@ public class Main {
             return;
         }
         System.out.println("TOUCH_READY port=" + port + " uid=" + android.os.Process.myUid());
+        // The phone's storage for the laptop's Files, over TLS (only if the laptop has pushed its keystore).
+        PhoneFiles.start(PhoneFiles.PORT, token);
 
         Thread guard = new Thread(new Runnable() {
             public void run() {
@@ -121,14 +130,15 @@ public class Main {
             boolean ok = s.getInetAddress().isLoopbackAddress() || (allowed != null && allowed.equals(peer))
                     || onLocalSubnet(s.getInetAddress());
             if (!ok) { System.out.println("refused " + peer); s.close(); continue; }
-            System.out.println("client " + peer);
+            // No "client <peer>" / "client gone" lines: every status poll from the laptop is a connection, and those two
+            // lines were most of a log that grew to 14k+ lines a day (MEASURED 2026-11-30). Errors are still logged.
             // One client at a time is the contract; a new one replaces the old.
             new Thread(new Runnable() { public void run() { serve(s, token); } }, "gb-touch-client").start();
         }
     }
 
     /** True when peer shares a subnet with any address this phone currently has (re-read per connection). */
-    private static boolean onLocalSubnet(InetAddress peer) {
+    static boolean onLocalSubnet(InetAddress peer) {
         byte[] p = peer.getAddress();
         try {
             for (Enumeration<NetworkInterface> e = NetworkInterface.getNetworkInterfaces(); e.hasMoreElements();) {
@@ -170,6 +180,34 @@ public class Main {
         return false;
     }
 
+    // 0/null = legacy auto, 1 = Display 0 mirror, 2 = Offstage VirtualScreen (raw stream coords).
+    private static final ThreadLocal<Integer> CONN_TARGET = new ThreadLocal<Integer>();
+    private static final ThreadLocal<String> CONN_OFFSTAGE_SID = new ThreadLocal<String>();
+    private static int activeFingerDisplay = -1;
+
+    private static int resolvedDisplayId() {
+        Integer t = CONN_TARGET.get();
+        if (t != null) {
+            if (t == 1) return -1;
+            if (t == 2) {
+                String sid = CONN_OFFSTAGE_SID.get();
+                if (OffstageStream.isMirrorSid(sid)) return -1;
+                return OffstageStream.displayIdFor(sid);
+            }
+        }
+        return ShellCast.inputDisplayId();
+    }
+
+    /** Touch coordinates arrive in phone-screen pixels for mirror, or stream pixels for Offstage2 / VirtualScreen. */
+    private static float resolvedScale() {
+        Integer t = CONN_TARGET.get();
+        if (t != null) {
+            if (t == 1) return 1f;
+            if (t == 2) return OffstageStream.inputScaleFor(CONN_OFFSTAGE_SID.get());
+        }
+        return vscreenScale();
+    }
+
     private static void serve(Socket s, String token) {
         try {
             s.setTcpNoDelay(true);
@@ -182,7 +220,21 @@ public class Main {
                 ShellCast.updateHost(s.getInetAddress().getHostAddress());
                 String v = p[1];
                 try {
-                    if (v.equals("ping")) { out.write("pong v15 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize\n".getBytes()); out.flush(); }
+                    if (v.equals("ping")) { out.write("pong v39 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock\n".getBytes()); out.flush(); }
+                    else if (v.equals("target") && p.length >= 3) {
+                        if ("mirror".equals(p[2])) {
+                            CONN_TARGET.set(1);
+                            CONN_OFFSTAGE_SID.remove();
+                        } else if ("offstage".equals(p[2])) {
+                            CONN_TARGET.set(2);
+                            if (p.length >= 4) CONN_OFFSTAGE_SID.set(p[3]);
+                            else CONN_OFFSTAGE_SID.remove();
+                        } else {
+                            CONN_TARGET.set(0);
+                            CONN_OFFSTAGE_SID.remove();
+                        }
+                        out.write("ok\n".getBytes()); out.flush();
+                    }
                     else if (v.equals("agentport")) {
                         // The gesture agent's current port (it falls back to 8100+ when 8099 is still in TIME_WAIT
                         // after a restart); the laptop relay asks when its connection to the agent is refused.
@@ -194,6 +246,10 @@ public class Main {
                         } catch (Throwable ignored) {}
                         out.write(("agentport " + ap + "\n").getBytes()); out.flush();
                     }
+                    else if (v.equals("battery")) { out.write((PhoneExtras.battery() + "\n").getBytes()); out.flush(); }
+                    else if (v.equals("dnd")) { out.write((PhoneExtras.dnd(p.length >= 3 ? p[2] : "status") + "\n").getBytes()); out.flush(); }
+                    else if (v.equals("unlock")) { out.write("unlock failed use-tls\n".getBytes()); out.flush(); }   // the PIN goes only over PhoneFiles' TLS port
+                    else if (v.equals("ring")) { out.write((PhoneExtras.ring(p.length >= 3 ? p[2] : "on") + "\n").getBytes()); out.flush(); }
                     else if (v.equals("fg")) { out.write(("fg " + queryForegroundPackage() + "\n").getBytes()); out.flush(); }
                     else if (v.equals("cast")) {
                         String sub = p.length >= 3 ? p[2] : "status";
@@ -201,6 +257,8 @@ public class Main {
                             ShellCast.start(p.length >= 4 ? p[3] : s.getInetAddress().getHostAddress());
                         } else if ("stop".equals(sub)) {
                             ShellCast.stop();
+                        } else if ("pocket".equals(sub) && p.length >= 4) {
+                            ShellCast.setPocket(p[3]);
                         } else if ("privacy".equals(sub) && p.length >= 4) {
                             ShellCast.setPrivacy("on".equals(p[3]));
                         } else if ("zoom".equals(sub) && p.length >= 4) {
@@ -209,8 +267,55 @@ public class Main {
                             ShellCast.setOffstageSize(Integer.parseInt(p[3]), Integer.parseInt(p[4]), Integer.parseInt(p[5]));
                         } else if ("vscreen".equals(sub) && p.length >= 4) {
                             ShellCast.setVscreen("on".equals(p[3]));
+                        } else if ("audio".equals(sub) && p.length >= 4) {
+                            ShellCast.setCastAudio("on".equals(p[3]) || "laptop".equals(p[3]));
+                        } else if ("offstage".equals(sub) && p.length >= 4) {
+                            String act = p[3];
+                            if ("start".equals(act) && p.length >= 9) {
+                                String host = p[4];
+                                int pt = Integer.parseInt(p[5]);
+                                int w = Integer.parseInt(p[6]);
+                                int h = Integer.parseInt(p[7]);
+                                int dpi = Integer.parseInt(p[8]);
+                                String pkg = p.length >= 10 ? p[9] : null;
+                                OffstageStream.start(host, pt, w, h, dpi, pkg);
+                            } else if ("resize".equals(act) && p.length >= 7) {
+                                OffstageStream.resize(Integer.parseInt(p[4]), Integer.parseInt(p[5]), Integer.parseInt(p[6]));
+                            } else if ("launch".equals(act) && p.length >= 5) {
+                                OffstageStream.launchApp(p[4]);
+                            } else if ("stop".equals(act)) {
+                                OffstageStream.stop();
+                            }
+                            out.write((OffstageStream.statusLine() + "\n").getBytes());
+                            out.flush();
+                            continue;
+                        } else if ("offstage2".equals(sub) && p.length >= 4) {
+                            String act = p[3];
+                            if ("start".equals(act) && p.length >= 10) {
+                                String sid = p[4];
+                                String host = p[5];
+                                int pt = Integer.parseInt(p[6]);
+                                int w = Integer.parseInt(p[7]);
+                                int h = Integer.parseInt(p[8]);
+                                int dpi = Integer.parseInt(p[9]);
+                                String pkg = p.length >= 11 ? p[10] : null;
+                                OffstageStream.start(sid, host, pt, w, h, dpi, pkg);
+                            } else if ("resize".equals(act) && p.length >= 8) {
+                                OffstageStream.resize(p[4], Integer.parseInt(p[5]), Integer.parseInt(p[6]), Integer.parseInt(p[7]));
+                            } else if ("launch".equals(act) && p.length >= 6) {
+                                OffstageStream.launchApp(p[4], p[5]);
+                            } else if ("stop".equals(act) && p.length >= 5) {
+                                OffstageStream.stop(p[4]);
+                            } else if ("shade".equals(act) && p.length >= 5) {
+                                OffstageStream.toggleShade(p[4]);
+                            }
+                            out.write((OffstageStream.statusLine() + "\n").getBytes());
+                            out.flush();
+                            continue;
                         } else if ("lockprompt".equals(sub) && p.length >= 4) {
                             LockPrompt.forced = "on".equals(p[3]);   // test hook: prompt without locking
+                        } else if ("seed".equals(sub)) {
+                            DesktopSupport.syncLauncherSeed();
                         }
                         out.write((ShellCast.statusLine() + "\n").getBytes());
                         out.flush();
@@ -231,10 +336,11 @@ public class Main {
             System.out.println("client error: " + t);
         } finally {
             // The laptop went away mid-gesture or mid-key: never leave a finger or modifier down.
+            CONN_TARGET.remove();
+            CONN_OFFSTAGE_SID.remove();
             synchronized (fingers) { cancelAll(); }
             synchronized (heldKeys) { cancelAllKeys(); }
             try { s.close(); } catch (Throwable ignored) {}
-            System.out.println("client gone");
         }
     }
 
@@ -253,9 +359,30 @@ public class Main {
         ShellCast.afterWake();
     }
 
+    /** Lock the phone (screen off; the keyguard comes on). */
+    static void sleepPhone() {
+        injectKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SLEEP, 0, 0);
+        injectKey(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_SLEEP, 0, 0);
+    }
+
+    /** One key press on the phone's own display (never redirected to Offstage, not counted by the lock prompt): the
+     * pocket-mode unlock types the PIN with this. Waits until each event is handled so the digits arrive in order. */
+    static void typeOnPhone(int keyCode, int meta) {
+        long now = SystemClock.uptimeMillis();
+        for (int action : new int[]{KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP}) {
+            KeyEvent ev = new KeyEvent(now, SystemClock.uptimeMillis(), action, keyCode, 0, meta,
+                    KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+            try {
+                inject.invoke(inputManager, ev, 2 /* INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH */);
+            } catch (Throwable t) {
+                System.out.println("key inject failed: " + t);
+            }
+        }
+    }
+
     private static long lastWakeAt;
     private static boolean wakeIfDozing() {
-        if (!ShellCast.windowOpen()) return true;
+        if (!ShellCast.windowOpen() && !OffstageStream.isActive()) return true;
         long now = SystemClock.uptimeMillis();
         if (now - lastWakeAt < 1500 || PanelPower.isInteractive()) return true;
         lastWakeAt = now;
@@ -274,7 +401,7 @@ public class Main {
      * Power-ish keys stay on the phone: they are about the phone, not the app.
      */
     private static void target(android.view.InputEvent ev, int keyCode) {
-        int d = ShellCast.inputDisplayId();
+        int d = resolvedDisplayId();
         if (d < 0) return;
         if (keyCode == KeyEvent.KEYCODE_WAKEUP || keyCode == KeyEvent.KEYCODE_SLEEP || keyCode == KeyEvent.KEYCODE_POWER) return;
         try {
@@ -361,11 +488,51 @@ public class Main {
         return t;
     }
 
+    private static float desktopWallpaperDownY = -1f;
+    private static boolean desktopWallpaperSuppressed;
+    private static boolean desktopStatusBarTouch;
+    private static float desktopStatusBarDownY;
+    private static boolean desktopShadeTriggered;
+    private static int activeDesktopDisplay = -1;
+
     private static void down(int id, float x, float y) {
         synchronized (fingers) {
             lastEventAt = SystemClock.uptimeMillis();
+            int targetD = resolvedDisplayId();
+            if (!fingers.isEmpty() && activeFingerDisplay != targetD) cancelAll();
+            activeFingerDisplay = targetD;
             if (indexOf(id) >= 0) { move(id, x, y); return; }
             if (fingers.size() >= MAX_FINGERS) return;
+            if (fingers.isEmpty()) {
+                desktopWallpaperSuppressed = false;
+                desktopStatusBarTouch = false;
+                desktopShadeTriggered = false;
+                boolean isDesk = ShellCast.isDesktopMode() || OffstageStream.isDesktopDisplay(targetD);
+                int deskD = isDesk ? (targetD >= 0 ? targetD : VirtualScreen.id()) : -1;
+                activeDesktopDisplay = deskD;
+                float scaledY = isDesk ? y : (y * vscreenScale());
+                int vd = isDesk ? OffstageStream.dpiForDisplay(deskD) : VirtualScreen.dpi();
+                float sbH = Math.max(30f, 32f * (vd > 0 ? vd : 180) / 160f);
+                if (isDesk && scaledY >= 0f && scaledY <= sbH) {
+                    // Intercept top status-bar touches/pulldowns so SystemUI never opens NotificationShade on display 0.
+                    desktopStatusBarTouch = true;
+                    desktopStatusBarDownY = scaledY;
+                    return;
+                }
+                int vh = isDesk ? OffstageStream.heightForDisplay(deskD) : VirtualScreen.height();
+                boolean checkDeskLauncher = ShellCast.desktopLauncherFocused();
+                if (!checkDeskLauncher && isDesk && deskD >= 0) {
+                    String dTop = topPackageOnDisplay(deskD);
+                    checkDeskLauncher = (dTop == null || "com.google.android.apps.nexuslauncher".equals(dTop)
+                            || "com.android.launcher3".equals(dTop));
+                }
+                if (checkDeskLauncher && vh > 0 && scaledY < vh * 0.81f) {
+                    desktopWallpaperDownY = scaledY;
+                } else {
+                    desktopWallpaperDownY = -1f;
+                }
+            }
+            if (desktopStatusBarTouch || desktopWallpaperSuppressed) return;
             fingers.add(new float[]{id, x, y});
             int idx = fingers.size() - 1;
             int action;
@@ -384,6 +551,26 @@ public class Main {
     private static void move(int id, float x, float y) {
         synchronized (fingers) {
             lastEventAt = SystemClock.uptimeMillis();
+            if (desktopStatusBarTouch) {
+                float dy = (activeDesktopDisplay >= 0 ? y : y * vscreenScale()) - desktopStatusBarDownY;
+                if (!desktopShadeTriggered && dy > 36f) {
+                    desktopShadeTriggered = true;
+                    int dd = activeDesktopDisplay >= 0 ? activeDesktopDisplay : VirtualScreen.id();
+                    DesktopSupport.openShadeAsync(dd, false);
+                }
+                return;
+            }
+            if (desktopWallpaperSuppressed) return;
+            if (desktopWallpaperDownY >= 0f) {
+                float scaledY = activeDesktopDisplay >= 0 ? y : (y * vscreenScale());
+                if (Math.abs(scaledY - desktopWallpaperDownY) > 16f) {
+                    // Cancel before Pixel Launcher's workspace triggers NotificationShade/All-Apps on display 0.
+                    desktopWallpaperSuppressed = true;
+                    desktopWallpaperDownY = -1f;
+                    cancelAll();
+                    return;
+                }
+            }
             int i = indexOf(id);
             if (i < 0) return;
             float[] fg = fingers.get(i);
@@ -397,6 +584,24 @@ public class Main {
         synchronized (fingers) {
             long now = SystemClock.uptimeMillis();
             lastEventAt = now;
+            if (desktopStatusBarTouch) {
+                boolean wasTriggered = desktopShadeTriggered;
+                float dy = Math.abs((activeDesktopDisplay >= 0 ? y : y * vscreenScale()) - desktopStatusBarDownY);
+                desktopStatusBarTouch = false;
+                desktopShadeTriggered = false;
+                if (!wasTriggered && dy <= 24f) {
+                    int dd = activeDesktopDisplay >= 0 ? activeDesktopDisplay : VirtualScreen.id();
+                    DesktopSupport.openShadeAsync(dd, true);
+                }
+                return;
+            }
+            if (desktopWallpaperSuppressed) {
+                if (fingers.isEmpty()) {
+                    desktopWallpaperSuppressed = false;
+                    desktopWallpaperDownY = -1f;
+                }
+                return;
+            }
             int i = indexOf(id);
             if (i < 0) return;
             float[] fg = fingers.get(i);
@@ -413,11 +618,17 @@ public class Main {
                 : (MotionEvent.ACTION_POINTER_UP | (i << MotionEvent.ACTION_POINTER_INDEX_SHIFT));
             send(action, evT);
             fingers.remove(i);
+            if (fingers.isEmpty()) {
+                desktopWallpaperDownY = -1f;
+                ShellCast.invalidateDesktopTop();
+            }
         }
     }
 
     /** Caller holds the fingers lock. */
     private static void cancelAll() {
+        desktopStatusBarTouch = false;
+        desktopShadeTriggered = false;
         if (fingers.isEmpty()) return;
         send(MotionEvent.ACTION_CANCEL, resolveEventTime(false));
         fingers.clear();
@@ -439,7 +650,7 @@ public class Main {
         pc.setAxisValue(MotionEvent.AXIS_VSCROLL, vs);
         pc.setAxisValue(MotionEvent.AXIS_HSCROLL, hs);
         coords[0] = pc;
-        float k = vscreenScale();
+        float k = resolvedScale();
         if (k != 1f) { coords[0].x *= k; coords[0].y *= k; }
         MotionEvent ev = MotionEvent.obtain(now, now, MotionEvent.ACTION_SCROLL, 1, props, coords,
                 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
@@ -466,7 +677,7 @@ public class Main {
             pp.toolType = MotionEvent.TOOL_TYPE_FINGER;
             props[i] = pp;
             PointerCoords pc = new PointerCoords();
-            float k = vscreenScale();
+            float k = resolvedScale();
             pc.x = fg[1] * k; pc.y = fg[2] * k;
             pc.pressure = 1f; pc.size = 1f;
             coords[i] = pc;
@@ -496,6 +707,7 @@ public class Main {
         // Open/Home), so fg reported the empty virtual screen ("none") and Chrome opened on the phone never surfaced.
         int d = ShellCast.windowOpen() ? ShellCast.inputDisplayId() : -1;
         if (d >= 0) {
+            if (ShellCast.isDesktopMode()) return "offstage-desktop";
             // No app left on the Offstage display (e.g. it was reopened on the phone, which moves its task back): the
             // laptop closes the now-blank cast window when it sees this.
             String pkg = topPackageOnDisplay(d);
@@ -562,7 +774,12 @@ public class Main {
                 }
             } catch (Throwable ignored) {}
 
-            // Focused root task -> topActivity packageName
+            // Display 0's own top task (avoid picking up a focused Offstage virtual display).
+            String top0 = topPackageOnDisplay(0);
+            if (top0 != null && !top0.isEmpty()) return top0;
+            if (OffstageStream.isActive()) return "none";
+
+            // Focused root task fallback -> topActivity packageName
             Object ab = getSvc.invoke(null, "activity_task");
             if (ab != null) {
                 Object atm = Class.forName("android.app.IActivityTaskManager$Stub")
@@ -596,7 +813,8 @@ public class Main {
             return;
         }
         // Offstage: the app lives on our display; Home would act on the phone's screen, which isn't ours to touch.
-        if (ShellCast.inputDisplayId() < 0) {
+        Integer tgt = CONN_TARGET.get();
+        if (resolvedDisplayId() < 0 && (tgt == null || tgt != 2)) {
             try {
                 injectKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_HOME, 0, 0);
                 injectKey(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_HOME, 0, 0);

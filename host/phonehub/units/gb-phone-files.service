@@ -1,0 +1,13 @@
+[Unit]
+Description=GBOS phone files: the phone's storage in GNOME Files over TLS (local WebDAV :8141)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 @PHONEHUB@/gb-phone-files.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

@@ -16,6 +16,10 @@
     background-color: #3584e4;
 }
 
+.gbos-dot-direct {
+    background-color: #2ec4b6;
+}
+
 .gbos-dot-paused {
     background-color: #f5c211;
 }
@@ -44,13 +48,34 @@
     font-size: 0.88em;
 }
 
-.gbos-open-btn {
+.gbos-open-row {
+    spacing: 8px;
     margin-top: 4px;
+}
+
+.gbos-open-btn {
     padding: 7px 14px;
     border-radius: 99px;
     background-color: #3584e4;
     color: #ffffff;
     font-weight: bold;
+}
+
+.gbos-open-btn-secondary {
+    padding: 7px 14px;
+    border-radius: 99px;
+    background-color: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+    font-weight: bold;
+}
+
+.gbos-open-btn-secondary:hover,
+.gbos-open-btn-secondary:focus {
+    background-color: rgba(255, 255, 255, 0.22);
+}
+
+.gbos-open-btn-secondary:active {
+    background-color: rgba(255, 255, 255, 0.10);
 }
 
 .gbos-open-btn:hover,

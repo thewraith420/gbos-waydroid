@@ -201,13 +201,11 @@ function mapToPixelFloat(tx,ty,svW,svH){
 // Kotlin's Unit singleton, retained once. Every suppressed coroutine (kkp.b / kjq.b) must return
 // something compatible with java.lang.Object; a wrapper captured later can be invalidated by the
 // moving GC that resumes once media is flowing, which then throws on the next call.
-var UNIT=null, KJQ_HOOKED=false;
+var KJQ_HOOKED=false;
 function unitSentinel(){
-  if(!UNIT){ try{ UNIT=Java.retain(Java.use(PKG+N_UNIT).a.value); }catch(e){ log('WARN',N_UNIT+'.a retain: '+e); } }
-  return UNIT;   // null is still Object-compatible if the lookup ever fails
+  try{ return Java.use(PKG+N_UNIT).a.value; }catch(e){ return null; }
 }
-try{ unitSentinel(); }catch(e){}
-var DOWN_P_RAW=null, DOWN_IN_PHONE=false, DOWN_T=0, RAW_DOWN_X=0, RAW_DOWN_Y=0, IS_MULTI=false;
+var DOWN_P_RAW=null, DOWN_IN_PHONE=false, DOWN_T=0, RAW_DOWN_X=0, RAW_DOWN_Y=0, RAW_WIN_DOWN_X=0, RAW_WIN_DOWN_TY=0, VIS_DOWN_W=0, VIS_DOWN_H=0, IS_MULTI=false;
 // LIVE TOUCH (2026-11-02). Until now a gesture was only acted on at RELEASE: a drag became one swipe of
 // 160-350 ms replayed after the finger lifted, so the phone never followed the finger (and long-press,
 // hold-and-drag and pinch were impossible). Now DOWN / MOVE / UP are streamed as they happen
@@ -226,12 +224,26 @@ function liveXY(tx,ty,svW,svH){
 function liveSend(verb,id,xy,dtMs){
   sendLine('touch '+verb+' '+id+' '+xy[0]+' '+xy[1]+(dtMs!==undefined?(' '+dtMs):'')+'\n');
 }
-// Edge-gesture zones (system bars / Back swipes), sized for the phone and scaled to an Offstage window's pixels -
-// MEASURED 2026-11-28: fixed 90 px zones covered half of a 352 px-wide Offstage window, so most taps there were
-// handed to the agent as plain taps (on the phone's own screen) instead of live touch.
-function inSystemStrip(px,py){
-  var kx = PIXEL_W / PHONE_W, ky = PIXEL_H / PHONE_H;
-  return px<=90*kx || px>=PIXEL_W-90*kx || py<=100*ky || py>=PIXEL_H-110*ky;
+// Edge-gesture zones (system bars / Back swipes) in visible-stream window pixels.
+var IS_DESKTOP_MODE = false;
+function visibleRect(svW, svH){
+  var vw = svW * FIT_X, vh = svH * FIT_Y;
+  return [(svW - vw) * 0.5, (svH - vh) * 0.5, vw, vh];
+}
+function edgeMargins(visW, visH){
+  return [
+    IS_DESKTOP_MODE ? Math.min(32, visW * 0.03) : Math.min(80, visW * 0.14),   // left/right Edge Back strip (visible px)
+    IS_DESKTOP_MODE ? Math.min(36, visH * 0.05) : Math.min(56, visH * 0.10),   // top status-bar / pulldown strip
+    IS_DESKTOP_MODE ? 0 : Math.min(96, visH * 0.12)                            // 0 in Desktop: taskbar receives live clicks
+  ];
+}
+function inSystemStrip(visX, visY, visW, visH){
+  if(visW <= 0 || visH <= 0) return false;
+  var m = edgeMargins(visW, visH);
+  return (visX >= 0 && visX <= m[0])
+      || (visX <= visW && visX >= visW - m[0])
+      || (visY >= 0 && visY <= m[1])
+      || (m[2] > 0 && visY <= visH && visY >= visH - m[2]);
 }
 var lastScrollT=0, SCROLL_DEBOUNCE=180, BASE_SCROLL_DIST=550;
 var SV_HOOKED=false, INPUT_LISTENERS=[];
@@ -382,14 +394,19 @@ function handleNativeTouch(action, ptrCount, winX0, winY0, winX1, winY1, evTime)
       DOWN_P_RAW = null;
       return;
     }
-    RAW_DOWN_X = winX0;
-    RAW_DOWN_Y = ty0;
+    var vr0 = visibleRect(svW, svH);
+    RAW_DOWN_X = winX0 - vr0[0];
+    RAW_DOWN_Y = rawTy0 - vr0[1];
+    RAW_WIN_DOWN_X = winX0;
+    RAW_WIN_DOWN_TY = ty0;
+    VIS_DOWN_W = vr0[2];
+    VIS_DOWN_H = vr0[3];
     DOWN_P_RAW = mapToPixelRaw(tx0, ty0, svW, svH);
     DOWN_IN_PHONE = (mapToPixel(tx0, ty0, svW, svH)!==null);
     DOWN_T = evTime;
     IS_MULTI = false;
     LIVE_ON = false; LIVE_NPTR = 0;
-    if(!FO.noLiveTouch && DOWN_IN_PHONE && !inSystemStrip(DOWN_P_RAW[0], DOWN_P_RAW[1])){
+    if(!FO.noLiveTouch && DOWN_IN_PHONE && !inSystemStrip(RAW_DOWN_X, RAW_DOWN_Y, VIS_DOWN_W, VIS_DOWN_H)){
       var xy0 = liveXY(tx0, ty0, svW, svH);
       LIVE_ON = true; LIVE_NPTR = 1; LIVE_LAST_T = evTime;
       LIVE_LAST_X = xy0[0]; LIVE_LAST_Y = xy0[1];
@@ -420,8 +437,13 @@ function handleNativeTouch(action, ptrCount, winX0, winY0, winX1, winY1, evTime)
     }
     IS_MULTI = true;
     if(ptrCount>=2){
-      RAW_DOWN_X = (winX0 + winX1) * 0.5;
-      RAW_DOWN_Y = (ty0 + ty1) * 0.5;
+      var vr5 = visibleRect(svW, svH);
+      RAW_WIN_DOWN_X = (winX0 + winX1) * 0.5;
+      RAW_WIN_DOWN_TY = (ty0 + ty1) * 0.5;
+      RAW_DOWN_X = RAW_WIN_DOWN_X - vr5[0];
+      RAW_DOWN_Y = RAW_WIN_DOWN_TY - vr5[1];
+      VIS_DOWN_W = vr5[2];
+      VIS_DOWN_H = vr5[3];
       var mtx = (tx0 + tx1) * 0.5, mty = (ty0 + ty1) * 0.5;
       DOWN_P_RAW = mapToPixelRaw(mtx, mty, svW, svH);
       DOWN_IN_PHONE = (mapToPixel(mtx, mty, svW, svH)!==null);
@@ -441,11 +463,12 @@ function handleNativeTouch(action, ptrCount, winX0, winY0, winX1, winY1, evTime)
       return;
     }
     if(DOWN_P_RAW){
-      var rawUpX = winX0, rawUpY = ty0;
+      var vrUp = visibleRect(svW, svH);
+      var rawUpX = winX0 - vrUp[0], rawUpY = rawTy0 - vrUp[1];
       var upTx = tx0, upTy = ty0;
       if(action===6 && ptrCount>=2){
-        rawUpX = (winX0 + winX1) * 0.5;
-        rawUpY = (ty0 + ty1) * 0.5;
+        rawUpX = (winX0 + winX1) * 0.5 - vrUp[0];
+        rawUpY = ((winY0 + winY1) * 0.5 - SV_TOP) - vrUp[1];
         upTx = (tx0 + tx1) * 0.5;
         upTy = (ty0 + ty1) * 0.5;
       }
@@ -454,10 +477,14 @@ function handleNativeTouch(action, ptrCount, winX0, winY0, winX1, winY1, evTime)
       var rawDist = Math.sqrt(rawDx*rawDx + rawDy*rawDy);
       var rawDur = Math.max(50, evTime - DOWN_T);
 
+      var visW = VIS_DOWN_W || vrUp[2] || svW;
+      var visH = VIS_DOWN_H || vrUp[3] || svH;
+      var m = edgeMargins(visW, visH);
+
       // 1. Edge Back Gesture:
       // Swiping right from left edge OR swiping left from right edge
-      var isLeftEdge = (DOWN_P_RAW[0] <= 140) || (RAW_DOWN_X <= svW * 0.14);
-      var isRightEdge = (DOWN_P_RAW[0] >= PIXEL_W - 140) || (RAW_DOWN_X >= svW * 0.86);
+      var isLeftEdge = (RAW_DOWN_X >= 0 && RAW_DOWN_X <= m[0]);
+      var isRightEdge = (RAW_DOWN_X <= visW && RAW_DOWN_X >= visW - m[0]);
       if(isLeftEdge && rawDx > 35 && Math.abs(rawDx) > Math.abs(rawDy) * 0.8){
         sendLine('key KEYCODE_BACK\n');
         log('TOUCH', 'Edge Back (left swipe right) -> KEYCODE_BACK');
@@ -470,31 +497,42 @@ function handleNativeTouch(action, ptrCount, winX0, winY0, winX1, winY1, evTime)
       }
 
       // 2. Bottom Home & Recents Gesture:
-      // Swiping up from the navigation bar (bottom 10% or phone y >= 2220)
-      var isBottomEdge = (DOWN_P_RAW[1] >= PIXEL_H - 180) || (RAW_DOWN_Y >= svH * 0.88);
+      // Swiping up from the bottom strip
+      var isBottomEdge = (m[2] > 0 && RAW_DOWN_Y <= visH && RAW_DOWN_Y >= visH - m[2]);
       if(isBottomEdge && rawDy < -45 && Math.abs(rawDy) > Math.abs(rawDx) * 0.8){
         if(rawDur > 400){
           sendLine('key KEYCODE_APP_SWITCH\n');
           log('TOUCH', 'Bottom Swipe & Hold -> KEYCODE_APP_SWITCH');
         } else {
-          // The relay turns this into Home on the mirrored phone, or closes this window when it shows an Offstage app.
+          // The relay turns this into Home on the mirrored phone/Desktop, or closes a single-app Offstage window.
           sendLine('swipehome\n');
           log('TOUCH', 'Bottom Swipe Up -> swipehome');
         }
         DOWN_P_RAW = null; return;
       }
 
-      // 3. Top Notification Pulldown:
-      // Swiping down from the status bar (top 10% or phone y <= 180)
-      var isTopEdge = (DOWN_P_RAW[1] <= 180) || (RAW_DOWN_Y <= svH * 0.12);
-      if(isTopEdge && rawDy > 45 && Math.abs(rawDy) > Math.abs(rawDx) * 0.8){
-        sendLine('swipe 540 10 540 1400 220\n');
-        log('TOUCH', 'Top Swipe Down -> Notification Pulldown');
+      // 3. Top Notification / Quick Settings Pulldown:
+      // In Desktop Mode open DesktopShadeActivity inside the Desktop display rather than SystemUI on display 0.
+      var isTopEdge = (RAW_DOWN_Y >= 0 && RAW_DOWN_Y <= m[1]);
+      if(isTopEdge && rawDy > (IS_DESKTOP_MODE ? 28 : 45) && Math.abs(rawDy) > Math.abs(rawDx) * (IS_DESKTOP_MODE ? 0.7 : 0.8)){
+        if(!IS_DESKTOP_MODE){
+          var sxTop = Math.max(20, Math.min(PIXEL_W - 20, Math.round(DOWN_P_RAW[0])));
+          var eyTop = Math.max(200, Math.round(PIXEL_H * 0.65));
+          sendLine('swipe ' + sxTop + ' 10 ' + sxTop + ' ' + eyTop + ' 220\n');
+          log('TOUCH', 'Top Swipe Down -> Notification Pulldown (' + sxTop + ',10->' + eyTop + ')');
+        } else {
+          sendLine('desktop_shade\n');
+          log('TOUCH', 'Top Swipe Down -> desktop_shade');
+        }
         DOWN_P_RAW = null; return;
       }
 
       // 4. In-App Drag / Scroll:
       if(rawDist > 18){
+        if(IS_DESKTOP_MODE && isTopEdge && rawDy > 0){
+          log('TOUCH', 'Top strip downward drag ignored in Desktop Mode');
+          DOWN_P_RAW = null; return;
+        }
         var dur = Math.min(350, Math.max(160, Math.round(rawDur * 0.6)));
         var UP_P_RAW = mapToPixelRaw(upTx, upTy, svW, svH);
         var sx = DOWN_P_RAW[0], sy = DOWN_P_RAW[1];
@@ -512,11 +550,23 @@ function handleNativeTouch(action, ptrCount, winX0, winY0, winX1, winY1, evTime)
         sendLine('swipe ' + sx + ' ' + sy + ' ' + ex + ' ' + ey + ' ' + dur + '\n');
         log('TOUCH', 'swipe (' + sx + ',' + sy + ')->(' + ex + ',' + ey + ') ' + dur + 'ms (raw=' + rawDur + 'ms)');
       } else if(action===1 && !IS_MULTI && DOWN_IN_PHONE){
-        var downTx = mapX(RAW_DOWN_X);
-        var tapP = mapToPixel(downTx, RAW_DOWN_Y, svW, svH);
+        if(IS_DESKTOP_MODE && isTopEdge){
+          sendLine('desktop_shade\n');
+          log('TOUCH', 'Top Status Bar tap -> desktop_shade');
+          DOWN_P_RAW = null; return;
+        }
+        var downTx = mapX(RAW_WIN_DOWN_X);
+        var tapP = mapToPixel(downTx, RAW_WIN_DOWN_TY, svW, svH);
         if(tapP){
-          sendLine('tap ' + tapP[0] + ' ' + tapP[1] + '\n');
-          log('TOUCH', 'tap (' + tapP[0] + ',' + tapP[1] + ')');
+          if(!FO.noLiveTouch){
+            var tapXy = [tapP[0], tapP[1]];
+            liveSend('D', 0, tapXy, 0);
+            setTimeout(function(){ liveSend('U', 0, tapXy, 35); }, 35);
+            log('TOUCH', 'live-tap (' + tapXy[0] + ',' + tapXy[1] + ')');
+          } else {
+            sendLine('tap ' + tapP[0] + ' ' + tapP[1] + '\n');
+            log('TOUCH', 'tap (' + tapP[0] + ',' + tapP[1] + ')');
+          }
         }
       }
       DOWN_P_RAW = null;
@@ -529,8 +579,19 @@ function handleNativeTouch(action, ptrCount, winX0, winY0, winX1, winY1, evTime)
 }
 
 // trackpad two-finger swipes / mouse wheel arrive as ACTION_SCROLL (8) events.
+var lastShadeScrollAt = 0;
 function handleNativeScroll(winX, winY, vs, hs){
   if(vs===0 && hs===0) return;
+  if(IS_DESKTOP_MODE){
+    var vrS = visibleRect(SV_W, SV_H);
+    var relYs = (winY - SV_TOP) - vrS[1];
+    if(relYs >= 0 && relYs <= 36 && vs > 0.6 && Date.now() - lastShadeScrollAt > 700){
+      lastShadeScrollAt = Date.now();
+      sendLine('desktop_shade\n');
+      log('TOUCH', 'Top Bar two-finger scroll -> desktop_shade');
+      return;
+    }
+  }
   var tx=mapX(winX), ty=mapY(winY - SV_TOP);
   var xy=liveXY(tx, ty, SV_W, SV_H);
   sendLine('touch S '+xy[0]+' '+xy[1]+' '+vs.toFixed(3)+' '+hs.toFixed(3)+'\n');
@@ -1010,7 +1071,7 @@ function scheduleReconnect(){
 function pump(){
   if(STOP||FD<0) return;
   if(RECV && lastByteAt && dialGuardBudget > 0 && Date.now() < dialGuardUntil
-     && Date.now()-lastByteAt > BYTE_STALL_MS){
+     && !gotFirstKey && Date.now()-lastByteAt > BYTE_STALL_MS){
     dialGuardBudget--;
     lastStallLog = Date.now();
     log('WARN','no video bytes for '+Math.round((Date.now()-lastByteAt)/1000)+'s since the attach — '
@@ -1129,7 +1190,8 @@ function ensureSurface(recv, cb){
       act.addContentView(sv, LP.$new(-1,-1));
       try{
         var tid = Java.cast(act, Activity).getTaskId();
-        if(tid > 0){ send({gb:'resize', taskId:tid}); log('LIVE','requested portrait resize for taskId='+tid); }
+        var rmode = (launchPkg === 'gbos.phone.desktop' || launchPkg === 'gbos.phone.tablet') ? 'desktop' : 'portrait';
+        if(tid > 0){ send({gb:'resize', taskId:tid, mode:rmode}); log('LIVE','requested '+rmode+' resize for taskId='+tid); }
       }catch(e){ log('WARN','taskId resize: '+e); }
       log('LIVE','added SurfaceView to AppCastActivity (hash='+LAST_ACT_HASH+'); waiting for surface…');
       // A new window: report its size even if it equals the last window's (the phone may still hold another size -
@@ -1234,6 +1296,7 @@ function attachToReceiver(rv){
       // Always reconnect host_relay so it immediately sends cached SPS/PPS + IDR keyframe
       if(FD>=0){ try{ closef(FD); }catch(e){} FD=-1; }
       if(connectHost()){
+        bytesSinceConnect=0;
         lastByteAt=Date.now();
         // A fresh attach may land on a socket the relay is no longer feeding; give it a short,
         // bounded window in which silence justifies a re-dial.
@@ -1317,11 +1380,21 @@ function phoneOpen(pkg, nkey, why){
     log('LIVE',why+': opening phone notification '+nkey);
     return;
   }
+  IS_DESKTOP_MODE = (pkg === 'gbos.phone.desktop');
   // The GBOS widget's Open button asks for the phone's home screen: not an app, so no launch — wake the
   // phone and press Home (both verbs the agent already has; the key path needs no keyguard dance).
   if(pkg==='gbos.phone.home'){
-    sendLine('key KEYCODE_WAKEUP\n'); sendLine('key KEYCODE_HOME\n');
-    log('LIVE',why+': showing the Pixel home screen'); return;
+    sendLine('mirror\n');
+    log('LIVE',why+': showing the Pixel home screen (mirror)'); return;
+  }
+  // Tablet Mode: the phone's own screen in a landscape tablet layout (the helper switches it and puts it back).
+  if(pkg==='gbos.phone.tablet'){
+    sendLine('tablet\n');
+    log('LIVE',why+': opening Pixel Tablet Mode (phone screen, landscape)'); return;
+  }
+  if(pkg==='gbos.phone.desktop'){
+    sendLine('desktop\n');
+    log('LIVE',why+': opening Pixel Desktop Mode (Offstage)'); return;
   }
   if(pkg){ sendLine('launch '+pkg+'\n'); log('LIVE',why+': launching '+pkg+' on Pixel'); }
 }
@@ -1506,7 +1579,8 @@ function watchSurface(sv){
                               'Phone Hub/notification click (onNewIntent)');
                     try{
                       var tid=Java.cast(ACT_REF, Activity).getTaskId();
-                      if(tid>0) send({gb:'resize', taskId:tid});
+                      var rmode2=(pn!==null && ((''+pn)==='gbos.phone.desktop' || (''+pn)==='gbos.phone.tablet')) ? 'desktop' : 'portrait';
+                      if(tid>0) send({gb:'resize', taskId:tid, mode:rmode2});
                     }catch(e2){}
                   }
                 }

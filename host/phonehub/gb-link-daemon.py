@@ -7,9 +7,11 @@ Allows the Waydroid home screen widget to trigger gb-reconnect.sh and query stat
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "lib"))
 import gbos_env  # noqa: E402  shared runtime config: private run dir, container/LAN discovery
+import gbos_files_tls  # noqa: E402  the phone helper's TLS port (PIN unlock)
 import gb_continuity  # noqa: E402  Android 17 Task Continuity ("Continue on") bridge
 import gb_continue_dock  # noqa: E402  Continue On as a launcher in the Linux taskbar
 import base64
+import hashlib
 import json
 import os
 import re
@@ -38,38 +40,107 @@ def _cached_cds_state(max_age=20):
     return None
 
 
-def get_status():
-    status = {"cds": "disconnected", "phone": "none", "appcast": "inactive", "cast": "off"}
-    # Check CDS: the keeper publishes the state it checks every 15 s (gb-cds-state); ask the container only when that
-    # is stale. This ran a full `dumpsys notification` every 5 s for the GNOME extension.
-    cached = _cached_cds_state()
-    if cached is not None:
-        status["cds"] = cached
+def _phone_battery():
+    """'82 charging' / '15 discharging' from gb-phone-bridge's last poll, or None if older than 3 minutes."""
+    f = gbos_env.run_path("gb-phone-battery")
     try:
-        r = None if cached is not None else subprocess.run(
-            ["adb", "-s", gbos_env.container(), "shell", "dumpsys notification --noredact"],
-            capture_output=True, text=True, timeout=3
-        )
-        lines = r.stdout.splitlines() if r is not None else []
-        for i, line in enumerate(lines):
-            if "pkg=com.google.ambient.streaming" in line and "id=1 tag=null" in line:
-                for sub in lines[i + 1 : i + 45]:
-                    if "NotificationRecord(" in sub:
-                        break
-                    if "android.title=String (Connected)" in sub:
-                        status["cds"] = "connected"
-                        break
-                break
-    except Exception:
-        pass
+        if time.time() - os.path.getmtime(f) > 180:
+            return None
+        return open(f).read().strip() or None
+    except OSError:
+        return None
 
-    # Check Phone
+
+_wd_cache = {"t": 0.0, "v": False}
+
+
+def _waydroid_running(max_age=5.0):
+    """True when the Waydroid session is RUNNING (cached briefly to keep 5 s status polling cheap)."""
+    now = time.monotonic()
+    if now - _wd_cache["t"] < max_age:
+        return _wd_cache["v"]
+    up = False
     try:
-        phone_file = Path(gbos_env.run_path("gb-appcast-phone-ip"))
-        if phone_file.exists():
-            status["phone"] = phone_file.read_text().strip()
+        r = subprocess.run(["waydroid", "status"], capture_output=True, text=True, timeout=5)
+        up = "RUNNING" in r.stdout.split("Session:", 1)[-1].split("\n", 1)[0]
     except Exception:
+        up = False
+    _wd_cache["v"] = up
+    _wd_cache["t"] = now
+    return up
+
+
+def _live_offstage_count():
+    """Number of currently alive standalone native Offstage viewer processes."""
+    pids = set()
+    off_dir = gbos_env.run_path("offstage")
+    candidates = [gbos_env.run_path("gb-offstage-viewer.pid")]
+    try:
+        for name in os.listdir(off_dir):
+            if name.endswith(".pid"):
+                candidates.append(os.path.join(off_dir, name))
+    except OSError:
         pass
+    for path in candidates:
+        try:
+            pid = int(open(path).read().strip())
+            if pid > 0:
+                os.kill(pid, 0)
+                pids.add(pid)
+        except (OSError, ValueError):
+            pass
+    return len(pids)
+
+
+def get_status():
+    wd_up = _waydroid_running()
+    off_n = _live_offstage_count()
+    status = {
+        "cds": "disconnected" if wd_up else "stopped",
+        "phone": "none",
+        "appcast": "inactive",
+        "cast": "off",
+        "waydroid": "running" if wd_up else "stopped",
+        "offstage": off_n,
+    }
+    batt = _phone_battery()
+    if batt:
+        status["battery"] = batt
+
+    if wd_up:
+        # Check CDS: the keeper publishes the state it checks every 15 s (gb-cds-state); ask the container only when that
+        # is stale. This ran a full `dumpsys notification` every 5 s for the GNOME extension.
+        cached = _cached_cds_state()
+        if cached is not None:
+            status["cds"] = cached
+        try:
+            r = None if cached is not None else subprocess.run(
+                ["adb", "-s", gbos_env.container(), "shell", "dumpsys notification --noredact"],
+                capture_output=True, text=True, timeout=3
+            )
+            lines = r.stdout.splitlines() if r is not None else []
+            for i, line in enumerate(lines):
+                if "pkg=com.google.ambient.streaming" in line and "id=1 tag=null" in line:
+                    for sub in lines[i + 1 : i + 45]:
+                        if "NotificationRecord(" in sub:
+                            break
+                        if "android.title=String (Connected)" in sub:
+                            status["cds"] = "connected"
+                            break
+                    break
+        except Exception:
+            pass
+
+    # Check Phone (fall back to persisted phone-ip when Waydroid hasn't booted this session)
+    for pf in (Path(gbos_env.run_path("gb-appcast-phone-ip")), Path(gbos_env.STATE) / "phone-ip"):
+        try:
+            if pf.exists():
+                v = pf.read_text().strip()
+                if v:
+                    status["phone"] = v
+                    break
+        except Exception:
+            pass
 
     # Check live phone cast stream marker
     cast_active = False
@@ -90,13 +161,15 @@ def get_status():
     if not cast_active and _phone_cast_enabled(status["phone"]):
         cast_active = True
         status["cast"] = "on"
-        status["appcast"] = "idle"
-        return status
 
-    # Check AppCast session (only treat session log as live while phone cast is on)
     if not cast_active:
         status["appcast"] = "off"
+    elif off_n > 0:
+        status["appcast"] = "live"
+    elif not wd_up:
+        status["appcast"] = "ready"
     else:
+        status["appcast"] = "idle"
         try:
             sess_log = Path(gbos_env.run_path("gb-appcast-session.log"))
             if sess_log.exists():
@@ -114,16 +187,53 @@ def get_status():
     return status
 
 
-_cast_cache = {"t": 0.0, "v": False}
+_cast_cache = {"t": 0.0, "v": False, "ip": ""}
+
+
+def _helper_cast(cmd):
+    """Send 'cast <cmd>' to the phone helper; returns its status line, or None if the phone can't be reached."""
+    return _helper("cast " + cmd)
+
+
+def _helper(cmd, timeout=2.0):
+    """Send one command to the phone helper; returns its one-line answer, or None if the phone can't be reached."""
+    ip = ""
+    for f in (gbos_env.run_path("gb-appcast-phone-ip"), os.path.join(gbos_env.STATE, "phone-ip")):
+        try:
+            ip = open(f).read().strip()
+        except OSError:
+            continue
+        if ip:
+            break
+    try:
+        token = open(os.path.join(gbos_env.STATE, "agent-token")).read().strip()
+    except OSError:
+        return None
+    if not ip or not token:
+        return None
+    try:
+        with socket.create_connection((ip, 8110), timeout=2.0) as s:
+            s.settimeout(timeout)
+            s.sendall(f"{token} {cmd}\n".encode())
+            data = b""
+            while b"\n" not in data:
+                chunk = s.recv(512)
+                if not chunk:
+                    break
+                data += chunk
+        return data.decode("utf-8", "replace").strip()
+    except OSError:
+        return None
 
 
 def _phone_cast_enabled(phone_ip):
     """True if the phone's cast helper reports casting enabled. Cached 15 s: the GNOME extension asks every 5 s, and with
     the phone away each ask waited out a 1 s connect timeout."""
     now = time.time()
-    if now - _cast_cache["t"] < 15:
+    if _cast_cache["ip"] == phone_ip and now - _cast_cache["t"] < 15:
         return _cast_cache["v"]
     _cast_cache["v"] = _phone_cast_enabled_uncached(phone_ip)
+    _cast_cache["ip"] = phone_ip
     _cast_cache["t"] = now
     return _cast_cache["v"]
 
@@ -150,6 +260,31 @@ def _phone_cast_enabled_uncached(phone_ip):
         return "enabled=true" in data.decode("utf-8", "replace")
     except OSError:
         return False
+
+
+_shutdown_lock = threading.Lock()
+
+
+def _shutdown_gbos_worker():
+    try:
+        try:
+            _run_container_shell("svc power shutdown || setprop sys.powerctl shutdown")
+        except (subprocess.SubprocessError, OSError):
+            pass
+        # Wait up to 20 s for Android's ShutdownThread + init to exit the container cleanly.
+        for _ in range(40):
+            r = subprocess.run(
+                ["pgrep", "-f", "[l]xc-start -P /var/lib/waydroid/lxc"],
+                capture_output=True,
+            )
+            if r.returncode != 0:
+                break
+            time.sleep(0.5)
+        subprocess.run(["/usr/bin/waydroid", "session", "stop"], capture_output=True, timeout=20)
+    except (subprocess.SubprocessError, OSError):
+        pass
+    finally:
+        _shutdown_lock.release()
 
 
 def _run_container_shell(shell_cmd):
@@ -185,6 +320,92 @@ def _wake_and_start_ambient(am_args, force_standalone=False):
             + am_args
         )
     return _run_container_shell(cmd)
+
+
+def _native_offstage_status(pkg):
+    """Return ('ok', ''), ('locked', 'phone_locked'), or ('unavailable', reason) for native Offstage launch."""
+    if not re.fullmatch(r"[A-Za-z0-9._]{1,256}", pkg):
+        return "unavailable", "invalid_package"
+    viewer = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "gb-offstage-viewer.py")
+    if not _os.path.isfile(viewer):
+        return "unavailable", "viewer_missing"
+    st = _helper_cast("status")
+    if not st:
+        return "unavailable", "phone_unreachable"
+    if " locked=no" not in st:
+        return "locked", "phone_locked"
+    pong = _helper("ping")
+    if not pong or "offstage2" not in pong.split():
+        return "unavailable", "helper_outdated"
+    return "ok", ""
+
+
+def _can_use_native_offstage(pkg):
+    """True if `pkg` can open directly in the native libadwaita Offstage viewer (unlocked phone + v31+ helper)."""
+    return _native_offstage_status(pkg)[0] == "ok"
+
+
+def _offstage_sid(raw):
+    clean = re.sub(r"[^A-Za-z0-9._-]", "_", (raw or "").strip()) or "default"
+    if len(clean) <= 50:
+        return clean
+    digest = hashlib.sha1(clean.encode("utf-8")).hexdigest()[:8]
+    return f"{clean[:40]}-{digest}"
+
+
+def _helper_supports(cap):
+    """True when the paired phone's live touch helper reports `cap` in its ping line."""
+    pong = _helper("ping")
+    return bool(pong and cap in pong.split())
+
+
+def _open_offstage_mode(mode, width, height):
+    """Open (or raise if already open) a native libadwaita Mirror or Desktop window."""
+    pkg = f"gbos.phone.{mode}"
+    sid = _offstage_sid(pkg)
+    ctrl_sock = os.path.join(gbos_env.run_path("offstage"), f"{sid}.sock")
+    if os.path.exists(ctrl_sock):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(1.5)
+                s.connect(ctrl_sock)
+                s.sendall(b"PRESENT\n")
+                if s.recv(64).startswith(b"OK"):
+                    return
+        except OSError:
+            pass
+    viewer = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "gb-offstage-viewer.py")
+    args = [
+        _sys.executable, viewer,
+        "--mode", mode,
+        "--session", sid,
+        "--pkg", pkg,
+        "--width", str(width),
+        "--height", str(height),
+    ]
+    subprocess.Popen(args, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _open_offstage_popout(pkg, return_home=False):
+    """Open (or raise if already open) the native libadwaita Offstage window for `pkg`."""
+    sid = _offstage_sid(pkg)
+    ctrl_sock = os.path.join(gbos_env.run_path("offstage"), f"{sid}.sock")
+    if os.path.exists(ctrl_sock):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(1.5)
+                s.connect(ctrl_sock)
+                cmd = "PRESENT\n" + ("HOME\n" if return_home else "")
+                s.sendall(cmd.encode())
+                if s.recv(64).startswith(b"OK"):
+                    return
+        except OSError:
+            pass
+    viewer = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "gb-offstage-viewer.py")
+    args = [_sys.executable, viewer, "--session", sid, "--pkg", pkg]
+    if return_home:
+        args.append("--return-home")
+    subprocess.Popen(args, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def _open_app_in_cast(pkg, force_standalone=False):
@@ -225,22 +446,88 @@ def handle_client(conn, addr):
             )
             conn.sendall(b'{"status":"launched"}\n')
         elif verb.startswith("OPEN_PHONE_HOME"):
-            # The widget/extension Open button: a cast window on the phone's home screen. Same intent the Phone Hub
-            # sends for an app tap (CLEAR_TASK so onCreate sees OUR extras); the "app" is the home sentinel
-            # that feed_live.js turns into wake + Home on the phone.
-            _wake_and_start_ambient(
-                "am start --user 10 -f 0x10008000 -n com.google.ambient.streaming/"
-                ".multidevicesync.appcast.receiver.AppCastActivity"
-                " --es deviceId b1c2d3e4-0000-4a4a-b4b4-c5c5c5c5c5c5"
-                " --es packageName gbos.phone.home --el sessionId 12345",
-                force_standalone=force_standalone,
-            )
-            conn.sendall(b'{"status":"opened"}\n')
+            if _helper_supports("offstagemodes"):
+                _open_offstage_mode("mirror", 384, 900)
+                conn.sendall(b'{"status":"opened"}\n')
+            elif _waydroid_running(max_age=2.0):
+                # The widget/extension Open button: a cast window on the phone's home screen. Same intent the Phone Hub
+                # sends for an app tap (CLEAR_TASK so onCreate sees OUR extras); the "app" is the home sentinel
+                # that feed_live.js turns into wake + Home on the phone.
+                _wake_and_start_ambient(
+                    "am start --user 10 -f 0x10008000 -n com.google.ambient.streaming/"
+                    ".multidevicesync.appcast.receiver.AppCastActivity"
+                    " --es deviceId b1c2d3e4-0000-4a4a-b4b4-c5c5c5c5c5c5"
+                    " --es packageName gbos.phone.home --el sessionId 12345",
+                    force_standalone=force_standalone,
+                )
+                conn.sendall(b'{"status":"opened"}\n')
+            else:
+                st = _helper_cast("status")
+                conn.sendall((json.dumps({"error": "helper_outdated" if st else "phone_unreachable"}) + "\n").encode())
+        elif verb.startswith("OPEN_PHONE_TABLET"):
+            if not _waydroid_running(max_age=2.0):
+                conn.sendall(b'{"error":"gbos_stopped"}\n')
+            else:
+                # Tablet Mode: the phone's own screen switched to a landscape tablet layout (real home screen, icons, shade)
+                # and mirrored with its panel dark; the phone helper puts the normal size back when the window closes.
+                _wake_and_start_ambient(
+                    "am start --user 10 -f 0x10008000 -n com.google.ambient.streaming/"
+                    ".multidevicesync.appcast.receiver.AppCastActivity"
+                    " --es deviceId b1c2d3e4-0000-4a4a-b4b4-c5c5c5c5c5c5"
+                    " --es packageName gbos.phone.tablet --el sessionId 12345",
+                    force_standalone=force_standalone,
+                )
+                conn.sendall(b'{"status":"opened"}\n')
+        elif verb.startswith("OPEN_PHONE_DESKTOP"):
+            mode, err = _native_offstage_status("gbos.phone.desktop")
+            if mode == "ok" and _helper_supports("offstagemodes"):
+                _open_offstage_mode("desktop", 1440, 900)
+                conn.sendall(b'{"status":"opened"}\n')
+            elif mode == "locked":
+                conn.sendall(b'{"error":"phone_locked"}\n')
+            elif _waydroid_running(max_age=2.0):
+                # Offstage Desktop Mode: decorated virtual display with Pixel's taskbar & launcher.
+                _wake_and_start_ambient(
+                    "am start --user 10 -f 0x10008000 -n com.google.ambient.streaming/"
+                    ".multidevicesync.appcast.receiver.AppCastActivity"
+                    " --es deviceId b1c2d3e4-0000-4a4a-b4b4-c5c5c5c5c5c5"
+                    " --es packageName gbos.phone.desktop --el sessionId 12345",
+                    force_standalone=force_standalone,
+                )
+                conn.sendall(b'{"status":"opened"}\n')
+            else:
+                conn.sendall((json.dumps({"error": err or "phone_unreachable"}) + "\n").encode())
+        elif verb == "HIDE_GBOS_WINDOW":
+            if not _waydroid_running(max_age=2.0):
+                conn.sendall(b'{"status":"already_stopped"}\n')
+            else:
+                _run_container_shell("setprop waydroid.active_apps none; service call SurfaceFlinger 1006 >/dev/null 2>&1")
+                conn.sendall(b'{"status":"hidden"}\n')
+        elif verb == "SHUTDOWN_GBOS":
+            if not _waydroid_running(max_age=2.0):
+                conn.sendall(b'{"status":"already_stopped"}\n')
+            else:
+                if _shutdown_lock.acquire(blocking=False):
+                    threading.Thread(target=_shutdown_gbos_worker, daemon=True).start()
+                conn.sendall(b'{"status":"shutting_down"}\n')
         elif verb == "OPEN_APP":
             if not re.fullmatch(r"[A-Za-z0-9._-]{1,256}", arg):
                 conn.sendall(b'{"error":"invalid_package"}\n')
             else:
-                _open_app_in_cast(arg, force_standalone=force_standalone)
+                mode, err = _native_offstage_status(arg)
+                if mode == "ok":
+                    _open_offstage_popout(arg, return_home=False)
+                    conn.sendall((json.dumps({"status": "opened", "pkg": arg}) + "\n").encode())
+                elif _waydroid_running(max_age=2.0):
+                    _open_app_in_cast(arg, force_standalone=force_standalone)
+                    conn.sendall((json.dumps({"status": "opened", "pkg": arg}) + "\n").encode())
+                else:
+                    conn.sendall((json.dumps({"error": err or "phone_unreachable"}) + "\n").encode())
+        elif verb == "OPEN_POPOUT":
+            if not re.fullmatch(r"[A-Za-z0-9._]{1,256}", arg):
+                conn.sendall(b'{"error":"invalid_package"}\n')
+            else:
+                _open_offstage_popout(arg, return_home=False)
                 conn.sendall((json.dumps({"status": "opened", "pkg": arg}) + "\n").encode())
         elif verb == "OPEN_NOTIF":
             # A phone notification clicked in GNOME (gb-phone-bridge): open it in a cast window - Offstage on the phone -
@@ -253,7 +540,7 @@ def handle_client(conn, addr):
                 pkg, key = "", ""
             if not re.fullmatch(r"[A-Za-z0-9._-]{1,256}", pkg) or not key or len(key) > 1024:
                 conn.sendall(b'{"error":"invalid_notification"}\n')
-            else:
+            elif _waydroid_running(max_age=2.0):
                 _wake_and_start_ambient(
                     "am start --user 10 -f 0x10008000 -n com.google.ambient.streaming/"
                     ".multidevicesync.appcast.receiver.AppCastActivity"
@@ -262,6 +549,82 @@ def handle_client(conn, addr):
                     force_standalone=force_standalone,
                 )
                 conn.sendall((json.dumps({"status": "opened", "pkg": pkg}) + "\n").encode())
+            else:
+                mode, err = _native_offstage_status(pkg)
+                if mode == "ok":
+                    _open_offstage_popout(pkg, return_home=False)
+                    conn.sendall((json.dumps({"status": "opened", "pkg": pkg}) + "\n").encode())
+                else:
+                    conn.sendall((json.dumps({"error": err or "phone_unreachable"}) + "\n").encode())
+        elif verb == "RING":
+            # "Ring my phone": the helper plays the alarm sound at full volume (even on silent) for up to 30 s.
+            how = arg.lower() or "on"
+            if how not in ("on", "off"):
+                conn.sendall(b'{"error":"usage: RING on|off"}\n')
+            else:
+                line = _helper(f"ring {how}")
+                st = "unreachable" if line is None else line.split()[1] if line.startswith("ring ") else "unsupported"
+                conn.sendall((json.dumps({"ring": st}) + "\n").encode())
+        elif verb == "POCKET":
+            # Pocket mode (GNOME extension toggle): phone panel dark and touchscreen ignored, phone kept awake. The
+            # extension renews it with "keep" while its switch is on; the helper ends it on the power button or when
+            # renewals stop (see ShellCast.setPocket).
+            how = arg.lower() or "status"
+            if how not in ("on", "off", "keep", "status"):
+                conn.sendall(b'{"error":"usage: POCKET on|off|keep|status"}\n')
+            else:
+                line = _helper_cast("status" if how == "status" else f"pocket {how}")
+                if line is None:
+                    st = "unreachable"
+                elif " pocket=" not in line:
+                    st = "unsupported"          # phone helper older than v16: Re-arm in GBOS Cast updates it
+                else:
+                    st = "on" if " pocket=on" in line else "off"
+                # locked: the extension asks for the PIN when pocket mode goes on with the phone locked (helper v18)
+                conn.sendall((json.dumps({"pocket": st, "locked": line is not None and " locked=yes" in line})
+                              + "\n").encode())
+        elif verb == "AUDIO_ROUTE":
+            # Cast audio route (GNOME extension toggle): laptop (REMOTE_SUBMIX to host) or phone (leave audio on phone).
+            how = arg.lower() or "status"
+            if how in ("on", "laptop"):
+                cmd = "audio laptop"
+            elif how in ("off", "phone"):
+                cmd = "audio phone"
+            elif how == "status":
+                cmd = "status"
+            else:
+                conn.sendall(b'{"error":"usage: AUDIO_ROUTE laptop|phone|status"}\n')
+                cmd = None
+            if cmd is not None:
+                line = _helper_cast(cmd)
+                if line is None:
+                    st = "unreachable"
+                elif " audioroute=" not in line:
+                    st = "unsupported"          # phone helper older than v29: Re-arm in GBOS Cast updates it
+                else:
+                    st = "phone" if " audioroute=phone" in line else "laptop"
+                conn.sendall((json.dumps({"audio": st}) + "\n").encode())
+        elif verb == "UNLOCK":
+            # Pocket mode's PIN (from the extension's prompt): the helper types it into the phone's PIN pad. Never
+            # logged here or on the phone; the reply is only ok / wrong / failed.
+            pin = arg
+            if not pin.isalnum() or not 4 <= len(pin) <= 32:
+                conn.sendall(b'{"unlock":"failed"}\n')
+            else:
+                # Only over the helper's TLS port, to the phone proven by its pinned certificate: the plaintext port
+                # carried the PIN in clear and v39+ refuses it there ("unlock failed use-tls").
+                ip = (gbos_env._read_trimmed(gbos_env.run_path("gb-appcast-phone-ip"))
+                      or gbos_env._read_trimmed(os.path.join(gbos_env.STATE, "phone-ip")))
+                token = gbos_env._read_trimmed(os.path.join(gbos_env.STATE, "agent-token"))
+                line = gbos_files_tls.phone_call(ip, token, f"unlock {pin}", timeout=10.0)
+                pin = None
+                if line is None:
+                    st = "unreachable"
+                elif line.startswith("OK unlock "):
+                    st = line.split()[2]
+                else:
+                    st = "unsupported"          # helper older than v39: Re-arm in GBOS Cast updates it
+                conn.sendall((json.dumps({"unlock": st}) + "\n").encode())
         elif verb == "CONTINUITY_STATUS":
             st = _continuity.status() if _continuity else {"transport": "disabled"}
             conn.sendall((json.dumps(st) + "\n").encode())
@@ -284,36 +647,147 @@ def handle_client(conn, addr):
         conn.close()
 
 
+_HEADS_UP_SCRIPT = (
+    'if [ "$(getprop waydroid.active_apps 2>/dev/null)" = "com.google.ambient.streaming" ] '
+    '&& [ "$(getprop waydroid.open_windows 2>/dev/null)" = "0" ] '
+    '&& ! dumpsys activity activities 2>/dev/null | grep -q "ActivityRecord{.*AppCastActivity"; then '
+    'setprop waydroid.active_apps none; echo "parked stale ambient surface"; fi; '
+    'last=""; '
+    'while true; do '
+    'a=$(getprop waydroid.active_apps 2>/dev/null); '
+    'if [ "$a" = "Waydroid" ]; then want=1; else want=0; fi; '
+    'if [ "$want" != "$last" ]; then '
+    'cur=$(settings get global heads_up_notifications_enabled 2>/dev/null); '
+    'if [ "$cur" != "$want" ]; then '
+    'settings put global heads_up_notifications_enabled "$want" '
+    '&& echo "heads_up=$want active_apps=${a:-none}"; '
+    'fi; '
+    'last="$want"; '
+    'fi; '
+    'sleep 2; '
+    'done'
+)
+
+
+def _watch_heads_up_loop():
+    """Keep GBOS heads-up notifications off whenever Full UI isn't active, preventing Debian click-stealing overlays."""
+    while True:
+        if not _waydroid_running():
+            time.sleep(10)
+            continue
+        c = gbos_env.container()
+        try:
+            subprocess.run(["adb", "connect", c], capture_output=True, timeout=5)
+            p = subprocess.Popen(
+                ["adb", "-s", c, "shell", _HEADS_UP_SCRIPT],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
+            )
+            for line in p.stdout:
+                line = line.strip()
+                if line:
+                    print(f"[gb-link-daemon] {line}", flush=True)
+            p.wait()
+        except Exception:
+            pass
+        time.sleep(5)
+
+
+def _serve_bridge():
+    """Accept link-daemon requests from Waydroid's in-container widgets once the bridge IP is up."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    gbos_env.bind_when_ready(srv, (HOST, PORT), "gb-link-daemon-bridge")
+    srv.listen(5)
+    print(f"[gb-link-daemon] listening on {HOST}:{PORT} for GBOS widget requests", flush=True)
+    bridge_prefix = HOST.rsplit(".", 1)[0]
+    while True:
+        try:
+            conn, addr = srv.accept()
+            if addr[0].rsplit(".", 1)[0] != bridge_prefix:
+                conn.close()
+                continue
+            threading.Thread(target=handle_client, args=(conn, addr), daemon=True).start()
+        except Exception:
+            time.sleep(0.5)
+
+
+REARM_PORT = 8091
+
+
+def _port_listening(port):
+    """True if some process on this machine is listening on TCP port (read from /proc, so nothing connects to it)."""
+    want = ":%04X" % port
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(table) as f:
+                next(f, None)
+                for line in f:
+                    parts = line.split()
+                    if len(parts) > 3 and parts[1].endswith(want) and parts[3] == "0A":
+                        return True
+        except OSError:
+            pass
+    return False
+
+
+def _rearm_server_loop():
+    """Keep the phone app's status/re-arm server (phone_rearm.py, :8091) up while GBOS is off.
+
+    The GBOS cast session starts its own copy once GBOS is up, and before this only that copy existed, so with GBOS
+    off the phone's GBOS Cast app got no answer to CAST_STATUS and showed "Idle" and the wrong audio setting while a
+    native window was live (MEASURED 2026-12-03). Started only while nothing listens on :8091, so the session's copy is
+    left alone (the session's pkill also stops this one when it starts its own). Same token as the session uses.
+    """
+    script = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "injector", "phone_rearm.py")
+    child = None
+    while True:
+        try:
+            if child is not None and child.poll() is not None:
+                child = None
+            if child is None and _os.path.exists(script) and not _port_listening(REARM_PORT):
+                phone = (gbos_env._read_trimmed(gbos_env.run_path("gb-appcast-phone-ip"))
+                         or gbos_env._read_trimmed(_os.path.join(gbos_env.STATE, "phone-ip")))
+                token = gbos_env._read_trimmed(_os.path.join(gbos_env.STATE, "agent-token"))
+                if phone and token:
+                    with open(gbos_env.run_path("appcast_rearm.log"), "a") as logf:
+                        child = subprocess.Popen(
+                            [_sys.executable, script, "--phone", phone, "--token", token],
+                            stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+                    print(f"[gb-link-daemon] started the phone app's status server on :{REARM_PORT} "
+                          f"(phone {phone})", flush=True)
+        except Exception as e:
+            print(f"[gb-link-daemon] status server watch: {e}", flush=True)
+        time.sleep(5)
+
+
 def main():
     global _continuity
     dock = gb_continue_dock.ContinueDock(
         gbos_env, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "gb-continue-open"))
     dock.start()
     _continuity = gb_continuity.ContinuityBridge(
-        gbos_env, _run_container_shell, _open_app_in_cast, port=CONTINUITY_PORT, on_candidate=dock.update
+        gbos_env, _run_container_shell, _open_app_in_cast, port=CONTINUITY_PORT,
+        on_candidate=dock.update,
     )
     _continuity.start()
+    threading.Thread(target=_watch_heads_up_loop, daemon=True, name="gb-heads-up-watch").start()
+    threading.Thread(target=_serve_bridge, daemon=True, name="gb-link-daemon-bridge").start()
+    threading.Thread(target=_rearm_server_loop, daemon=True, name="gb-rearm-watch").start()
 
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        srv.bind((HOST, PORT))
-    except OSError as e:
-        print(f"[gb-link-daemon] bind {HOST}:{PORT} failed: {e}")
-        return 1
-
-    srv.listen(5)
-    print(f"[gb-link-daemon] listening on {HOST}:{PORT} for GBOS widget requests")
+    local_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    local_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    local_srv.bind(("127.0.0.1", PORT))
+    local_srv.listen(5)
+    print(f"[gb-link-daemon] listening on 127.0.0.1:{PORT} for Direct Mode requests", flush=True)
 
     while True:
         try:
-            conn, addr = srv.accept()
-            # Only accept connections from the container subnet
-            if addr[0].rsplit(".", 1)[0] != HOST.rsplit(".", 1)[0]:     # same /24 as the bridge
+            conn, addr = local_srv.accept()
+            if addr[0] != "127.0.0.1":
                 conn.close()
                 continue
             threading.Thread(target=handle_client, args=(conn, addr), daemon=True).start()
-        except Exception as e:
+        except Exception:
             time.sleep(0.5)
 
 

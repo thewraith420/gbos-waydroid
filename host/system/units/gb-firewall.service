@@ -1,0 +1,15 @@
+[Unit]
+Description=GBOS phone-link ports open only on trusted networks (gb-firewall)
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/gb-firewall.sh watch
+Restart=always
+RestartSec=5
+# no rules left behind when the service stops: the ports are then open as without this component
+ExecStopPost=/usr/local/sbin/gb-firewall.sh off
+
+[Install]
+WantedBy=multi-user.target

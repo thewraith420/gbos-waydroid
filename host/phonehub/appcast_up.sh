@@ -374,11 +374,21 @@ start_session() {
     "$PY" "$APPDIR/appcast_session.py" "${args[@]}" >>"$SESSLOG" 2>&1 &
     SESS_PID=$!
     SESS_TS=$(date +%s)
+    SESS_LAN=$(gb_lan_ip)
     FRAMES_OK=0
     log "session started (pid $SESS_PID)${note} — log: $SESSLOG"
     sleep 5
     SESS_AMBIENT=$(ambient_pid)
     log "attached to ambient pid ${SESS_AMBIENT:-?}"
+}
+
+# The laptop changed networks since the session started (home <-> work). The relays and the code injected into GBOS
+# both still use the old address, and the first window opened then hangs GBOS's cast process on a connect to it until
+# Android kills it (MEASURED 2026-12-01 09:31: session started at home 01:32, first window at work -> ANR, killed).
+# No address at all (between networks) is not a move: wait for the new one.
+lan_moved() {
+    local now; now=$(gb_lan_ip)
+    [ -n "$now" ] && [ -n "${SESS_LAN:-}" ] && [ "$now" != "$SESS_LAN" ]
 }
 
 frames_since_start() {
@@ -482,6 +492,11 @@ supervise() {
                 log "session exited (see $SESSLOG); restarting in ${delay}s"
                 break
             fi
+            if lan_moved; then
+                log "laptop changed networks ($SESS_LAN -> $(gb_lan_ip)); restarting the session on the new address"
+                stop_session
+                break
+            fi
             # Backstop only: the session notices ambient dying itself (Frida detach) and exits, which the kill -0 check above
             # catches within 5 s. Asking the container every 5 s as well was 12 adb round trips a minute.
             WATCH_TICK=$(( ${WATCH_TICK:-0} + 1 ))
@@ -508,6 +523,11 @@ supervise() {
                 sleep 10
                 if [ -n "$SESS_PID" ] && ! kill -0 "$SESS_PID" 2>/dev/null; then
                     log "session exited while idle"
+                    break
+                fi
+                if lan_moved; then
+                    log "laptop changed networks while idle ($SESS_LAN -> $(gb_lan_ip)); restarting the session on the new address"
+                    stop_session
                     break
                 fi
                 cur=$(ambient_pid)

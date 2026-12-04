@@ -7,20 +7,56 @@ import Pango from 'gi://Pango';
 import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
+import * as Dialog from 'resource:///org/gnome/shell/ui/dialog.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-const DEFAULT_BRIDGE_IP = '192.168.240.1';
+const DEFAULT_BRIDGE_IP = '127.0.0.1';
 const DAEMON_PORT = 8092;
 const POLL_SECONDS = 5;
 const GRID_COLUMNS = 4;
 const MAX_RECENT = 4;
-const DOT_CLASSES = ['gbos-dot-connected', 'gbos-dot-live', 'gbos-dot-paused', 'gbos-dot-offline'];
+const DOT_CLASSES = ['gbos-dot-connected', 'gbos-dot-live', 'gbos-dot-direct', 'gbos-dot-paused', 'gbos-dot-offline'];
 
 const VERTICAL_BOX_PROPS = Clutter.Orientation?.VERTICAL !== undefined
     ? {orientation: Clutter.Orientation.VERTICAL}
     : {vertical: true};
+
+/**
+ * A switch that doesn't close the menu: GNOME's PopupSwitchMenuItem toggles and then activates the item, which closes
+ * the menu. Turning pocket mode on and then opening a phone app is one move, so the menu stays put.
+ */
+function _keepMenuOpen(item) {
+    item.activate = event => {
+        if (item._switch.mapped)
+            item.toggle();
+        // Space on a focused switch toggles it (GNOME does this too); anything else would have closed the menu.
+        void event;
+    };
+}
+
+function _dndSyncOffFile() {
+    return Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), 'gbos', 'dnd-sync-off']));
+}
+
+function _setFlagFile(file, on, offMsg, label) {
+    try {
+        if (on)
+            file.delete(null);
+        else
+            file.replace_contents(new TextEncoder().encode(`${offMsg}\n`),
+                null, false, Gio.FileCreateFlags.NONE, null);
+    } catch (e) {
+        if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
+            logError(e, `gbos-phonehub: ${label}`);
+    }
+}
+
+function _setDndSync(on) {
+    _setFlagFile(_dndSyncOffFile(), on, 'Do Not Disturb sync turned off from the Phone Hub menu', 'DND sync toggle');
+}
 
 function _readConfigValue(key) {
     const envVal = GLib.getenv(key);
@@ -166,6 +202,28 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         this._subLabel.clutter_text.line_wrap = true;
         card.add_child(this._subLabel);
 
+        const desktopBtnBox = new St.BoxLayout({
+            style_class: 'gbos-open-btn-box',
+            x_align: Clutter.ActorAlign.CENTER,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        desktopBtnBox.add_child(new St.Icon({
+            icon_name: 'computer-symbolic',
+            icon_size: 16,
+        }));
+        desktopBtnBox.add_child(new St.Label({
+            text: 'Desktop',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+
+        this._desktopBtn = new St.Button({
+            style_class: 'gbos-open-btn',
+            can_focus: true,
+            x_expand: true,
+            child: desktopBtnBox,
+        });
+        this._desktopBtn.connect('clicked', () => this._onOpenPhoneDesktop());
+
         const openBtnBox = new St.BoxLayout({
             style_class: 'gbos-open-btn-box',
             x_align: Clutter.ActorAlign.CENTER,
@@ -176,21 +234,51 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             icon_size: 16,
         }));
         openBtnBox.add_child(new St.Label({
-            text: 'Open Phone Home',
+            text: 'Mirror',
             y_align: Clutter.ActorAlign.CENTER,
         }));
 
         this._openBtn = new St.Button({
-            style_class: 'gbos-open-btn',
+            style_class: 'gbos-open-btn-secondary',
             can_focus: true,
             x_expand: true,
             child: openBtnBox,
         });
         this._openBtn.connect('clicked', () => this._onOpenPhoneHome());
-        card.add_child(this._openBtn);
+
+        const openRow = new St.BoxLayout({
+            style_class: 'gbos-open-row',
+            x_expand: true,
+        });
+        openRow.layout_manager.homogeneous = true;
+        openRow.add_child(this._desktopBtn);
+        openRow.add_child(this._openBtn);
+        card.add_child(openRow);
 
         cardItem.add_child(card);
         this.menu.addMenuItem(cardItem);
+
+        // Pocket mode: the phone's screen dark and its touchscreen ignored (as during a mirrored cast), phone kept awake
+        // so it can still be used from here. The helper holds it as a lease that this switch renews every 30 s.
+        this._pocketKeepId = 0;
+        this._pinDialog = null;
+        this._pocketItem = new PopupMenu.PopupSwitchMenuItem('Pocket mode', false);
+        this._pocketItem.connect('toggled', (_item, on) => this._setPocket(on ? 'on' : 'off'));
+        _keepMenuOpen(this._pocketItem);
+        this.menu.addMenuItem(this._pocketItem);
+
+        // Cast audio route: ON = play phone audio on this laptop, OFF = keep audio on the phone.
+        this._audioRouteItem = new PopupMenu.PopupSwitchMenuItem('Audio to laptop', true);
+        this._audioRouteItem.connect('toggled', (_item, on) => this._setAudioRoute(on ? 'laptop' : 'phone'));
+        _keepMenuOpen(this._audioRouteItem);
+        this.menu.addMenuItem(this._audioRouteItem);
+
+        // Sync Do Not Disturb between the phone and GNOME (gb-phone-bridge reads the flag file on every pass, so this
+        // takes effect at once). Off = the flag file exists.
+        this._dndSyncItem = new PopupMenu.PopupSwitchMenuItem('Sync Do Not Disturb', !_dndSyncOffFile().query_exists(null));
+        this._dndSyncItem.connect('toggled', (_item, on) => _setDndSync(on));
+        _keepMenuOpen(this._dndSyncItem);
+        this.menu.addMenuItem(this._dndSyncItem);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         // 2) Phone Apps search + Recent + 4-column scrollable icon grid
@@ -285,17 +373,27 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         desktopItem.connect('activate', () => this._openFullDesktop());
         this.menu.addMenuItem(desktopItem);
 
-        const refreshItem = new PopupMenu.PopupImageMenuItem('Refresh Status', 'view-refresh-symbolic');
-        refreshItem.connect('activate', () => {
-            this._refreshStatus();
-            this._loadPhoneApps(true);
-        });
-        this.menu.addMenuItem(refreshItem);
+        this._closeDesktopItem = new PopupMenu.PopupImageMenuItem('Close Desktop UI', 'window-close-symbolic');
+        this._closeDesktopItem.connect('activate', () => this._closeDesktopUi());
+        this.menu.addMenuItem(this._closeDesktopItem);
+
+        this._shutdownGbosItem = new PopupMenu.PopupImageMenuItem('Shut Down GBOS', 'system-shutdown-symbolic');
+        this._shutdownGbosItem.connect('activate', () => this._shutdownGbos());
+        this.menu.addMenuItem(this._shutdownGbosItem);
+
+        // Ring my phone: alarm sound at full volume, even on silent, for up to 30 s (click again to stop).
+        this._ringing = false;
+        this._ringItem = new PopupMenu.PopupImageMenuItem('Ring phone', 'audio-volume-high-symbolic');
+        this._ringItem.connect('activate', () => this._ring(this._ringing ? 'off' : 'on'));
+        this.menu.addMenuItem(this._ringItem);
 
         this._menuSignalId = this.menu.connect('open-state-changed', (_menu, isOpen) => {
             if (this._destroyed)
                 return;
             if (isOpen) {
+                this._setPocket('status');
+                this._setAudioRoute('status');
+                this._dndSyncItem.setToggleState(!_dndSyncOffFile().query_exists(null));
                 this._refreshStatus();
                 this._loadPhoneApps(false);
             } else if (this._searchEntry.text.length > 0) {
@@ -498,13 +596,13 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         _saveRecentPkgs(next);
     }
 
-    _sendDaemonCommand(cmd, callback) {
+    _sendDaemonCommand(cmd, callback, timeout = 3) {
         if (this._destroyed)
             return;
 
-        const host = _readBridgeIp();
+        const host = DEFAULT_BRIDGE_IP;
         const client = new Gio.SocketClient();
-        client.set_timeout(3);
+        client.set_timeout(timeout);
 
         client.connect_to_host_async(`${host}:${DAEMON_PORT}`, DAEMON_PORT, this._cancellable, (_c, res) => {
             if (this._destroyed)
@@ -576,8 +674,8 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
 
             if (!reply) {
                 this._setDotClass('gbos-dot-offline');
-                this._titleLabel.text = 'GBOS \u2022 Offline';
-                this._subLabel.text = 'Link daemon unreachable (is Waydroid running?)';
+                this._titleLabel.text = 'Phone Hub \u2022 Offline';
+                this._subLabel.text = 'Link daemon unreachable';
                 return;
             }
 
@@ -586,18 +684,40 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                 data = JSON.parse(reply);
             } catch (_e) {
                 this._setDotClass('gbos-dot-offline');
-                this._titleLabel.text = 'GBOS \u2022 Error';
+                this._titleLabel.text = 'Phone Hub \u2022 Error';
                 this._subLabel.text = 'Unexpected response from link daemon';
                 return;
             }
 
             const cds = String(data.cds ?? 'disconnected').toLowerCase();
+            const waydroid = String(data.waydroid ?? (cds === 'stopped' ? 'stopped' : 'running')).toLowerCase();
+            const offstage = Number(data.offstage ?? 0) || 0;
             const appcast = String(data.appcast ?? 'inactive').toLowerCase();
             const cast = String(data.cast ?? (appcast === 'off' ? 'off' : 'on')).toLowerCase();
             const rawPhone = String(data.phone ?? '').trim();
+            // Phone battery from gb-phone-bridge: "82 charging" / "15 discharging".
+            const [battLevel, battState] = String(data.battery ?? '').split(' ');
+            const battSuffix = battLevel ? ` \u2022 ${battLevel}%${battState === 'charging' ? ' \u26A1' : ''}` : '';
             const phoneSuffix = rawPhone && rawPhone !== 'none' ? ` (${rawPhone})` : '';
+            const gbosRunning = waydroid !== 'stopped';
+            this._closeDesktopItem?.setSensitive(gbosRunning);
+            this._shutdownGbosItem?.setSensitive(gbosRunning);
 
-            if (cds === 'connected') {
+            if (waydroid === 'stopped') {
+                if (cast === 'on' && offstage > 0) {
+                    this._setDotClass('gbos-dot-live');
+                    this._titleLabel.text = 'Phone \u2022 Direct Live';
+                    this._subLabel.text = `Offstage: ${offstage} ${offstage === 1 ? 'app' : 'apps'} \u2022 GBOS Off${phoneSuffix}${battSuffix}`;
+                } else if (cast === 'on') {
+                    this._setDotClass('gbos-dot-direct');
+                    this._titleLabel.text = 'Phone \u2022 Direct Mode';
+                    this._subLabel.text = `Offstage Ready \u2022 GBOS Off${phoneSuffix}${battSuffix}`;
+                } else {
+                    this._setDotClass('gbos-dot-offline');
+                    this._titleLabel.text = 'Phone \u2022 Offline';
+                    this._subLabel.text = 'Phone unreachable \u2022 GBOS Off';
+                }
+            } else if (cds === 'connected') {
                 if (cast === 'off' || appcast === 'off') {
                     this._setDotClass('gbos-dot-paused');
                     this._titleLabel.text = 'Phone \u2022 Cast Off';
@@ -605,16 +725,222 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                 } else if (appcast === 'live') {
                     this._setDotClass('gbos-dot-live');
                     this._titleLabel.text = 'Phone \u2022 Connected';
-                    this._subLabel.text = `AppCast: Live${phoneSuffix}`;
+                    this._subLabel.text = `AppCast: Live${phoneSuffix}${battSuffix}`;
                 } else {
                     this._setDotClass('gbos-dot-connected');
                     this._titleLabel.text = 'Phone \u2022 Connected';
-                    this._subLabel.text = `AppCast: Ready${phoneSuffix}`;
+                    this._subLabel.text = `AppCast: Ready${phoneSuffix}${battSuffix}`;
+                }
+            } else if (cast === 'on') {
+                if (appcast === 'live') {
+                    this._setDotClass('gbos-dot-live');
+                    this._titleLabel.text = 'Phone \u2022 Cast Live';
+                    this._subLabel.text = `AppCast: Live (CDS reconnecting)${phoneSuffix}${battSuffix}`;
+                } else {
+                    this._setDotClass('gbos-dot-paused');
+                    this._titleLabel.text = 'Phone \u2022 Cast Ready';
+                    this._subLabel.text = `AppCast: Ready (CDS reconnecting)${phoneSuffix}${battSuffix}`;
                 }
             } else {
                 this._setDotClass('gbos-dot-offline');
                 this._titleLabel.text = 'Phone \u2022 Disconnected';
                 this._subLabel.text = 'CDS offline \u2022 Open GBOS to check';
+            }
+        });
+    }
+
+    // how = on | off | keep | status. The reply's state is the truth: the helper ends pocket mode by itself on the power
+    // button or when renewals stop, and an older helper (before v16) answers "unsupported".
+    _setPocket(how) {
+        this._sendDaemonCommand(`POCKET ${how}`, reply => {
+            if (this._destroyed)
+                return;
+            let st = 'unreachable';
+            let locked = false;
+            try {
+                const r = reply ? JSON.parse(reply) : {};
+                st = r.pocket ?? 'unreachable';
+                locked = r.locked === true;
+            } catch (_e) {
+                st = 'unreachable';
+            }
+            const on = st === 'on';
+            void locked;    // the PIN is asked for only when the phone is actually needed (_whenPhoneUsable)
+            if (this._pocketItem.state !== on)
+                this._pocketItem.setToggleState(on);
+            if (how === 'on' && !on) {
+                this._subLabel.text = st === 'unsupported'
+                    ? 'Pocket mode needs the newer phone helper: tap Re-arm in GBOS Cast'
+                    : 'Pocket mode: phone not reachable';
+            }
+            if (on && !this._pocketKeepId) {
+                this._pocketKeepId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 30, () => {
+                    if (this._destroyed) {
+                        this._pocketKeepId = 0;
+                        return GLib.SOURCE_REMOVE;
+                    }
+                    this._setPocket('keep');
+                    return GLib.SOURCE_CONTINUE;
+                });
+            } else if (!on && this._pocketKeepId) {
+                GLib.Source.remove(this._pocketKeepId);
+                this._pocketKeepId = 0;
+            }
+        });
+    }
+
+    // how = laptop | phone | status. ShellCast persists /data/local/tmp/gb-cast-audio-off on the phone.
+    _setAudioRoute(how) {
+        this._sendDaemonCommand(`AUDIO_ROUTE ${how}`, reply => {
+            if (this._destroyed)
+                return;
+            let st = 'unreachable';
+            try {
+                const r = reply ? JSON.parse(reply) : {};
+                st = r.audio ?? 'unreachable';
+            } catch (_e) {
+                st = 'unreachable';
+            }
+            if (st === 'laptop' || st === 'phone') {
+                const toLaptop = st === 'laptop';
+                if (this._audioRouteItem.state !== toLaptop)
+                    this._audioRouteItem.setToggleState(toLaptop);
+                return;
+            }
+            if (how === 'status') {
+                if (st === 'unsupported' && !this._audioRouteItem.state)
+                    this._audioRouteItem.setToggleState(true);
+                return;
+            }
+            const revertTo = how !== 'laptop';
+            if (this._audioRouteItem.state !== revertTo)
+                this._audioRouteItem.setToggleState(revertTo);
+            this._subLabel.text = st === 'unsupported'
+                ? 'Audio toggle needs the newer phone helper: tap Re-arm in GBOS Cast'
+                : 'Audio route: phone not reachable';
+        });
+    }
+
+    /**
+     * Pocket mode on and the phone locked: ask for the PIN before opening an app or the mirror, then go on. Otherwise
+     * (pocket mode off, or the phone already unlocked) just go on: without pocket mode the mirror's own lock prompt
+     * handles a locked phone, as before.
+     */
+    _whenPhoneUsable(then) {
+        if (!this._pocketItem.state) {
+            then();
+            return;
+        }
+        this._sendDaemonCommand('POCKET status', reply => {
+            if (this._destroyed)
+                return;
+            let locked = false;
+            try {
+                locked = reply ? JSON.parse(reply).locked === true : false;
+            } catch (_e) {
+                locked = false;
+            }
+            if (locked)
+                this._askPocketPin(then);
+            else
+                then();
+        });
+    }
+
+    _askPocketPin(then) {
+        if (this._pinDialog)
+            return;
+        this.menu.close();
+        const dialog = new ModalDialog.ModalDialog({styleClass: 'prompt-dialog'});
+        const content = new Dialog.MessageDialogContent({
+            title: 'Unlock your phone',
+            description: 'The phone is locked. Enter its PIN to open this; it stays unlocked until pocket mode is turned off.',
+        });
+        const entry = new St.PasswordEntry({
+            style_class: 'prompt-dialog-password-entry',
+            hint_text: 'PIN',
+            can_focus: true,
+            x_expand: true,
+        });
+        const status = new St.Label({style_class: 'prompt-dialog-error-label', text: ''});
+        status.clutter_text.line_wrap = true;
+        content.add_child(entry);
+        content.add_child(status);
+        dialog.contentLayout.add_child(content);
+
+        let busy = false;
+        const close = () => {
+            if (this._pinDialog === dialog)
+                this._pinDialog = null;
+            dialog.close();
+        };
+        const submit = () => {
+            const pin = entry.get_text();
+            if (busy || !/^[0-9A-Za-z]{4,32}$/.test(pin))
+                return;
+            busy = true;
+            status.text = 'Unlocking…';
+            entry.set_text('');
+            this._sendDaemonCommand(`UNLOCK ${pin}`, reply => {
+                busy = false;
+                let st = 'unreachable';
+                try {
+                    st = reply ? JSON.parse(reply).unlock ?? 'unreachable' : 'unreachable';
+                } catch (_e) {
+                    st = 'unreachable';
+                }
+                if (st === 'ok') {
+                    close();
+                    if (!this._destroyed)
+                        then();
+                    return;
+                }
+                status.text = {
+                    wrong: 'That PIN didn’t unlock the phone. Try again.',
+                    unsupported: 'The phone helper is too old: tap Re-arm in GBOS Cast.',
+                    unreachable: 'Phone not reachable.',
+                }[st] ?? 'Couldn’t open the phone’s PIN pad. Try again.';
+                if (!this._destroyed)
+                    entry.grab_key_focus();
+            }, 15);
+        };
+        entry.clutter_text.connect('activate', submit);
+        dialog.setButtons([
+            {label: 'Cancel', action: close, key: Clutter.KEY_Escape},
+            {label: 'Unlock', action: submit, default: true},
+        ]);
+        dialog.setInitialKeyFocus(entry);
+        this._pinDialog = dialog;
+        dialog.open();
+    }
+
+    _ring(how) {
+        this._sendDaemonCommand(`RING ${how}`, reply => {
+            if (this._destroyed)
+                return;
+            let st = 'unreachable';
+            try {
+                st = reply ? JSON.parse(reply).ring ?? 'unreachable' : 'unreachable';
+            } catch (_e) {
+                st = 'unreachable';
+            }
+            this._ringing = st === 'on';
+            this._ringItem.label.text = this._ringing ? 'Stop ringing' : 'Ring phone';
+            if (st === 'unsupported')
+                this._subLabel.text = 'Ringing needs the newer phone helper: tap Re-arm in GBOS Cast';
+            else if (st === 'unreachable')
+                this._subLabel.text = 'Ring: phone not reachable';
+            if (this._ringing) {
+                if (this._ringResetId)
+                    GLib.Source.remove(this._ringResetId);
+                this._ringResetId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 31, () => {
+                    this._ringResetId = 0;
+                    if (!this._destroyed) {
+                        this._ringing = false;
+                        this._ringItem.label.text = 'Ring phone';
+                    }
+                    return GLib.SOURCE_REMOVE;
+                });
             }
         });
     }
@@ -659,14 +985,66 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         this._sendDaemonCommand(wireCmd, onReply);
     }
 
+    _onOpenPhoneDesktop() {
+        this._whenPhoneUsable(() => this._openPhoneDesktopNow());
+    }
+
+    _openPhoneDesktopNow() {
+        this._subLabel.text = 'Opening phone desktop\u2026';
+        this._sendAmbientLaunch('OPEN_PHONE_DESKTOP', reply => {
+            if (this._destroyed)
+                return;
+            if (!reply) {
+                this._subLabel.text = 'Link daemon unreachable';
+                return;
+            }
+            try {
+                const parsed = JSON.parse(reply);
+                if (parsed.error === 'phone_locked') {
+                    this._askPocketPin(() => this._openPhoneDesktopNow());
+                    return;
+                }
+                if (parsed.error === 'gbos_stopped') {
+                    this._subLabel.text = 'Start Full GBOS Desktop to use Mirror / Desktop';
+                    return;
+                }
+                if (parsed.error) {
+                    this._subLabel.text = `Failed to open phone desktop: ${parsed.error}`;
+                    return;
+                }
+            } catch (_e) {
+                // Ignore parse error if daemon replied.
+            }
+            this.menu.close();
+            this._schedulePostOpenRefresh();
+        });
+    }
+
     _onOpenPhoneHome() {
+        this._whenPhoneUsable(() => this._openPhoneHomeNow());
+    }
+
+    _openPhoneHomeNow() {
         this._subLabel.text = 'Opening phone home screen\u2026';
         this._sendAmbientLaunch('OPEN_PHONE_HOME', reply => {
             if (this._destroyed)
                 return;
             if (!reply) {
-                this._subLabel.text = 'Link daemon unreachable (is Waydroid running?)';
+                this._subLabel.text = 'Link daemon unreachable';
                 return;
+            }
+            try {
+                const parsed = JSON.parse(reply);
+                if (parsed.error === 'gbos_stopped') {
+                    this._subLabel.text = 'Start Full GBOS Desktop to use Mirror / Desktop';
+                    return;
+                }
+                if (parsed.error) {
+                    this._subLabel.text = `Failed to open phone mirror: ${parsed.error}`;
+                    return;
+                }
+            } catch (_e) {
+                // Ignore parse error if daemon replied.
             }
             this.menu.close();
             this._schedulePostOpenRefresh();
@@ -674,17 +1052,25 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
     }
 
     _onOpenPhoneApp(app) {
+        this._whenPhoneUsable(() => this._openPhoneAppNow(app));
+    }
+
+    _openPhoneAppNow(app) {
         this._recordRecentPkg(app.pkg);
         this._subLabel.text = `Opening ${app.label}\u2026`;
         this._sendAmbientLaunch(`OPEN_APP ${app.pkg}`, reply => {
             if (this._destroyed)
                 return;
             if (!reply) {
-                this._subLabel.text = 'Link daemon unreachable (is Waydroid running?)';
+                this._subLabel.text = 'Link daemon unreachable';
                 return;
             }
             try {
                 const parsed = JSON.parse(reply);
+                if (parsed.error === 'phone_locked') {
+                    this._askPocketPin(() => this._openPhoneAppNow(app));
+                    return;
+                }
                 if (parsed.error) {
                     this._subLabel.text = `Failed to open ${app.label}: ${parsed.error}`;
                     return;
@@ -709,6 +1095,23 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         }
     }
 
+    _closeDesktopUi() {
+        this.menu.close();
+        this._sendDaemonCommand('HIDE_GBOS_WINDOW', () => {
+            if (!this._destroyed)
+                this._schedulePostOpenRefresh();
+        });
+    }
+
+    _shutdownGbos() {
+        this.menu.close();
+        this._subLabel.text = 'Shutting down GBOS\u2026';
+        this._sendDaemonCommand('SHUTDOWN_GBOS', () => {
+            if (!this._destroyed)
+                this._schedulePostOpenRefresh();
+        });
+    }
+
     destroy() {
         this._destroyed = true;
         if (this._cancellable) {
@@ -722,6 +1125,18 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         if (this._postOpenId) {
             GLib.Source.remove(this._postOpenId);
             this._postOpenId = 0;
+        }
+        if (this._pocketKeepId) {
+            GLib.Source.remove(this._pocketKeepId);
+            this._pocketKeepId = 0;
+        }
+        if (this._pinDialog) {
+            this._pinDialog.close();
+            this._pinDialog = null;
+        }
+        if (this._ringResetId) {
+            GLib.Source.remove(this._ringResetId);
+            this._ringResetId = 0;
         }
         if (this._menuSignalId && this.menu) {
             this.menu.disconnect(this._menuSignalId);

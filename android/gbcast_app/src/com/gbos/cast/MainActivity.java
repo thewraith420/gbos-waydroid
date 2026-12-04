@@ -51,8 +51,8 @@ public class MainActivity extends Activity {
     static final String EXTRA_AUTOSTART = "autostart";
     private TextView status, inputStatus, connStatus;
     private EditText hostBox, portBox;
-    private android.widget.CheckBox autoBox;
-    private boolean autoStarted;
+    private android.widget.CheckBox autoBox, muteBox;
+    private boolean autoStarted, syncingAudioBox;
 
     private int dp(float dp) {
         return Math.round(dp * getResources().getDisplayMetrics().density);
@@ -301,17 +301,14 @@ public class MainActivity extends Activity {
                 getSharedPreferences("gbos", MODE_PRIVATE).edit().putBoolean("autoStart", on).apply());
         prefCard.addView(autoBox);
 
-        android.widget.CheckBox muteBox = new android.widget.CheckBox(this);
-        muteBox.setText("Mute this phone's sound while casting (it plays on the Googlebook instead)");
+        muteBox = new android.widget.CheckBox(this);
+        muteBox.setText("Play cast audio on laptop (off = keep audio on phone)");
         muteBox.setTextSize(14);
         muteBox.setTextColor(getColor(R.color.m3_on_surface));
         muteBox.setButtonTintList(android.content.res.ColorStateList.valueOf(getColor(R.color.m3_primary)));
-        muteBox.setChecked(getSharedPreferences("gbos", MODE_PRIVATE).getBoolean("muteLocal", true));
+        muteBox.setChecked(audioToLaptopPref(this));
         muteBox.setOnCheckedChangeListener((v, on) -> {
-            getSharedPreferences("gbos", MODE_PRIVATE).edit().putBoolean("muteLocal", on).apply();
-            if (CaptureService.ACTIVE) {          // apply to a cast that is already running
-                startService(new Intent(this, CaptureService.class).setAction(CaptureService.ACTION_APPLY_MUTE));
-            }
+            if (!syncingAudioBox) setAudioToLaptopPref(this, on);
         });
         prefCard.addView(muteBox);
 
@@ -496,6 +493,25 @@ public class MainActivity extends Activity {
         new Thread(() -> askLaptop(c, msg, 3000)).start();
     }
 
+    static boolean audioToLaptopPref(Context c) {
+        return c.getSharedPreferences("gbos", MODE_PRIVATE).getBoolean("muteLocal", true);
+    }
+
+    /** Save the cast audio route, apply it to ShellCast and any active CaptureService, and refresh tiles. */
+    static void setAudioToLaptopPref(Context c, boolean on) {
+        c.getSharedPreferences("gbos", MODE_PRIVATE).edit().putBoolean("muteLocal", on).apply();
+        pushAudioRoute(c);
+        if (CaptureService.ACTIVE) {
+            c.startService(new Intent(c, CaptureService.class).setAction(CaptureService.ACTION_APPLY_MUTE));
+        }
+        CastTileService.refreshTiles(c);
+    }
+
+    static void pushAudioRoute(Context c) {
+        final String msg = audioToLaptopPref(c) ? "CAST_AUDIO_LAPTOP" : "CAST_AUDIO_PHONE";
+        new Thread(() -> askLaptop(c, msg, 3000)).start();
+    }
+
     /** One line request/response with the laptop's re-arm server (with explicit timeout). */
     /** askRearm on the saved laptop; if it doesn't answer, find the laptop on this network once and ask there. */
     static String askLaptop(Context c, String msg, int timeoutMs) {
@@ -556,9 +572,23 @@ public class MainActivity extends Activity {
             final String nowHost = CaptureService.host(MainActivity.this);
             boolean shellOn = castRep.startsWith("SHELL_CAST") && castRep.contains("enabled=true");
             CastTileService.SHELL_ACTIVE = shellOn;
+            Boolean remoteAudio = null;
+            if (castRep.startsWith("SHELL_CAST")) {
+                if (castRep.contains(" audioroute=phone")) remoteAudio = Boolean.FALSE;
+                else if (castRep.contains(" audioroute=laptop")) remoteAudio = Boolean.TRUE;
+            }
+            if (remoteAudio != null) {
+                getSharedPreferences("gbos", MODE_PRIVATE).edit().putBoolean("muteLocal", remoteAudio).apply();
+            }
             CastTileService.refreshTiles(MainActivity.this);
             Integer p = probeLocalAgent();
+            final Boolean syncedAudio = remoteAudio;
             runOnUiThread(() -> {
+                if (syncedAudio != null && muteBox != null && muteBox.isChecked() != syncedAudio) {
+                    syncingAudioBox = true;
+                    muteBox.setChecked(syncedAudio);
+                    syncingAudioBox = false;
+                }
                 if (hostBox != null && !nowHost.isEmpty() && !nowHost.equals(hostBox.getText().toString().trim()))
                     hostBox.setText(nowHost);       // found again on this network
                 if (!autoStarted && !CaptureService.ACTIVE) {

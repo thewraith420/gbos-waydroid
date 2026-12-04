@@ -19,6 +19,7 @@ public class NotifListener extends NotificationListenerService {
         instance = this;
         Log.i(TAG, "notification listener connected");
         PhoneBridge.start(this);
+        AppSync.watchPackages(this);
     }
 
     @Override
@@ -35,6 +36,7 @@ public class NotifListener extends NotificationListenerService {
     public void onListenerDisconnected() {
         if (instance == this) instance = null;
         PhoneBridge.shutdown();
+        AppSync.unwatchPackages(this);
         Log.i(TAG, "notification listener disconnected");
     }
 }

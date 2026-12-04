@@ -5,6 +5,7 @@ import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
@@ -50,7 +51,10 @@ final class ShellCast {
     private static final int MAX_SHORT = 720;
     private static final int MAX_LONG = 1600;
     private static final int FPS = 30;
-    private static final int BITRATE = 12_000_000;
+    /** Ceiling only; each stream asks for ~0.2 bits per pixel per frame (buildVideoFormat). Was 12 Mbps, which clipped
+     *  a 3000x2000 tablet stream to a third of that. MEASURED 2026-12-02: phone -> laptop over home Wi-Fi carried
+     *  412 Mbps while casting, so 50 leaves the network plenty of room. */
+    private static final int BITRATE = 50_000_000;
     private static final int IFRAME_SECONDS = 2;
 
     private static final int AUDIO_RATE = 48000;
@@ -62,6 +66,7 @@ final class ShellCast {
     static volatile boolean enabled;
     static volatile boolean videoActive;
     static volatile boolean audioLinked;
+    static volatile boolean audioOnly;
     static volatile String activeSize = "none";
     /** Privacy: switch the phone's panel off while a cast window is open on the laptop (PanelPower). */
     static volatile boolean privacy = true;
@@ -76,6 +81,10 @@ final class ShellCast {
      * survives helper restarts.
      */
     private static final String VSCREEN_OFF = "/data/local/tmp/gb-vscreen-off";
+    private static final String AUDIO_OFF = "/data/local/tmp/gb-cast-audio-off";
+    static volatile boolean castAudio = !new java.io.File(AUDIO_OFF).exists();
+    private static final Object AUDIO_REC_LOCK = new Object();
+    private static volatile AudioRecord activeRec;
     static volatile boolean vscreen = !new java.io.File(VSCREEN_OFF).exists();
     private static volatile boolean vscreenUnlocked;
     /**
@@ -84,7 +93,9 @@ final class ShellCast {
      * mirrors the real phone as before.
      */
     static final String WANT_FILE = "/data/local/tmp/gb-vscreen-want";
+    static final String DESKTOP_FILE = "/data/local/tmp/gb-vscreen-desktop";
     private static volatile boolean vscreenWanted = new java.io.File(WANT_FILE).exists();
+    private static volatile boolean vscreenDesktop = new java.io.File(DESKTOP_FILE).exists();
     private static long lastVscreenWakeMs;
     private static volatile boolean panelOffByUs;
     private static Thread privacyThread;
@@ -115,6 +126,17 @@ final class ShellCast {
         return since > 0 && System.currentTimeMillis() - since > IDLE_AFTER_MS;
     }
     private static long lastDiscoverMs;
+    /**
+     * Away from the laptop (phone out, laptop off) every retry failed forever: video + audio reconnects every ~2 s and a
+     * /24 discovery sweep every 8 s, all day (battery). Back off while unreachable, back to full speed on any success.
+     */
+    private static long discoverIntervalMs = DISCOVER_MIN_INTERVAL_MS;
+    private static volatile int audioConnectFails;
+
+    private static long awayBackoffMs(int fails, long base) {
+        if (fails <= 4) return base;
+        return Math.min(30_000L, base * (1L << Math.min(6, fails - 4)));
+    }
 
     static boolean isEnabled() {
         return enabled;
@@ -128,7 +150,10 @@ final class ShellCast {
                 + " size=" + activeSize
                 + " privacy=" + (privacy ? "on" : "off")
                 + " panel=" + (panelOffByUs ? "dark" : "normal")
-                + " vscreen=" + (!vscreen ? "off" : vscreenActive() ? "display" + VirtualScreen.id()
+                + " pocket=" + (pocket ? "on" : "off")
+                + " audioroute=" + (castAudio ? "laptop" : "phone")
+                + " locked=" + (keyguardLocked() ? "yes" : "no")
+                + " vscreen=" + (!vscreen ? "off" : vscreenActive() ? (vscreenDesktop ? "desktop" : "display") + VirtualScreen.id()
                         : !vscreenWanted ? "phone" : "waiting-unlock");
     }
 
@@ -189,11 +214,20 @@ final class ShellCast {
         } catch (Throwable ignored) {}
     }
 
+    /** The cast window's content size as GBOS last reported it, and when: {w, h, msSinceReport}; null before any. */
+    static long[] windowRequest() {
+        if (reqW <= 0 || reqH <= 0) return null;
+        return new long[]{reqW, reqH, System.currentTimeMillis() - reqAt};
+    }
+
     static void setOffstageSize(int w, int h, int dpi) {
         if (w < 200 || h < 200 || w > 4096 || h > 4096 || dpi < 80 || dpi > 640) return;
         if (w == reqW && h == reqH && dpi == reqDpi) return;
         reqW = w; reqH = h; reqDpi = dpi;
         reqAt = System.currentTimeMillis();
+        // Re-decide phone size now, not up to a second later: a stale answer rebuilt the screen twice when a window
+        // crossed the narrow/wide line (once at the wrong density, then again). MEASURED 2026-12-01.
+        synchronized (ShellCast.class) { phoneSizeCheckedAt = 0; }
         try (java.io.FileWriter f = new java.io.FileWriter(SIZE_FILE)) {
             f.write(w + " " + h + " " + dpi + "\n");
         } catch (Throwable ignored) {}
@@ -231,17 +265,36 @@ final class ShellCast {
         System.out.println("VSCREEN zoom " + z);
     }
 
+    /**
+     * Supersample small Offstage windows (e.g. 376x835 portrait) up to 2x pixels and 2x DPI (capped at 900 short /
+     * 1920 long and DPI <= 640), keeping the exact same dp layout while giving crisp text and healthy H.264 bitrate.
+     */
+    static float computeOffstageScale(int rw, int rh, int rdpi, float z) {
+        if (rw <= 0 || rh <= 0) return 1f;
+        int sh = Math.min(rw, rh), lg = Math.max(rw, rh);
+        float maxByShort = 900f / sh;
+        float maxByLong = 1920f / lg;
+        float maxByDpi = (rdpi > 0) ? (640f / (rdpi * z)) : 2f;
+        float s = Math.min(2f, Math.min(maxByShort, Math.min(maxByLong, maxByDpi)));
+        return s > 1.05f ? s : 1f;
+    }
+
+    private static float offstageScale() {
+        return computeOffstageScale(reqW, reqH, reqDpi, zoom);
+    }
+
     private static int offstageDpi() {
         int[] phone = phoneSizeFor();
         if (phone != null) return phone[2];
-        return Math.max(120, Math.min(640, Math.round(reqDpi * zoom)));
+        return Math.max(120, Math.min(640, Math.round(reqDpi * zoom * offstageScale())));
     }
 
     private static int[] offstageSize() {
         int[] phone = phoneSizeFor();
         if (phone != null) return new int[]{phone[0], phone[1]};
-        int w = reqW, h = reqH;
-        if (w <= 0 || h <= 0) return null;
+        if (reqW <= 0 || reqH <= 0) return null;
+        float s = offstageScale();
+        int w = Math.round(reqW * s), h = Math.round(reqH * s);
         return offstageAlign16 ? new int[]{w & ~15, h & ~15} : new int[]{w & ~1, h & ~1};
     }
 
@@ -254,20 +307,33 @@ final class ShellCast {
      * Returns {w, h, dpi} when the app on the Offstage display is listed, else null. Re-checked at most once a second.
      */
     private static final String PHONE_SIZE_FILE = "/data/local/tmp/gb-offstage-phonesize";
-    private static long phoneSizeCheckedAt, phoneSizeFileMtime = -1;
+    private static long phoneSizeCheckedAt, phoneSizeListCheckedAt, phoneSizeFileMtime = -1;
     private static java.util.Set<String> phoneSizeApps = new java.util.HashSet<>();
+    /** Listed with "narrow": phone size only while the window is phone-width (< 600 dp), for an app whose wide layout
+     * renders correctly on the Offstage screen. (Tried 2026-12-01 for YT Music: no, its mini-player and nav bar use the
+     * phone's density in the wide layout too, so it is listed without "narrow".) */
+    private static java.util.Set<String> phoneSizeNarrowOnly = new java.util.HashSet<>();
     private static int[] phoneSizeCached;
+    /** Set when a resize changes a phone-size app's density; the stream loop restarts that app after re-attaching. */
+    private static volatile String restartAfterResize;
 
-    private static synchronized int[] phoneSizeFor() {
+    static synchronized void invalidatePhoneSize() {
+        phoneSizeCheckedAt = 0;
+        phoneSizeListCheckedAt = 0;
+    }
+
+    private static void loadPhoneSizeListLocked() {
         long now = System.currentTimeMillis();
-        if (now - phoneSizeCheckedAt < 1000) return phoneSizeCached;
-        phoneSizeCheckedAt = now;
+        if (now - phoneSizeListCheckedAt < 1000 && phoneSizeFileMtime >= 0) return;
+        phoneSizeListCheckedAt = now;
         java.io.File f = new java.io.File(PHONE_SIZE_FILE);
         if (!f.exists()) {   // first run on this phone: start the list with the apps known to need it
             try (java.io.FileWriter w = new java.io.FileWriter(f)) {
                 w.write("# Apps that size themselves from the phone's own display: Offstage gives them the phone's exact size\n"
-                        + "# and density. One package per line; re-read automatically.\n"
-                        + "com.bestbuy.android\n");
+                        + "# and density. One package per line; re-read automatically. Add \"narrow\" after the package to do\n"
+                        + "# this only while the window is phone-width (the app's wide layout renders fine).\n"
+                        + "com.bestbuy.android\n"
+                        + "com.google.android.apps.youtube.music\n");   // 2026-12-01: its mini-player + nav use the phone density in every layout
             } catch (Throwable ignored) {
             }
         }
@@ -275,20 +341,70 @@ final class ShellCast {
         if (m != phoneSizeFileMtime) {
             phoneSizeFileMtime = m;
             java.util.Set<String> set = new java.util.HashSet<>();
+            java.util.Set<String> narrow = new java.util.HashSet<>();
             if (m != 0) {
                 try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f))) {
                     for (String l; (l = r.readLine()) != null; ) {
-                        l = l.split("#", 2)[0].trim();
-                        if (!l.isEmpty()) set.add(l);
+                        String[] w = l.split("#", 2)[0].trim().split("\\s+");
+                        if (w[0].isEmpty()) continue;
+                        set.add(w[0]);
+                        if (w.length > 1 && "narrow".equals(w[1])) narrow.add(w[0]);
                     }
                 } catch (Throwable ignored) {
                 }
             }
             phoneSizeApps = set;
+            phoneSizeNarrowOnly = narrow;
         }
+    }
+
+    static synchronized boolean isPhoneSizePackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        loadPhoneSizeListLocked();
+        return phoneSizeApps.contains(pkg);
+    }
+
+    static synchronized boolean wantsPhoneDensity(String pkg, int w, int dpi) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        loadPhoneSizeListLocked();
+        if (!phoneSizeApps.contains(pkg)) return false;
+        return !(phoneSizeNarrowOnly.contains(pkg) && w > 0 && dpi > 0 && w * 160f / dpi >= 600f);
+    }
+
+    static synchronized int[] phoneSizeForPackage(String pkg, int w, int dpi) {
+        return wantsPhoneDensity(pkg, w, dpi) ? phoneDisplay() : null;
+    }
+
+    static int[] phoneDensityDims(int reqW, int reqH, int reqDpi, boolean align16) {
+        int[] ph = phoneDisplay();
+        if (ph == null || ph[2] <= 0 || reqW <= 0 || reqH <= 0 || reqDpi <= 0) return null;
+        int phoneDpi = ph[2];
+        float s = phoneDpi / (float) reqDpi;
+        int lg = Math.max(reqW, reqH), sh = Math.min(reqW, reqH);
+        float maxByLong = 2880f / lg;
+        float maxByShort = 1920f / sh;
+        s = Math.min(s, Math.min(maxByLong, maxByShort));
+        int w = Math.round(reqW * s);
+        int h = Math.round(reqH * s);
+        w = align16 ? (w & ~15) : (w & ~1);
+        h = align16 ? (h & ~15) : (h & ~1);
+        return new int[]{Math.max(160, w), Math.max(160, h), phoneDpi};
+    }
+
+    private static synchronized int[] phoneSizeFor() {
+        if (vscreenDesktop) return null;
+        long now = System.currentTimeMillis();
+        if (now - phoneSizeCheckedAt < 1000) return phoneSizeCached;
+        phoneSizeCheckedAt = now;
+        loadPhoneSizeListLocked();
         int id = VirtualScreen.id();
         String top = id >= 0 && !phoneSizeApps.isEmpty() ? Main.topPackageOnDisplay(id) : null;
-        phoneSizeCached = top != null && phoneSizeApps.contains(top) ? phoneDisplay() : null;
+        boolean listed = top != null && phoneSizeApps.contains(top);
+        if (listed && phoneSizeNarrowOnly.contains(top) && reqW > 0 && reqDpi > 0
+                && reqW * 160f / (reqDpi * zoom) >= 600f) {
+            listed = false;                     // a wide window: the app's own wide layout, on the real Offstage screen
+        }
+        phoneSizeCached = listed ? phoneDisplay() : null;
         return phoneSizeCached;
     }
 
@@ -308,6 +424,23 @@ final class ShellCast {
     }
     private static volatile boolean offstageAlign16;
 
+    static void setCastAudio(boolean on) {
+        try {
+            java.io.File f = new java.io.File(AUDIO_OFF);
+            if (on) f.delete(); else f.createNewFile();
+        } catch (Throwable ignored) {}
+        if (castAudio == on) return;
+        castAudio = on;
+        System.out.println("SHELL_AUDIO route -> " + (on ? "laptop" : "phone"));
+        if (!on) {
+            synchronized (AUDIO_REC_LOCK) {
+                if (activeRec != null) {
+                    try { activeRec.stop(); } catch (Throwable ignored) {}
+                }
+            }
+        }
+    }
+
     static void setVscreen(boolean on) {
         try {
             java.io.File f = new java.io.File(VSCREEN_OFF);
@@ -320,9 +453,35 @@ final class ShellCast {
         closeQuiet(videoSock);   // rebuild the stream for the new mode
     }
 
-    /** Streaming the virtual display right now (Offstage, unlocked this session). */
+    /** Streaming the virtual display on the primary stream right now (Offstage, unlocked this session). */
     static boolean vscreenActive() {
-        return vscreen && vscreenUnlocked && vscreenWanted;
+        return !OffstageStream.isActive() && vscreen && vscreenUnlocked && vscreenWanted;
+    }
+
+    /** True while Offstage is streaming a decorated Desktop Mode virtual display. */
+    static boolean isDesktopMode() {
+        return vscreenActive() && vscreenDesktop;
+    }
+
+    private static volatile long desktopTopCheckedAt;
+    private static volatile boolean desktopTopIsLauncher;
+
+    static void invalidateDesktopTop() {
+        desktopTopCheckedAt = 0;
+    }
+
+    /** True while Desktop Mode is on SecondaryDisplayLauncher (empty wallpaper + taskbar, no app focused). */
+    static boolean desktopLauncherFocused() {
+        if (!isDesktopMode()) return false;
+        long now = System.currentTimeMillis();
+        if (now - desktopTopCheckedAt < 250) return desktopTopIsLauncher;
+        desktopTopCheckedAt = now;
+        int d = VirtualScreen.id();
+        String top = d >= 0 ? Main.topPackageOnDisplay(d) : null;
+        desktopTopIsLauncher = (top == null || "com.google.android.apps.nexuslauncher".equals(top)
+                || "com.android.launcher3".equals(top));
+        if (!desktopTopIsLauncher) DesktopSupport.noteNonLauncherTop();
+        return desktopTopIsLauncher;
     }
 
     /** Display id for injected input: the virtual screen while it is streamed, else -1 (the phone's screen). */
@@ -334,11 +493,72 @@ final class ShellCast {
         boolean was = vscreenUnlocked;
         vscreenUnlocked = false;
         new java.io.File(WANT_FILE).delete();
+        new java.io.File(DESKTOP_FILE).delete();
         vscreenWanted = false;
-        VirtualScreen.release(why);
+        vscreenDesktop = false;
+        if (!OffstageStream.isActive()) VirtualScreen.release(why);
         if (was) {
             System.out.println("VSCREEN session ended (" + why + ")");
             closeQuiet(videoSock);
+        }
+    }
+
+    /**
+     * Pocket mode (GNOME extension toggle): the phone's panel dark exactly as during a mirrored cast (on this Pixel the
+     * touchscreen ignores touches while the panel is powered off, so no ghost touches from a pocket), and the phone kept
+     * awake so Offstage windows keep working. A lease: the laptop renews it ("cast pocket keep") while the toggle is on,
+     * so a laptop that sleeps or a phone carried away returns to normal by itself. The power button ends it too.
+     */
+    static volatile boolean pocket;
+    private static volatile long pocketUntil;
+    /** The phone has been awake since pocket mode started. Only then does "asleep" mean the power button was pressed:
+     * MEASURED 2026-12-01, turned on with the phone already asleep in a pocket, the first check ended it at once. */
+    private static volatile boolean pocketSawAwake;
+    private static volatile long pocketStartMs;
+    /** Pocket mode unlocked the phone (PhoneUnlock): lock it again when pocket mode ends. */
+    static volatile boolean pocketUnlocked;
+    static final long POCKET_LEASE_MS = 90_000;
+
+    static void setPocket(String how) {
+        long now = System.currentTimeMillis();
+        if ("on".equals(how)) {
+            pocketUntil = now + POCKET_LEASE_MS;
+            if (!pocket) {
+                pocketSawAwake = PanelPower.isInteractive();
+                pocketStartMs = now;
+                pocket = true;
+                System.out.println("POCKET on" + (pocketSawAwake ? "" : " (phone was asleep: waking it)"));
+                if (!pocketSawAwake) Main.wakePhone("pocket mode turned on");
+                ensurePanelLoop();
+            }
+        } else if ("keep".equals(how)) {
+            if (pocket) pocketUntil = now + POCKET_LEASE_MS;    // renew only; never turns it back on
+        } else {
+            endPocket("turned off from the laptop");
+        }
+    }
+
+    static void endPocket(String why) {
+        if (!pocket) return;
+        pocket = false;
+        System.out.println("POCKET off (" + why + ")");
+        // Unlocked only for pocket mode: put it back the way it was. (Asleep already, e.g. the power button: locked.)
+        if (pocketUnlocked) {
+            pocketUnlocked = false;
+            if (PanelPower.isInteractive() && !keyguardLocked()) PhoneUnlock.lock("pocket mode ended");
+        }
+    }
+
+    /** Pocket mode or standalone Offstage needs the panel loop even with primary casting off: start if not running. */
+    static void ensurePanelLoop() {
+        synchronized (LIFECYCLE_LOCK) {
+            if (privacyThread == null || !privacyThread.isAlive()) {
+                privacyThread = new Thread(new Runnable() {
+                    public void run() { privacyLoop(); }
+                }, "gb-shell-privacy");
+                privacyThread.setDaemon(true);
+                privacyThread.start();
+            }
         }
     }
 
@@ -361,11 +581,30 @@ final class ShellCast {
         boolean lockedDuringWindow = false;
         long closedSince = 0;
         while (true) {
-            boolean window = enabled && videoActive && audioLinked;
+            boolean window = enabled && videoActive && audioLinked && !audioOnly;
+            boolean mirrorUp = OffstageStream.isMirrorActive();
+            boolean anyMirror = window || mirrorUp;
+            int offstageDesktopId = OffstageStream.desktopDisplayId();
             // A cast window just opened on the laptop: its fresh decoder needs a keyframe now, not at the next interval.
             if (window && !windowWas) requestKeyframe();
             windowWas = window;
             vscreenWanted = vscreen && new java.io.File(WANT_FILE).exists();
+            vscreenDesktop = vscreenWanted && new java.io.File(DESKTOP_FILE).exists();
+            TabletMode.tick(window, vscreenActive());
+            boolean tabletModeFlag = TabletMode.applied || new java.io.File(TabletMode.FLAG).exists();
+            MirrorPortrait.tick(anyMirror, vscreenActive(), tabletModeFlag);
+            if (window && isDesktopMode() && desktopLauncherFocused()) {
+                DesktopSupport.maybeEnsureDesktopHome(VirtualScreen.id());
+            }
+            if (offstageDesktopId >= 0) {
+                String dTop = Main.topPackageOnDisplay(offstageDesktopId);
+                if (dTop == null || "com.google.android.apps.nexuslauncher".equals(dTop)
+                        || "com.android.launcher3".equals(dTop)) {
+                    DesktopSupport.maybeEnsureDesktopHome(offstageDesktopId);
+                } else {
+                    DesktopSupport.noteNonLauncherTop();
+                }
+            }
             // Offstage: the phone unlocked during the session opens it. If the app the user just unlocked into is on the
             // phone's screen (launched there through the mirror + PIN prompt), move it to the virtual screen.
             // Granted only while a cast window is open: unlocking the phone in hand hours earlier must not open a later
@@ -374,7 +613,7 @@ final class ShellCast {
                 vscreenUnlocked = true;
                 System.out.println("VSCREEN session unlocked: switching the stream to the virtual screen");
                 closeQuiet(videoSock);
-                if (vscreenWanted) {
+                if (vscreenWanted && !vscreenDesktop) {
                     final String fg = Main.foregroundOnPhone();
                     new Thread(new Runnable() {
                         public void run() {
@@ -387,7 +626,7 @@ final class ShellCast {
             // Re-lock on close: if the phone was locked at any point while the window was open (cast started from a
             // locked phone, or it locked mid-cast), closing the window puts it back to sleep, locked, instead of
             // leaving it on and unlocked until its screen timeout (in a pocket, on a desk).
-            if (window) {
+            if (anyMirror) {
                 closedSince = 0;
                 if (!lockedDuringWindow && keyguardLocked()) {
                     lockedDuringWindow = true;
@@ -403,6 +642,13 @@ final class ShellCast {
                     // Cast stopped on purpose (the phone's tile or app: the user is holding the phone) - don't lock it
                     // under their thumb; the panel restore below still applies.
                     lockedDuringWindow = false;
+                } else if (lockedDuringWindow && pocket) {
+                    // Pocket mode keeps the phone as it is until it's switched off, and locks it then (endPocket).
+                    // Locking here put the phone to sleep, which pocket mode read as the power button and ended
+                    // itself (MEASURED 2026-12-01: mirror opened, PIN typed, window closed -> pocket mode off).
+                    lockedDuringWindow = false;
+                    if (!keyguardLocked()) pocketUnlocked = true;
+                    System.out.println("LOCK window closed in pocket mode: the phone stays as it is until pocket mode ends");
                 } else if (lockedDuringWindow && System.currentTimeMillis() - closedSince >= 2000) {   // re-skins blink
                     lockedDuringWindow = false;
                     // Offstage: someone may be using the (unlocked, lit) phone itself - only re-lock if its panel is ours.
@@ -416,11 +662,17 @@ final class ShellCast {
             // Offstage needs the phone awake: its display joins the phone's power group, so a dozing phone stops drawing it
             // and drops its input. A locked phone dozes 10 s after the last touch, so keep it awake (panel dark) while
             // an Offstage window is open; if it slept anyway (its own timeout locked it), wake it. Unlocked = in use: leave it.
-            if (window && vscreenActive()) {
+            // The mirror window needs it too while the phone is locked: a swipe up on a dozing lock screen first wakes
+            // the phone, and the end of that wake resets the lock screen, so the PIN pad flashed up and closed again
+            // (MEASURED 2026-12-01). Kept awake, the first swipe opens the PIN pad and it stays.
+            boolean offstageUp = OffstageStream.isActive();
+            boolean mirrorLocked = anyMirror && !vscreenActive() && keyguardLocked();
+            if ((window && vscreenActive()) || offstageUp || mirrorLocked) {
                 if (!PanelPower.isInteractive()) {
                     if (System.currentTimeMillis() - lastVscreenWakeMs > 3000) {
                         lastVscreenWakeMs = System.currentTimeMillis();
-                        Main.wakePhone("phone dozed with an Offstage window open");
+                        Main.wakePhone(mirrorLocked ? "phone dozed on the lock screen with a mirror window open"
+                                : "phone dozed with an Offstage window open");
                     }
                 } else if (keyguardLocked()) {
                     LockPrompt.poke();
@@ -428,21 +680,38 @@ final class ShellCast {
             }
             // Offstage leaves the phone's screen alone: dark only while it is locked (nobody is using it; it is awake
             // only so input reaches the virtual screen). Unlocked = someone is using the phone, so the panel comes back.
-            boolean want = privacy && window && (!vscreenActive() || keyguardLocked());
+            if (pocket) {
+                if (System.currentTimeMillis() > pocketUntil) {
+                    endPocket("the laptop stopped renewing it");
+                } else if (!PanelPower.isInteractive()) {
+                    if (pocketSawAwake) {
+                        endPocket("phone put to sleep (power button)"); // the escape hatch: leave it asleep
+                    } else if (System.currentTimeMillis() - pocketStartMs > 15_000) {
+                        endPocket("the phone would not wake");
+                    } else if (System.currentTimeMillis() - lastVscreenWakeMs > 3000) {
+                        lastVscreenWakeMs = System.currentTimeMillis();  // still waking from the switch-on
+                        Main.wakePhone("pocket mode: phone still asleep");
+                    }
+                } else {
+                    pocketSawAwake = true;
+                    LockPrompt.poke();                                   // keep it awake: Offstage needs that
+                }
+            }
+            boolean want = pocket || (privacy && ((window && (!vscreenActive() || keyguardLocked())) || mirrorUp));
             if (want && !was) {
                 if (PanelPower.set(PanelPower.POWER_MODE_OFF)) {
                     panelOffByUs = true;
-                    System.out.println("PANEL dark (cast window open on the laptop)");
+                    System.out.println("PANEL dark (" + (pocket ? "pocket mode" : "cast window open on the laptop") + ")");
                 }
             }
             if (want) {
                 idleSince = 0;
             } else if (panelOffByUs) {
                 if (idleSince == 0) idleSince = System.currentTimeMillis();
-                if (System.currentTimeMillis() - idleSince >= 2000) restorePanel("cast window closed");
+                if (System.currentTimeMillis() - idleSince >= 2000) restorePanel("cast window closed or pocket mode off");
             }
             was = want;
-            if (!enabled && !panelOffByUs && !lockedDuringWindow) {
+            if (!enabled && !pocket && !panelOffByUs && !lockedDuringWindow && !OffstageStream.isActive()) {
                 if (vscreenUnlocked || VirtualScreen.id() >= 0) endVscreenSession("cast stopped");
                 return;
             }
@@ -599,7 +868,9 @@ final class ShellCast {
         }
     }
 
-    private static int[] computeCaptureSize() {
+    static int[] computeCaptureSize() {
+        // Tablet Mode: the phone's screen is landscape and exactly the stream size (TabletMode), so capture it 1:1.
+        if (TabletMode.applied) return TabletMode.size();
         int capW = MAX_SHORT, capH = MAX_LONG;
         try {
             Class<?> dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal");
@@ -624,11 +895,11 @@ final class ShellCast {
         return new int[]{capW, capH};
     }
 
-    private static MediaFormat buildVideoFormat(int w, int h, boolean highProfile) {
+    static MediaFormat buildVideoFormat(int w, int h, boolean highProfile) {
         MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
         fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-        // ~0.2 bits per pixel per frame, 2-12 Mbps: a small window doesn't need 12 Mbps, and the excess only adds Wi-Fi
-        // latency; a maximized Offstage window still gets close to the old fixed rate.
+        // ~0.2 bits per pixel per frame, 2-50 Mbps: a small window doesn't need much, and the excess only adds Wi-Fi
+        // latency; a big tablet screen gets what its size calls for (3000x2000 -> ~36 Mbps).
         fmt.setInteger(MediaFormat.KEY_BIT_RATE, (int) Math.max(2_000_000L, Math.min(BITRATE, (long) w * h * FPS / 5)));
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, FPS);
         fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, IFRAME_SECONDS);
@@ -645,12 +916,15 @@ final class ShellCast {
         fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000);
         if (highProfile) {
             fmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh);
-            fmt.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel41);
+            int mbs = ((w + 15) / 16) * ((h + 15) / 16);
+            fmt.setInteger(MediaFormat.KEY_LEVEL, mbs > 8192
+                    ? MediaCodecInfo.CodecProfileLevel.AVCLevel51
+                    : MediaCodecInfo.CodecProfileLevel.AVCLevel41);
         }
         return fmt;
     }
 
-    private static VirtualDisplay createShellVirtualDisplay(int w, int h, Surface surface) throws Exception {
+    static VirtualDisplay createShellVirtualDisplay(int w, int h, Surface surface) throws Exception {
         Method m = DisplayManager.class.getMethod(
                 "createVirtualDisplay", String.class, int.class, int.class, int.class, Surface.class);
         VirtualDisplay vd = (VirtualDisplay) m.invoke(null, "gbos-shell-cast", w, h, 0, surface);
@@ -700,16 +974,24 @@ final class ShellCast {
                         throw connectErr;
                     }
                     videoConnectFails = 0;
+                    discoverIntervalMs = DISCOVER_MIN_INTERVAL_MS;
                     s.setTcpNoDelay(true);
                 }
                 videoSock = s;
                 OutputStream out = s.getOutputStream();
 
+                if (TabletMode.applied && (vscreenActive() || !new java.io.File(TabletMode.FLAG).exists())) {
+                    TabletMode.ensureRestored("stream switching out of Tablet Mode");
+                }
+                if (MirrorPortrait.applied && (vscreenActive() || TabletMode.applied || new java.io.File(TabletMode.FLAG).exists())) {
+                    MirrorPortrait.ensureRestored("stream left plain Mirror Mode");
+                }
                 int[] sz = computeCaptureSize();
                 int capW = sz[0], capH = sz[1];
                 // Offstage: the encoder must be built at the window's shape too (the display alone isn't enough -
                 // MEASURED 2026-11-28: a 1920x928 display squeezed into a 720x1600 encoder came out stretched).
                 final boolean vsMode = vscreenActive();
+                final boolean vsDesktop = vsMode && vscreenDesktop;
                 final int[] osz = vsMode ? offstageSize() : null;
                 if (osz != null) { capW = osz[0]; capH = osz[1]; }
                 final int dpi = (vsMode && osz != null) ? offstageDpi() : vscreenDpi(capW);
@@ -736,13 +1018,30 @@ final class ShellCast {
                 videoCodec = codec;
                 // PIN pad up: Android blanks it in our capture, so show a PIN prompt instead (LockPrompt).
                 final boolean prompt = !vsMode && LockPrompt.wanted();
-                if (vsMode) VirtualScreen.attach(inputSurface, capW, capH, dpi);
-                else if (prompt) LockPrompt.draw(inputSurface, capW, capH);
-                else vd = createShellVirtualDisplay(capW, capH, inputSurface);
+                final boolean streamTablet = TabletMode.applied;
+                final int[] streamTabletSize = TabletMode.size();
+                if (vsMode) {
+                    VirtualScreen.attach(inputSurface, capW, capH, dpi, vsDesktop);
+                    final String restart = restartAfterResize;
+                    restartAfterResize = null;
+                    if (restart != null) {
+                        new Thread(new Runnable() {
+                            public void run() {
+                                sleepMs(300);
+                                VirtualScreen.launch(restart, true);
+                            }
+                        }, "gb-vscreen-restart").start();
+                    }
+                } else if (prompt) {
+                    LockPrompt.draw(inputSurface, capW, capH);
+                } else {
+                    vd = createShellVirtualDisplay(capW, capH, inputSurface);
+                }
 
                 videoActive = true;
                 System.out.println("SHELL_VIDEO up " + capW + "x" + capH + " -> " + host + ":" + VIDEO_PORT
-                        + (vsMode ? " (virtual screen " + VirtualScreen.id() + ")" : prompt ? " (lock prompt)" : ""));
+                        + (vsMode ? " (virtual screen " + VirtualScreen.id() + (vsDesktop ? " desktop" : "") + ")"
+                                : prompt ? " (lock prompt)" : ""));
                 long lastModeCheckMs = System.currentTimeMillis();
 
                 MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -764,6 +1063,12 @@ final class ShellCast {
                         int[] want = vsMode ? offstageSize() : null;
                         if (want != null && (want[0] != capW || want[1] != capH || offstageDpi() != dpi)
                                 && nowMs - reqAt >= 250) {
+                            // A phone-size app crossing between its two sizes changes density: rebuild its window
+                            // once the screen has the new one (VirtualScreen.launch(pkg, true)).
+                            if (offstageDpi() != dpi) {
+                                String top = Main.topPackageOnDisplay(VirtualScreen.id());
+                                if (top != null && phoneSizeApps.contains(top)) restartAfterResize = top;
+                            }
                             System.out.println("SHELL_VIDEO Offstage window now " + want[0] + "x" + want[1]
                                     + "@" + offstageDpi() + "dpi: resizing");
                             quickRestart = true;
@@ -780,10 +1085,27 @@ final class ShellCast {
                             quickRestart = true;
                             break;
                         }
+                        if (vsMode && vscreenDesktop != vsDesktop) {
+                            System.out.println("SHELL_VIDEO Offstage switching to " + (vscreenDesktop ? "Desktop" : "single-app") + " mode");
+                            quickRestart = true;
+                            keepSocket = true;
+                            break;
+                        }
+                        // Tablet Mode switched the phone's screen to landscape (or back): rebuild at its new shape.
+                        if (!vsMode && (TabletMode.applied != streamTablet || (streamTablet
+                                && !java.util.Arrays.equals(TabletMode.size(), streamTabletSize)))) {
+                            System.out.println("SHELL_VIDEO Tablet Mode " + (TabletMode.applied
+                                    ? "at " + TabletMode.size()[0] + "x" + TabletMode.size()[1] : "off")
+                                    + ": rebuilding the stream at the phone's new shape");
+                            quickRestart = true;
+                            keepSocket = true;
+                            break;
+                        }
                         if (!vsMode && LockPrompt.wanted() != prompt) {
                             System.out.println("SHELL_VIDEO " + (prompt ? "PIN pad gone: back to mirroring"
                                     : "PIN pad up: switching to the lock prompt"));
                             quickRestart = true;
+                            keepSocket = true;
                             break;
                         }
                         if (prompt) {
@@ -861,20 +1183,25 @@ final class ShellCast {
                 if (keepSocket && s != null && !s.isClosed()) resizeSock = s; else closeQuiet(s);
             }
             if (quickRestart) quickRestart = false;
-            else sleepMs(1500);
+            else sleepMs(awayBackoffMs(videoConnectFails, 1500));
         }
     }
 
     /** Ask the network for the laptop (same probe as the app's Find button) and switch to it if it moved. */
     private static void rediscoverHost(String oldHost) {
         long now = System.currentTimeMillis();
-        if (now - lastDiscoverMs < DISCOVER_MIN_INTERVAL_MS) return;
+        if (now - lastDiscoverMs < discoverIntervalMs) return;
         lastDiscoverMs = now;
         String found = discoverHost();
         if (found == null) {
-            System.out.println("SHELL_VIDEO laptop not at " + oldHost + " and no discovery reply on this network");
+            if (discoverIntervalMs < 300_000L) {
+                discoverIntervalMs = Math.min(300_000L, discoverIntervalMs * 2);
+                System.out.println("SHELL_VIDEO laptop not at " + oldHost + " and no discovery reply on this network"
+                        + " (next look in " + discoverIntervalMs / 1000 + " s)");
+            }
             return;
         }
+        discoverIntervalMs = DISCOVER_MIN_INTERVAL_MS;
         synchronized (LIFECYCLE_LOCK) {
             if (!enabled || explicitStop || found.equals(hostIp)) return;
             System.out.println("SHELL_VIDEO laptop moved: " + hostIp + " -> " + found + " (discovery)");
@@ -964,6 +1291,38 @@ final class ShellCast {
         return rec;
     }
 
+    /** Ensure Android's independent REMOTE_SUBMIX STREAM_MUSIC output volume isn't near-zero (-56 dB). */
+    private static void ensureRemoteSubmixVolume() {
+        Thread t = new Thread(new Runnable() {
+            public void run() {
+                for (int i = 0; i < 10 && castAudio && activeRec != null; i++) {
+                    try {
+                        AudioManager am = (AudioManager) VirtualScreen.systemContext()
+                                .getSystemService(Context.AUDIO_SERVICE);
+                        if (am != null) {
+                            int devs = (Integer) AudioManager.class
+                                    .getMethod("getDevicesForStream", int.class)
+                                    .invoke(am, AudioManager.STREAM_MUSIC);
+                            if ((devs & 0x8000 /* DEVICE_OUT_REMOTE_SUBMIX */) != 0) {
+                                int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                                int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                                if (cur < max) {
+                                    am.setStreamVolume(AudioManager.STREAM_MUSIC, max, 0);
+                                    System.out.println("SHELL_AUDIO raised remote_submix volume "
+                                            + cur + " -> " + max);
+                                }
+                                return;
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                    sleepMs(100);
+                }
+            }
+        }, "gb-shell-audio-vol");
+        t.setDaemon(true);
+        t.start();
+    }
+
     /**
      * The laptop drops the audio link the moment its cast window closes, but the audio loop only notices on its next
      * write, and with nothing playing the remote-submix read can block for a long time. MEASURED 2026-11-28: the
@@ -991,6 +1350,7 @@ final class ShellCast {
                 }
                 if (audioSock == s) {
                     audioLinked = false;
+                    audioOnly = false;
                     System.out.println(lost ? "SHELL_AUDIO laptop went silent (no heartbeat for 3 s): window treated as closed"
                             : "SHELL_AUDIO laptop closed the link (cast window closed)");
                 }
@@ -1016,7 +1376,13 @@ final class ShellCast {
             boolean ok = false;
             try {
                 s = new Socket();
-                s.connect(new InetSocketAddress(host, AUDIO_PORT), 1500);
+                try {
+                    s.connect(new InetSocketAddress(host, AUDIO_PORT), 1500);
+                } catch (IOException connectErr) {
+                    audioConnectFails++;
+                    throw connectErr;
+                }
+                audioConnectFails = 0;
                 s.setTcpNoDelay(true);
                 s.setSoTimeout(1500);
                 audioSock = s;
@@ -1027,13 +1393,13 @@ final class ShellCast {
                 out.flush();
 
                 InputStream in = s.getInputStream();
-                // The laptop answers "OK\n" when a cast window is open. With none, a current host holds the connection
-                // and sends "." every 2 s until one opens (then "OK"); an older host just closes it. Either way it is
-                // up with no window, which lets the video idle (noWindowSince).
-                final String okSeq = "OK\n";
-                int matched = 0;
+                // The laptop answers "OK\n" for a Waydroid cast window, or "OA\n" for standalone Offstage audio
+                // (audio only, no mirror privacy darkening or :8098 video wake). With none open, it sends "."
+                // every 2 s until one opens.
+                int matchState = 0; // 0=idle, 1='O', 2="OK", 3="OA"
+                boolean isOffstageAudio = false;
                 long lastLife = System.currentTimeMillis();
-                while (enabled && matched < 3) {
+                while (enabled) {
                     int b;
                     try {
                         b = in.read();
@@ -1041,29 +1407,73 @@ final class ShellCast {
                         if (System.currentTimeMillis() - lastLife > 6000) break;   // laptop silent: reconnect
                         continue;
                     }
-                    if (b < 0) {                     // closed without "OK" (older host): no window open
+                    if (b < 0) {                     // closed without "OK"/"OA" (older host): no window open
                         if (noWindowSince == 0) noWindowSince = System.currentTimeMillis();
                         break;
                     }
                     lastLife = System.currentTimeMillis();
                     if (b == '.') {
                         if (noWindowSince == 0) noWindowSince = lastLife;
-                        matched = 0;
+                        matchState = 0;
                         continue;
                     }
-                    matched = (b == okSeq.charAt(matched)) ? matched + 1 : (b == 'O' ? 1 : 0);
+                    if (matchState == 2 && b == '\n') {
+                        ok = true;
+                        isOffstageAudio = false;
+                        break;
+                    }
+                    if (matchState == 3 && b == '\n') {
+                        ok = true;
+                        isOffstageAudio = true;
+                        break;
+                    }
+                    if (matchState == 1 && b == 'K') {
+                        matchState = 2;
+                    } else if (matchState == 1 && b == 'A') {
+                        matchState = 3;
+                    } else {
+                        matchState = (b == 'O') ? 1 : 0;
+                    }
                 }
-                if (matched == 3) {
-                    ok = true;
-                    noWindowSince = 0;
-                    rec = createRemoteSubmixRecord();
-                    rec.startRecording();
+                if (ok) {
+                    audioOnly = isOffstageAudio;
+                    if (!isOffstageAudio) {
+                        noWindowSince = 0;
+                    } else if (noWindowSince == 0) {
+                        noWindowSince = System.currentTimeMillis();
+                    }
                     audioLinked = true;
-                    System.out.println("SHELL_AUDIO linked -> " + host + ":" + AUDIO_PORT);
+                    System.out.println("SHELL_AUDIO linked -> " + host + ":" + AUDIO_PORT
+                            + " (mode=" + (isOffstageAudio ? "offstage-audio" : "cast")
+                            + " route=" + (castAudio ? "laptop" : "phone") + ")");
                     watchAudioClose(s, in);
 
                     while (enabled && !s.isClosed()) {
+                        if (!castAudio) {
+                            if (rec != null) {
+                                synchronized (AUDIO_REC_LOCK) {
+                                    activeRec = null;
+                                    try { rec.stop(); } catch (Throwable ignored) {}
+                                    try { rec.release(); } catch (Throwable ignored) {}
+                                    rec = null;
+                                }
+                                System.out.println("SHELL_AUDIO released REMOTE_SUBMIX (audio on phone)");
+                            }
+                            sleepMs(150);
+                            continue;
+                        }
+                        if (rec == null) {
+                            AudioRecord created = createRemoteSubmixRecord();
+                            created.startRecording();
+                            synchronized (AUDIO_REC_LOCK) {
+                                rec = created;
+                                activeRec = created;
+                            }
+                            ensureRemoteSubmixVolume();
+                            System.out.println("SHELL_AUDIO captured REMOTE_SUBMIX (audio on laptop)");
+                        }
                         int n = rec.read(buf, 0, buf.length);
+                        if (!castAudio) continue;
                         if (n < 0) {
                             System.out.println("SHELL_AUDIO AudioRecord.read -> " + n);
                             break;
@@ -1078,18 +1488,24 @@ final class ShellCast {
                 if (!ok) noWindowSince = 0;   // laptop unreachable or silent: can't tell, so keep video running
             } finally {
                 audioLinked = false;
+                audioOnly = false;
                 audioSock = null;
-                if (rec != null) {
-                    try { rec.stop(); } catch (Throwable ignored) {}
-                    try { rec.release(); } catch (Throwable ignored) {}
+                synchronized (AUDIO_REC_LOCK) {
+                    activeRec = null;
+                    if (rec != null) {
+                        try { rec.stop(); } catch (Throwable ignored) {}
+                        try { rec.release(); } catch (Throwable ignored) {}
+                        rec = null;
+                    }
                 }
                 closeQuiet(s);
             }
-            sleepMs(ok ? 800 : 500);   // 500 ms: a newly opened window is noticed (and video resumes) quickly
+            sleepMs(ok ? 800 : awayBackoffMs(audioConnectFails, 500));   // 500 ms: a newly opened window is noticed
+                                                                        // quickly; slower only while unreachable
         }
     }
 
-    private static byte[] codecConfig(MediaFormat f) {
+    static byte[] codecConfig(MediaFormat f) {
         ByteArrayOutputStream bo = new ByteArrayOutputStream();
         for (String key : new String[]{"csd-0", "csd-1"}) {
             ByteBuffer b = f.getByteBuffer(key);
@@ -1101,11 +1517,11 @@ final class ShellCast {
         return bo.toByteArray();
     }
 
-    private static boolean isAnnexB(byte[] b) {
+    static boolean isAnnexB(byte[] b) {
         return b.length >= 4 && b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 1;
     }
 
-    private static byte[] avccToAnnexB(byte[] in) {
+    static byte[] avccToAnnexB(byte[] in) {
         ByteArrayOutputStream bo = new ByteArrayOutputStream(in.length + 32);
         int i = 0;
         while (i + 4 <= in.length) {
@@ -1131,13 +1547,13 @@ final class ShellCast {
         return r;
     }
 
-    private static void closeQuiet(Socket s) {
+    static void closeQuiet(Socket s) {
         if (s != null) {
             try { s.close(); } catch (Throwable ignored) {}
         }
     }
 
-    private static void sleepMs(long ms) {
+    static void sleepMs(long ms) {
         try { Thread.sleep(ms); } catch (InterruptedException ignored) {}
     }
 }

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Wrapper placed at ~/.local/bin/waydroid (ahead of /usr/bin/waydroid) so clicking a GBOS app in
+# the Linux app drawer while GBOS is stopped prompts to launch the full GBOS desktop UI instead
+# of booting an isolated/broken session. Set GB_WAYDROID_RAW=1 to bypass.
+set -u
+REAL_WAYDROID="/usr/bin/waydroid"
+if [ -z "${GB_WAYDROID_RAW:-}" ] \
+    && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] \
+    && [ "${1:-}" = "app" ] \
+    && { [ "${2:-}" = "launch" ] || [ "${2:-}" = "intent" ]; }; then
+    if ! "$REAL_WAYDROID" status 2>/dev/null | grep -Eq 'Session:[[:space:]]+RUNNING'; then
+        DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+        APP_NAME="this GBOS app"
+        if [ "${2:-}" = "launch" ] && [ -n "${3:-}" ]; then
+            PKG="$3"
+            APP_NAME="$PKG"
+            DESKTOP_FILE="$DATA_HOME/applications/waydroid.${PKG}.desktop"
+            if [ -r "$DESKTOP_FILE" ]; then
+                PARSED="$(awk -F= '/^Name=/{print substr($0,6); exit}' "$DESKTOP_FILE")"
+                [ -n "$PARSED" ] && APP_NAME="$PARSED"
+            fi
+        fi
+        PROMPT="$DATA_HOME/gbos/phonehub/gb-boot-prompt"
+        if [ ! -x "$PROMPT" ]; then
+            PROMPT="$(dirname "$(readlink -f "$0")")/gb-boot-prompt"
+        fi
+        if [ -x "$PROMPT" ]; then
+            if "$PROMPT" \
+                --heading "GBOS is off" \
+                --body "GBOS isn't running. Launch Full GBOS UI to open ${APP_NAME}?" \
+                --confirm "Launch Full GBOS UI" \
+                --cancel "Cancel"; then
+                exec "$REAL_WAYDROID" show-full-ui
+            fi
+            exit 0
+        fi
+    fi
+fi
+exec "$REAL_WAYDROID" "$@"

@@ -22,7 +22,11 @@ broadcast has no daemon dependency on either side.
 import os
 import socket
 import sys
+import threading
 import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib"))
+import gbos_env  # noqa: E402
 
 PORT = int(os.environ.get("GB_DISCOVER_PORT", "8096"))
 VIDEO_PORT = int(os.environ.get("GB_PHONE_VIDEO_PORT", "8098"))
@@ -47,6 +51,12 @@ def main():
         log(f"bind 0.0.0.0:{PORT} failed ({e}) — already running?")
         return 0
     log(f"listening on 0.0.0.0:{PORT} — replying with video={VIDEO_PORT} input={INPUT_PORT}")
+    last_check = {}
+
+    def _maybe_record(ip):
+        if gbos_env.record_phone_ip(ip, verify_helper=True):
+            log(f"phone IP updated -> {ip}")
+
     while True:
         try:
             data, addr = s.recvfrom(512)
@@ -60,6 +70,14 @@ def main():
         try:
             s.sendto(reply, addr)
             log(f"probe from {addr[0]} -> replied video={VIDEO_PORT}")
+            peer = addr[0]
+            now = time.monotonic()
+            if (
+                peer != gbos_env._read_trimmed(gbos_env.run_path("gb-appcast-phone-ip"))
+                and now - last_check.get(peer, 0.0) >= 10.0
+            ):
+                last_check[peer] = now
+                threading.Thread(target=_maybe_record, args=(peer,), daemon=True).start()
         except OSError as e:
             log(f"reply to {addr}: {e}")
 

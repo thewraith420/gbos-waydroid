@@ -104,8 +104,9 @@ is_connected() {
   # miss it while the link is up, which makes the keeper kick a healthy session and freeze it under jdb.
   local st=disconnected
   A shell "dumpsys notification --noredact" 2>/dev/null \
-    | grep -A 30 "pkg=$APP .*id=1 tag=null" \
-    | grep -q "android.title=String (Connected)" && st=connected
+    | grep -A 30 "pkg=$APP .*id=1 tag=null" 2>/dev/null \
+    | grep -q "android.title=String (Connected)" && st=connected   # 2>/dev/null: grep -q stops early; under systemd
+                                                                    # (SIGPIPE ignored) the first grep logged "Broken pipe"
   # Shared with the link daemon and the App Cast session, which used to run this same heavy dumpsys on their own
   # timers (the daemon every 5 s for the GNOME extension): they read this file while it's fresh.
   printf '%s %s\n' "$st" "$(date +%s)" > "$GB_RUN/gb-cds-state.tmp" 2>/dev/null \
@@ -116,11 +117,23 @@ is_connected() {
 # The phone answers on the LAN: its cast helper port, else ping. Errs on "nearby" when the address is unknown, so a
 # missing state file can never stop the keeper from repairing.
 phone_nearby() {
-  local ip
-  ip=$(cat "${GB_STATE:-$HOME/.cache/gbos}/phone-ip" 2>/dev/null)
-  [ -n "$ip" ] || return 0
-  timeout 2 bash -c "exec 3<>/dev/tcp/$ip/8110" 2>/dev/null && return 0
-  ping -c 1 -W 2 "$ip" >/dev/null 2>&1
+  # Try the address the video relay learned from the phone's own connection first (current on every network), then the
+  # saved one, which the supervisor writes only when it starts. MEASURED 2026-11-30: after coming home from work the saved
+  # file still held the work address, so the phone read as "away" and the keeper never repaired the dropped link.
+  local saved_f="${GB_STATE:-$HOME/.cache/gbos}/phone-ip" learned saved ip
+  learned=$(cat "$GB_RUN/gb-appcast-phone-ip" 2>/dev/null)
+  saved=$(cat "$saved_f" 2>/dev/null)
+  [ -n "$learned$saved" ] || return 0
+  for ip in $learned $saved; do
+    # Never this laptop or GBOS itself (see gbos_env.not_the_phone): those always answer.
+    case "$ip" in "${GB_BRIDGE_IP%.*}".*) continue ;; esac
+    ip -4 -o addr show 2>/dev/null | grep -qF " $ip/" && continue
+    if timeout 2 bash -c "exec 3<>/dev/tcp/$ip/8110" 2>/dev/null || ping -c 1 -W 2 "$ip" >/dev/null 2>&1; then
+      [ "$ip" = "$saved" ] || { echo "$ip" > "$saved_f.tmp" && mv -f "$saved_f.tmp" "$saved_f"; } 2>/dev/null
+      return 0
+    fi
+  done
+  return 1
 }
 
 is_app_running() {
@@ -179,6 +192,9 @@ restart_discovery() {
 REC_SCRIPT="$(dirname "$(readlink -f "$0")")/gb-rec-start.sh"
 last_rec_check=0
 ensure_recorder() {
+  # Diagnostic logcat recorder inside GBOS (suspend / input investigations). Opt-in since 2026-11-30: it ran on every
+  # boot (49 MB of logs) and cost an adb round trip a minute. Set GB_RECORDER=1 in gbos.env to turn it back on.
+  [ "${GB_RECORDER:-0}" = 1 ] || return 0
   local now; now=$(date +%s)
   [ $((now - last_rec_check)) -ge 60 ] || return 0
   last_rec_check=$now
@@ -328,7 +344,7 @@ repair_cast_mode() {
   # once per 15 min instead of every cycle, and let the normal kick path run when the lock clears.
   if [ $((now - last_cast_notice)) -ge 900 ]; then
     last_cast_notice=$now
-    log "Cast live and link still down after the in-place repair; leaving ambient alone (full gate kick deferred until the cast closes)."
+    log "Link still down after the in-place repair (the full gate kick runs only while no cast window is open)."
   fi
   return 1
 }
@@ -340,6 +356,10 @@ repair_cast_mode() {
 # (A widget Reconnect, via FORCE_KICK_FLAG, always goes straight through.)
 kick_fail_streak=0
 next_kick_after=0
+cast_repair_streak=0
+next_cast_repair_after=0
+inplace_repair_streak=0
+next_inplace_repair_after=0
 note_kick_result() {
   if is_connected; then
     kick_fail_streak=0; next_kick_after=0
@@ -466,7 +486,9 @@ while true; do
 
   if [ -e "$APPCAST_LOCK" ]; then
     if is_connected; then
-      PHONE_AWAY_LOGGED=0     # log the next time the phone leaves, not only the first
+      PHONE_AWAY_LOGGED=0
+      cast_repair_streak=0; next_cast_repair_after=0     # log the next time the phone leaves, not only the first
+      inplace_repair_streak=0; next_inplace_repair_after=0
       discovery_backoff=120
       ensure_radio
       sleep 15
@@ -491,8 +513,44 @@ while true; do
       continue
     fi
     PHONE_AWAY_LOGGED=0
-    log "AppCast session active and Cross-Device link is DOWN — repairing in place (cast preserved)."
-    repair_cast_mode || true
+    if [ "$(cat "$GB_RUN/gb-appcast-windows" 2>/dev/null || echo 1)" = 0 ]; then
+      # No cast window open: run the full gate kick right away (independent of any open-window in-place backoff)
+      # so closing the cast window recovers CDS immediately rather than waiting 4-30 min.
+      if [ "$(date +%s)" -lt "$next_cast_repair_after" ]; then
+        sleep 15
+        continue
+      fi
+      log "No cast window open and Cross-Device link is DOWN: running the full gate kick (AppCast re-attaches by itself)."
+      kick_auto 1
+      for m in {1..12}; do is_connected && break; sleep 5; done
+      if is_connected; then
+        log "Confirmed: Link established after the kick."
+        cast_repair_streak=0; next_cast_repair_after=0
+        inplace_repair_streak=0; next_inplace_repair_after=0
+      else
+        cast_repair_streak=$((cast_repair_streak + 1))
+        wait_s=$((240 << (cast_repair_streak - 1))); [ "$wait_s" -le 1800 ] || wait_s=1800
+        next_cast_repair_after=$(( $(date +%s) + wait_s ))
+        log "Kick didn't bring the link back; next try in $((wait_s / 60)) min."
+      fi
+    else
+      # Each in-place repair restarts Play services. Track its backoff separately so skipped full-kick checks
+      # while a cast window is open never delay the full kick once the window closes.
+      if [ "$(date +%s)" -lt "$next_inplace_repair_after" ]; then
+        sleep 15
+        continue
+      fi
+      log "AppCast window open and Cross-Device link is DOWN — repairing in place (cast preserved)."
+      if repair_cast_mode; then
+        cast_repair_streak=0; next_cast_repair_after=0
+        inplace_repair_streak=0; next_inplace_repair_after=0
+      else
+        inplace_repair_streak=$((inplace_repair_streak + 1))
+        wait_s=$((240 << (inplace_repair_streak - 1))); [ "$wait_s" -le 1800 ] || wait_s=1800
+        next_inplace_repair_after=$(( $(date +%s) + wait_s ))
+        log "Next in-place repair in $((wait_s / 60)) min unless the link comes back by itself or the window closes."
+      fi
+    fi
     sleep 15
     continue
   fi

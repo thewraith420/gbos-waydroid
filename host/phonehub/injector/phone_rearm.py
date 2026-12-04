@@ -32,6 +32,7 @@ configured phone IP is accepted; anything else is logged and dropped.
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "lib"))
 import gbos_env  # noqa: E402  shared runtime config: private run dir, container/LAN discovery
+import gbos_files_tls  # noqa: E402  TLS identity for the phone's file server
 import argparse
 import os
 import re
@@ -284,12 +285,24 @@ def find_adbd(phone_ip, skip, lo, hi, bad_ports):
     return None, False
 
 
+def push_files_keystore(serial):
+    """Give the helper its TLS identity for the phone's file server (made here on first use; see gbos_files_tls).
+    Without it the helper simply does not serve files."""
+    ks = gbos_files_tls.ensure()
+    if not ks:
+        log("WARN: no TLS identity for phone files (openssl missing?) — Pixel storage in Files stays off")
+        return
+    adb("-s", serial, "push", ks, gbos_files_tls.PHONE_KEYSTORE, timeout=30)
+    adb("-s", serial, "shell", "chmod", "600", gbos_files_tls.PHONE_KEYSTORE)
+
+
 def start_agent(serial, token, want_port):
     """Push and start the gesture agent (+ live touch injector when available); return (agent_port, touch_port)."""
     adb("-s", serial, "push", str(APPDIR / "phone_agent.sh"), AGENT, timeout=60)
     adb("-s", serial, "shell", "chmod", "755", AGENT)
     if TOUCH_JAR.exists():
         adb("-s", serial, "push", str(TOUCH_JAR), TOUCH_REMOTE, timeout=60)
+        push_files_keystore(serial)
     else:
         log(f"WARN: {TOUCH_JAR} missing — live touch disabled (gestures use tap/swipe)")
     r = adb("-s", serial, "shell", "sh", AGENT, "start", token, str(want_port),
@@ -310,7 +323,7 @@ def start_agent(serial, token, want_port):
 # session start: "rediscover" (v8) is ShellCast finding the laptop again after a network change; "privacy" (v9) darkens
 # the phone panel while a cast window is open; "keyframe" (v10) keeps a still screen streaming so a new window
 # never waits for the screen to change.
-TOUCH_REQUIRED_CAPS = ("key", "fg", "cast", "rediscover", "privacy", "keyframe", "vwatch", "lockprompt", "vscreen", "osize", "agentport", "waitok", "phonesize")
+TOUCH_REQUIRED_CAPS = ("key", "fg", "cast", "rediscover", "privacy", "keyframe", "vwatch", "lockprompt", "vscreen", "osize", "agentport", "waitok", "phonesize", "pocket", "battery", "dnd", "ring", "unlock", "desktop", "tablet", "desktopshade", "desktophome", "audioroute", "mirrorportrait", "offstage2", "offstageaudio", "offstagemulti", "offstagemodes", "offstagephonesize", "offstagephonedpi", "offstageallphonedpi", "files", "tlsunlock")
 
 
 def touch_outdated(port, caps):
@@ -325,7 +338,12 @@ def probe_touch_caps(phone_ip, token):
             s = socket.create_connection((phone_ip, p), timeout=0.6)
             s.settimeout(0.4)
             s.sendall((token + " ping\n").encode())
-            rep = s.recv(64)
+            rep = b""
+            while b"\n" not in rep and len(rep) < 1024:
+                chunk = s.recv(512)
+                if not chunk:
+                    break
+                rep += chunk
             if rep.startswith(b"pong"):
                 return p, rep.decode("utf-8", "replace").strip()
         except OSError:
@@ -491,6 +509,10 @@ def handle(args, req):
         on = req_upper.startswith("CAST_PRIVACY_ON")
         rep = _touch_cmd(phone_ip, args.token, "cast privacy " + ("on" if on else "off"))
         return f"SHELL_CAST {rep}" if rep else "NO_SHELL_CAST"
+    if req_upper.startswith("CAST_AUDIO_"):
+        on = req_upper.startswith("CAST_AUDIO_ON") or req_upper.startswith("CAST_AUDIO_LAPTOP")
+        rep = _touch_cmd(phone_ip, args.token, "cast audio " + ("laptop" if on else "phone"))
+        return f"SHELL_CAST {rep}" if rep else "NO_SHELL_CAST"
     if req_upper.startswith("CAST_VSCREEN_"):
         # Offstage: apps run on a virtual display of the helper's own; the phone's screen is left alone.
         on = req_upper.startswith("CAST_VSCREEN_ON")
@@ -534,6 +556,7 @@ def handle(args, req):
             time.sleep(1.5)
         if serial:
             adb("-s", serial, "push", str(TOUCH_JAR), TOUCH_REMOTE, timeout=60)
+            push_files_keystore(serial)
             adb("-s", serial, "push", str(APPDIR / "phone_agent.sh"), AGENT, timeout=60)
             adb("-s", serial, "shell", "chmod", "755", AGENT)
             r = adb("-s", serial, "shell", "sh", AGENT, "touch", args.token, _host_lan_ip() or "", timeout=60)
@@ -623,7 +646,7 @@ def main():
             conn.settimeout(5)
             req = conn.recv(256).decode("utf-8", "replace")
             log(f"request from {peer}: {req.strip()!r}")
-            if peer != args.phone:
+            if peer != args.phone or not gbos_env.trusted_phone(peer):
                 try:
                     cached = Path(gbos_env.run_path("gb-appcast-phone-ip")).read_text().strip()
                 except Exception:
@@ -634,11 +657,15 @@ def main():
                     log(f"refused: {peer} is this laptop")
                     conn.sendall(b"ERR not-allowed\n")
                     continue
-                if peer == cached or peer.split(".")[:3] == args.phone.split(".")[:3]:
-                    log(f"updating phone IP from {args.phone} to {peer}")
+                # Requests make this server send the token to the peer (cast commands) or push it over adb (re-arm), so
+                # the peer must be our phone: proven over TLS, or (re-arm after a phone reboot, when the helper and its
+                # TLS port are down) the address last proven. A same-/24 guess used to be enough.
+                if gbos_env.trusted_phone(peer) or peer == cached:
+                    if peer != args.phone:
+                        log(f"updating phone IP from {args.phone} to {peer}")
                     args.phone = peer
                 else:
-                    log(f"refused: peer {peer} != configured {args.phone}")
+                    log(f"refused: {peer} is not our phone")
                     conn.sendall(b"ERR not-allowed\n")
                     continue
             reply = handle(args, req)

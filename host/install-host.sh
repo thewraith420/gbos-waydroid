@@ -17,6 +17,7 @@
 #             lan   ipvlan NIC so phones on your LAN can see the container       (Phone Hub needs this)
 #             wifi  virtual Wi-Fi radio (mac80211_hwsim) for the container        (Phone Hub needs this)
 #             bt    share the host's Bluetooth adapter with the container         (optional)
+#             firewall  phone-link ports open only on trusted networks           (recommended; see gb-firewall.sh)
 #           With no component named, lan and wifi are installed.
 set -euo pipefail
 
@@ -32,7 +33,7 @@ while [ $# -gt 0 ]; do
         --prefix) PREFIX="$2"; shift ;;
         --touch-jar) TOUCH_JAR="$2"; shift ;;
         --work) WORK="$2"; shift ;;
-        lan|wifi|bt) COMPONENTS+=("$1") ;;
+        lan|wifi|bt|firewall) COMPONENTS+=("$1") ;;
         -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -44,8 +45,8 @@ die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 ctl()  { [ -n "$STAGE" ] && { say "  (stage) systemctl $*"; return 0; }; systemctl "$@"; }
 
 # ---------------------------------------------------------------- system (root)
-declare -A SYS_FILES=( [lan]="gb-lan.py" [wifi]="wifi-hwsim.sh" [bt]="gb-bt-bridge.py" )
-declare -A SYS_UNIT=(  [lan]="gb-lan.service" [wifi]="gb-wifi-host.service" [bt]="gb-bt-bridge.service" )
+declare -A SYS_FILES=( [lan]="gb-lan.py" [wifi]="wifi-hwsim.sh" [bt]="gb-bt-bridge.py" [firewall]="gb-firewall.sh" )
+declare -A SYS_UNIT=(  [lan]="gb-lan.service" [wifi]="gb-wifi-host.service" [bt]="gb-bt-bridge.service" [firewall]="gb-firewall.service" )
 
 do_system() {
     [ "${#COMPONENTS[@]}" -gt 0 ] || COMPONENTS=(lan wifi)
@@ -77,7 +78,7 @@ do_system() {
 }
 
 # ---------------------------------------------------------------- phonehub (user)
-USER_UNITS=(gb-hub-link gb-appcast gb-audio gb-discover gb-link-daemon gb-autostop gb-phone-bridge)
+USER_UNITS=(gb-hub-link gb-appcast gb-audio gb-discover gb-link-daemon gb-autostop gb-phone-bridge gb-phone-files)
 
 lock_field() {   # lock_field NAME COLUMN  (1-based, '|' separated)
     awk -F'|' -v n="$1" -v c="$2" '{gsub(/^ +| +$/, "", $1)} $1 == n {gsub(/^ +| +$/, "", $c); print $c; exit}' "$LOCK"

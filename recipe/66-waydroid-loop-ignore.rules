@@ -1,0 +1,11 @@
+# Host-side: GBOS's apexd (and Waydroid's vendor image) attach ~45 small read-only images (APEX modules, vendor.img)
+# as loop devices. Loop devices are not namespaced, so host udisks sees each one as a disk and GNOME Files lists
+# them all as "<size> Volume" in its sidebar. UDISKS_IGNORE only hides them from udisks (Files, Disks, the
+# automounter); the container still attaches and mounts them as before.
+# Matched by backing file. Those paths are the container's own (/system/apex/...), or Waydroid's image directories,
+# so a loop device the user sets up (an ISO, a disk image in their home) still shows.
+ACTION=="remove", GOTO="waydroid_loop_end"
+SUBSYSTEM!="block", GOTO="waydroid_loop_end"
+KERNEL!="loop*", GOTO="waydroid_loop_end"
+ATTR{loop/backing_file}=="/system/*|/system_ext/*|/vendor/*|/product/*|/apex/*|/data/apex/*|/etc/waydroid-extra/*|/var/lib/waydroid/*|/usr/share/waydroid-extra/*", ENV{UDISKS_IGNORE}="1"
+LABEL="waydroid_loop_end"

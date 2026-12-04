@@ -91,19 +91,71 @@ input_loop() {
           note "key $a"
           # Offstage: Open / Home is a request to see the phone itself, so the cast goes back to mirroring
           # it (the Offstage display and its apps stay alive behind, ready for the next app).
-          [ "$a" = KEYCODE_HOME ] && rm -f /data/local/tmp/gb-vscreen-want
+          # In Desktop Mode, Home stays on the Offstage desktop display.
+          if [ "$a" = KEYCODE_HOME ] && [ ! -f /data/local/tmp/gb-vscreen-desktop ]; then
+            rm -f /data/local/tmp/gb-vscreen-want
+          fi
           # While an Offstage app is showing, other keys (edge-swipe Back, ...) are for that app, not the phone.
           if [ -f /data/local/tmp/gb-vscreen-want ]; then
             vsd=$(cat /data/local/tmp/gb-vscreen-display 2>/dev/null)
             case "$vsd" in
               ''|*[!0-9]*) ;;
-              *) case "$a" in KEYCODE_HOME|KEYCODE_WAKEUP) ;; *) input -d "$vsd" keyevent "$a"; continue ;; esac ;;
+              *)
+                if [ "$a" = KEYCODE_HOME ] && [ -f /data/local/tmp/gb-vscreen-desktop ]; then
+                  input -d "$vsd" keyevent KEYCODE_HOME; continue
+                fi
+                case "$a" in KEYCODE_HOME|KEYCODE_WAKEUP) ;; *) input -d "$vsd" keyevent "$a"; continue ;; esac ;;
             esac
           fi
           input keyevent "$a" ;;
+        desktop_home)
+          note "desktop_home"
+          vsd=$(cat /data/local/tmp/gb-vscreen-display 2>/dev/null)
+          case "$vsd" in
+            ''|*[!0-9]*) ;;
+            *)
+              am start --display "$vsd" -f 0x10000000 -n com.gbos.cast/.DesktopHomeActivity >/dev/null 2>&1 \
+                || am start --display "$vsd" -a android.intent.action.MAIN -c android.intent.category.SECONDARY_HOME >/dev/null 2>&1 ;;
+          esac ;;
+        desktop_shade)
+          note "desktop_shade"
+          vsd=$(cat /data/local/tmp/gb-vscreen-display 2>/dev/null)
+          case "$vsd" in
+            ''|*[!0-9]*) ;;
+            *) am start --display "$vsd" -f 0x10000000 -n com.gbos.cast/.DesktopShadeActivity --ez toggle true >/dev/null 2>&1 ;;
+          esac ;;
+        mirror)
+          note "mirror"
+          rm -f /data/local/tmp/gb-vscreen-want /data/local/tmp/gb-vscreen-desktop /data/local/tmp/gb-tablet
+          input keyevent KEYCODE_WAKEUP
+          input keyevent KEYCODE_HOME ;;
+        tablet)
+          # Tablet Mode: mirror the phone's own screen, which the helper (gb-touch.jar) switches to a landscape tablet
+          # layout while this flag is set and a cast window is open, and switches back afterwards.
+          note "tablet"
+          rm -f /data/local/tmp/gb-vscreen-want /data/local/tmp/gb-vscreen-desktop
+          : > /data/local/tmp/gb-tablet
+          input keyevent KEYCODE_WAKEUP
+          input keyevent KEYCODE_HOME ;;
+        desktop)
+          note "desktop"
+          rm -f /data/local/tmp/gb-tablet
+          if [ ! -f /data/local/tmp/gb-vscreen-desktop ]; then
+            rm -f /data/local/tmp/gb-vscreen-display
+            : > /data/local/tmp/gb-vscreen-desktop
+          fi
+          if vscreen_display >/dev/null; then
+            continue
+          fi
+          input keyevent KEYCODE_WAKEUP
+          wm dismiss-keyguard >/dev/null 2>&1 || input keyevent 82 >/dev/null 2>&1 ;;
         launch)
           case "$a" in ''|*[!a-zA-Z0-9._]*) continue ;; esac
           note "launch $a"
+          rm -f /data/local/tmp/gb-tablet
+          if [ -f /data/local/tmp/gb-vscreen-desktop ]; then
+            rm -f /data/local/tmp/gb-vscreen-desktop /data/local/tmp/gb-vscreen-display
+          fi
           # Offstage (gb-touch.jar's VirtualScreen): a specific app goes to our virtual display and the phone -
           # locked or in someone's hand - is left exactly as it is. Ask the helper for it (want file), wait for the
           # display (created on demand, ~1-2 s the first time); not there = this session isn't unlocked yet, so fall
@@ -133,6 +185,10 @@ input_loop() {
           # rules), while the now-foreground activity may send the notification's PendingIntent.
           case "$a" in ''|*[!0-9a-f]*) continue ;; esac
           note "opennotif ${#a} hex chars"
+          rm -f /data/local/tmp/gb-tablet
+          if [ -f /data/local/tmp/gb-vscreen-desktop ]; then
+            rm -f /data/local/tmp/gb-vscreen-desktop /data/local/tmp/gb-vscreen-display
+          fi
           if vsd=$(vscreen_display); then
             am start --display "$vsd" -n com.gbos.cast/.OpenNotifActivity --es keyhex "$a" >/dev/null 2>&1
             continue

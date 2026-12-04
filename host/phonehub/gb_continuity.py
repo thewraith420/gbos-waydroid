@@ -26,6 +26,7 @@ OFFSTAGE_EMPTY = "offstage-empty"
 IGNORED_PACKAGES = {
     "",
     "none",
+    "offstage-desktop",
     "android",
     "com.android.systemui",
     "com.android.launcher3",
@@ -185,12 +186,14 @@ class _PhoneFgClient:
 
     def _load_phone_creds(self):
         ip = ""
-        try:
-            p = Path(self.gbos_env.run_path("gb-appcast-phone-ip"))
-            if p.exists():
-                ip = p.read_text().strip()
-        except OSError:
-            pass
+        for p in (Path(self.gbos_env.run_path("gb-appcast-phone-ip")), Path(self.gbos_env.STATE) / "phone-ip"):
+            try:
+                if p.exists():
+                    ip = p.read_text().strip()
+                    if ip:
+                        break
+            except OSError:
+                pass
         tok = ""
         try:
             tf = Path(self.gbos_env.STATE) / "agent-token"
@@ -211,7 +214,13 @@ class _PhoneFgClient:
                 s = socket.create_connection((ip, port), timeout=0.8)
                 s.settimeout(1.5)
                 s.sendall(f"{tok} ping\n".encode())
-                reply = s.recv(128).decode("utf-8", "replace").strip()
+                data = b""
+                while b"\n" not in data and len(data) < 2048:
+                    chunk = s.recv(512)
+                    if not chunk:
+                        break
+                    data += chunk
+                reply = data.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
                 if reply.startswith("pong"):
                     if "fg" not in reply.split():
                         s.close()
@@ -271,10 +280,33 @@ class _PhoneFgClient:
             self._close()
             return None
 
+    def cast_status(self):
+        """Return ShellCast's one-line status using the existing touch connection, or ''."""
+        ip, tok = self._load_phone_creds()
+        if not ip or not tok:
+            return ""
+        if self._sock is None or ip != self._ip or tok != self._token:
+            if not self._connect(ip, tok):
+                return ""
+        try:
+            self._sock.settimeout(1.5)
+            self._sock.sendall(f"{tok} cast status\n".encode())
+            data = b""
+            while b"\n" not in data:
+                chunk = self._sock.recv(512)
+                if not chunk:
+                    raise OSError("eof")
+                data += chunk
+            return data.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
+        except OSError:
+            self._close()
+            return ""
+
     def close_app(self, pkg):
-        """Close the foreground app on the phone when its App Cast window is closed.
-        Uses `close <pkg>` (Home + force-stop) if supported by gb-touch.jar, otherwise
-        falls back to injecting KEYCODE_HOME so the phone returns cleanly to home."""
+        """Send the phone Home when an App Cast window showing pkg is closed - what you'd do with the phone in hand.
+        Not a force-stop (the old `close <pkg>`): that also killed the app's background work, downloads and syncs
+        included. The helper delivers Home to the screen the cast was using (its virtual display while Offstage is on,
+        else the phone's own), so the phone's screen is left alone when the app wasn't on it."""
         if not pkg or pkg in IGNORED_PACKAGES:
             return False
         ip, tok = self._load_phone_creds()
@@ -285,20 +317,8 @@ class _PhoneFgClient:
                 return False
         try:
             self._sock.settimeout(1.5)
-            if self._has_close:
-                self._sock.sendall(f"{tok} close {pkg}\n".encode())
-                data = b""
-                while b"\n" not in data:
-                    chunk = self._sock.recv(64)
-                    if not chunk:
-                        break
-                    data += chunk
-                print(f"[gb-continuity] App Cast closed -> closed phone app {pkg}", flush=True)
-            else:
-                # Fallback when phone has v3 gb-touch.jar (before close verb upgrade):
-                # send KEYCODE_HOME (code 3) DOWN + UP.
-                self._sock.sendall(f"{tok} K 0 3 0\n{tok} K 1 3 0\n".encode())
-                print(f"[gb-continuity] App Cast closed -> sent Home to phone (was {pkg})", flush=True)
+            self._sock.sendall(f"{tok} K 0 3 0\n{tok} K 1 3 0\n".encode())
+            print(f"[gb-continuity] App Cast closed -> sent Home to phone (was {pkg}; left running)", flush=True)
             return True
         except OSError:
             self._close()
@@ -369,7 +389,7 @@ class ContinuityBridge:
     def _push_pkg_locked(self, pkg):
         with self._lock:
             if self._conn is None:
-                self._current_pkg = None
+                self._current_pkg = pkg or None
                 return
             if pkg == self._current_pkg:
                 return
@@ -472,6 +492,28 @@ class ContinuityBridge:
         except Exception as e:
             print(f"[gb-continuity] closing the cast window failed: {e}", flush=True)
 
+    def _playing_media_pkg(self):
+        """Package currently playing media on the phone (written by gb-phone-bridge), or ''."""
+        try:
+            with open(self.gbos_env.run_path("gb-phone-media-playing")) as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+
+    def _park_ambient_surface(self):
+        time.sleep(1.5)
+        if self._is_appcast_open():
+            return
+        try:
+            self.run_container_shell(
+                'if [ "$(getprop waydroid.active_apps)" = "com.google.ambient.streaming" ] '
+                '&& [ "$(getprop waydroid.open_windows)" = "0" ] '
+                '&& ! dumpsys activity activities | grep -q "ActivityRecord{.*AppCastActivity"; then '
+                'setprop waydroid.active_apps none; fi'
+            )
+        except Exception:
+            pass
+
     def _is_appcast_open(self):
         """True if an AppCastActivity window is currently open on GBOS. Read from the count the audio relay publishes
         (it tracks windows anyway); asking the container over adb every 2 s was a steady idle cost."""
@@ -486,32 +528,56 @@ class ContinuityBridge:
         except Exception:
             return self._appcast_open
 
+    def _is_native_offstage_open(self, pkg):
+        """True if `pkg` already has a live standalone native Offstage viewer window open."""
+        if not pkg:
+            return False
+        off_dir = self.gbos_env.run_path("offstage")
+        candidates = [os.path.join(off_dir, f"{pkg}.pid")]
+        if len(pkg) > 50:
+            import hashlib
+            digest = hashlib.sha1(pkg.encode("utf-8")).hexdigest()[:8]
+            candidates.append(os.path.join(off_dir, f"{pkg[:40]}-{digest}.pid"))
+        for path in candidates:
+            try:
+                pid = int(open(path).read().strip())
+                if pid > 0:
+                    os.kill(pid, 0)
+                    return True
+            except (OSError, ValueError):
+                pass
+        return False
+
     def _poll_loop(self):
         while True:
-            time.sleep(2.0)
+            time.sleep(0.8 if self._appcast_open else 2.0)
             with self._lock:
                 attached = self._conn is not None
                 ov_pkg = self._override_pkg if time.monotonic() < self._override_until else None
                 if ov_pkg is None:
                     self._override_pkg = None
-            if not attached:
+            if not attached and self._on_candidate is None:
                 continue
 
             # Detect App Cast window close (open -> closed): if the phone isn't already on its
             # home screen, close the cast app on the phone and clear handed-off suppression.
-            now_open = self._is_appcast_open()
+            now_open = self._is_appcast_open() if attached else False
             if self._appcast_open and not now_open:
                 with self._lock:
                     self._handed_off_pkg = None
                 # Close the app the window was showing - remembered while it was open. Asking the phone now would get
                 # its own foreground app (the window is gone), and stop whatever the user has open on the phone.
                 if self._open_pkg is not None and not self._no_close:
-                    self._fg_client.close_app(self._open_pkg)
-                    self._push_pkg(None)
+                    if self._open_pkg == self._playing_media_pkg():
+                        print(f"[gb-continuity] App Cast closed -> keeping {self._open_pkg} alive (playing media)", flush=True)
+                    else:
+                        self._fg_client.close_app(self._open_pkg)
+                        self._push_pkg(None)
                 self._open_pkg = None
                 self._no_close = False
                 self._empty_polls = 0
                 self._appcast_open = False
+                threading.Thread(target=self._park_ambient_surface, daemon=True).start()
                 continue
             self._appcast_open = now_open
 
@@ -520,14 +586,15 @@ class ContinuityBridge:
                 continue
             pkg = self._fg_client.poll()
             if pkg == OFFSTAGE_EMPTY:
-                # The Offstage window's app left (reopened on the phone, or it finished): the window would only show
-                # black. Close it after two answers in a row (~4 s; an app switch passes through empty briefly), and
-                # don't stop the app on the way out - it is on the phone now.
-                self._empty_polls += 1
-                if now_open and self._empty_polls >= 2:
-                    print("[gb-continuity] Offstage window has no app left -> closing it", flush=True)
-                    self._no_close = True
-                    self._close_cast_window()
+                # Only close once an app was actually seen in this window (self._open_pkg is not None):
+                # a freshly opened window can take 5-6 s to wake Offstage and cold-start its first app,
+                # during which the virtual display is legitimately empty.
+                if now_open and self._open_pkg is not None:
+                    self._empty_polls += 1
+                    if self._empty_polls >= 3:
+                        print("[gb-continuity] Offstage window has no app left -> closing it", flush=True)
+                        self._no_close = True
+                        self._close_cast_window()
                 continue
             self._empty_polls = 0
             if now_open:
@@ -543,16 +610,15 @@ class ContinuityBridge:
                     if pkg == self._handed_off_pkg:
                         continue
                     self._handed_off_pkg = None
+            if self._is_native_offstage_open(pkg):
+                self._push_pkg(None)
+                continue
             self._push_pkg(pkg)
 
     def _accept_loop(self):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            srv.bind((self.host, self.port))
-        except OSError as e:
-            print(f"[gb-continuity] bind {self.host}:{self.port} failed: {e}", flush=True)
-            return
+        self.gbos_env.bind_when_ready(srv, (self.host, self.port), "gb-continuity")
         srv.listen(4)
         print(f"[gb-continuity] listening on {self.host}:{self.port} for container RawTransport", flush=True)
 

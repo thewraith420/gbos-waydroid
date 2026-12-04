@@ -165,6 +165,8 @@ systemctl stop waydroid-container
 # 65-, not 99-); the container's EventHub reads them directly and is unaffected.
 rm -f /etc/udev/rules.d/99-waydroid-input-ignore.rules   # pre-0.1.4 name; its TAG-= could not untag
 install -D -m 644 "$W/65-waydroid-input-ignore.rules" /etc/udev/rules.d/65-waydroid-input-ignore.rules
+# GBOS attaches ~45 APEX/vendor images as loop devices; keep them out of GNOME Files' sidebar (see the rule file).
+install -D -m 644 "$W/66-waydroid-loop-ignore.rules" /etc/udev/rules.d/66-waydroid-loop-ignore.rules
 udevadm control --reload-rules 2>/dev/null
 
 # netd (Android 17) uses legacy iptables; the container shares the host kernel and can't load

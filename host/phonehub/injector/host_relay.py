@@ -154,6 +154,10 @@ def serve_apps():
     while True:
         conn, addr = srv.accept()
         try:
+            if not gbos_env.trusted_phone(addr[0]):
+                # The shared app-list password is public; the sender must also be our proven phone.
+                print(f"app list from {addr[0]} refused: not our phone", flush=True)
+                continue
             n, nbytes = _recv_apps(conn)
             print(f"app list from {addr[0]}: {n} apps, {nbytes} icon bytes", flush=True)
         except Exception as e:
@@ -176,6 +180,33 @@ def client_gone(conn):
         return True
 
 
+def _find_last_sps(buf, start=0):
+    """Return offset of the last Annex-B SPS NAL (00 00 00 01 <type 7>) at or after start, or -1."""
+    end = len(buf) - 1
+    while end >= start + 4:
+        idx = buf.rfind(b"\x00\x00\x00\x01", start, end)
+        if idx < 0:
+            return -1
+        if (buf[idx + 4] & 0x1F) == 7:
+            return idx
+        end = idx + 3
+    return -1
+
+
+def _enable_keepalive(sock):
+    """Detect half-open Wi-Fi drops (phone walked away without FIN/RST) in ~11 s."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 5)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 2)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+    except OSError:
+        pass
+
+
 def serve_listen(srv):
     """Phone-initiated push: the phone connects out to us, so its adb can be off.
 
@@ -190,7 +221,7 @@ def serve_listen(srv):
     psrv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     psrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     psrv.bind(("0.0.0.0", PHONE_PORT))
-    psrv.listen(1)
+    psrv.listen(4)
     psrv.setblocking(False)
     srv.setblocking(False)
     # A learned address from a previous run must not outlive it: if DHCP has since moved the phone,
@@ -218,28 +249,50 @@ def serve_listen(srv):
             watch = [psrv, srv] + ([phone] if phone else [])
             r, _, _ = select.select(watch, [], [], 1.0)
 
-            if phone is None and psrv in r:
+            if psrv in r:
                 try:
-                    phone, paddr = psrv.accept()
-                    print(f"phone push connected from {paddr}", flush=True)
-                    _set_cast_active(paddr[0])
-                    # The phone dials US, so its LAN address is free here — and it is the only source
-                    # that survives a DHCP change or wireless debugging being off. Publish it so the
-                    # supervisor (tools/appcast_up.sh) and the Re-arm server can reach the phone again
-                    # without anyone typing an IP: gestures are dead until something knows this.
-                    try:
-                        tmp = PHONE_STATE + ".tmp"
-                        with open(tmp, "w") as f:
-                            f.write(paddr[0])
-                        os.replace(tmp, PHONE_STATE)
-                    except OSError as e:
-                        print(f"could not record the phone address: {e}", flush=True)
+                    new_phone, paddr = psrv.accept()
+                    why = gbos_env.not_the_phone(paddr[0])
+                    if not why and not gbos_env.trusted_phone(paddr[0]):
+                        # Anything could dial this port; recording it as "the phone" made the laptop send it the
+                        # token. It has to prove itself over the phone's TLS port first (gbos_env.trusted_phone).
+                        why = "not proven to be our phone"
+                    if why:
+                        print(f"refused a video push from {paddr[0]}: that is {why}, not the phone", flush=True)
+                        new_phone.close()
+                    else:
+                        if phone is not None:
+                            try:
+                                phone.close()
+                            except OSError:
+                                pass
+                            pending.clear()
+                            print(f"phone push replaced stale connection with {paddr}", flush=True)
+                        else:
+                            print(f"phone push connected from {paddr}", flush=True)
+                        _enable_keepalive(new_phone)
+                        new_phone.setblocking(False)
+                        phone = new_phone
+                        _set_cast_active(paddr[0])
+                        # The phone dials US, so its LAN address is free here — and it is the only source
+                        # that survives a DHCP change or wireless debugging being off. Publish it so the
+                        # supervisor (tools/appcast_up.sh) and the Re-arm server can reach the phone again
+                        # without anyone typing an IP: gestures are dead until something knows this.
+                        try:
+                            tmp = PHONE_STATE + ".tmp"
+                            with open(tmp, "w") as f:
+                                f.write(paddr[0])
+                            os.replace(tmp, PHONE_STATE)
+                        except OSError as e:
+                            print(f"could not record the phone address: {e}", flush=True)
                 except OSError:
-                    phone = None
+                    pass
 
             if srv in r:
                 try:
                     new, addr = srv.accept()
+                    new.settimeout(3.0)
+                    _enable_keepalive(new)
                     print("client connected:", addr, flush=True)
                     if conn is not None:
                         try:
@@ -275,7 +328,11 @@ def serve_listen(srv):
                         pass
                     phone = None
                 elif b:
+                    prev_len = len(pending)
                     pending += b
+                    sps_idx = _find_last_sps(pending, max(0, prev_len - 4))
+                    if sps_idx > 0:
+                        del pending[:sps_idx]
                     if len(pending) > KEEP:
                         del pending[:len(pending) - KEEP]
                     if conn is not None:

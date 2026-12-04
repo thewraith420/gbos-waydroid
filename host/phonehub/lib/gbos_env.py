@@ -16,6 +16,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 
@@ -124,6 +125,34 @@ def container_addresses():
     return addrs
 
 
+_container_addr_memo = (0.0, frozenset())
+
+
+def not_the_phone(ip):
+    """Why ip can't be the phone ('' if it can): one of this laptop's own addresses, or GBOS (the bridge subnet, or
+    the container's LAN address). MEASURED 2026-11-30: a test helper running inside GBOS cast GBOS's own screen to the
+    relay, the relay recorded 192.168.240.112 as "the phone", and the link keeper then saw "the phone" as always
+    reachable and restarted Play services every 2 minutes for 1.5 hours."""
+    global _container_addr_memo
+    if not ip:
+        return "no address"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as t:
+            t.bind((ip, 0))
+        return "this laptop"
+    except OSError:
+        pass
+    if ip.split(".")[:3] == BRIDGE_IP.split(".")[:3]:
+        return "GBOS (container bridge)"
+    at, addrs = _container_addr_memo
+    if time.monotonic() - at > 300:
+        addrs = frozenset(container_addresses())
+        _container_addr_memo = (time.monotonic(), addrs)
+    if ip in addrs:
+        return "GBOS (container LAN address)"
+    return ""
+
+
 def input_allow():
     """Peers allowed to inject input into the phone: this host, the container, and anything listed in
     GB_INPUT_ALLOW_EXTRA. Returned as the comma-separated string input_relay.py expects."""
@@ -133,3 +162,92 @@ def input_allow():
         peers.add(ip)
     peers |= {a for a in os.environ.get("GB_INPUT_ALLOW_EXTRA", "").split(",") if a}
     return ",".join(sorted(peers))
+
+
+def bind_when_ready(sock, addr, who):
+    """Bind, waiting for the address to exist. The container bridge address (192.168.240.1) only exists while GBOS
+    runs; exiting on that made systemd restart a daemon 134 times in 6 h with GBOS off (MEASURED 2026-11-30)."""
+    import errno
+    import time
+    waiting = False
+    while True:
+        try:
+            sock.bind(addr)
+            if waiting:
+                print(f"[{who}] {addr[0]} is up: listening", flush=True)
+            return
+        except OSError as e:
+            if not waiting:
+                why = "waiting for GBOS to start" if e.errno == errno.EADDRNOTAVAIL else str(e)
+                print(f"[{who}] can't bind {addr[0]}:{addr[1]} yet ({why}); retrying every 5 s", flush=True)
+                waiting = True
+            time.sleep(5)
+
+
+_phone_ip_lock = threading.Lock()
+
+
+def _read_trimmed(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def verify_phone_helper(ip, timeout=2.0):
+    """True only if ip is our phone helper, proven over its TLS port with the pinned certificate (gbos_files_tls).
+    Never sends the token in clear: the older check sent "<token> ping" to the address it was checking, so anything on
+    the network that got itself checked (a discovery probe was enough) received the token (FOUND 2026-12-03)."""
+    import gbos_files_tls  # here, not at the top: it imports this module
+    return gbos_files_tls.phone_proves_identity(ip, _read_trimmed(os.path.join(STATE, "agent-token")), timeout)
+
+
+_trust_memo = {}             # ip -> (monotonic time, proven?)
+_trust_lock = threading.Lock()
+
+
+def trusted_phone(ip):
+    """True if ip is our phone, proven over TLS (verify_phone_helper); a proof is reused for 10 minutes, a failure for
+    10 s (so a flood of impostor connections costs one handshake each 10 s). A proven address is also recorded as the
+    phone's. Listeners that accept connections "from the phone" use this instead of trusting the source address or a
+    shared password."""
+    if not ip:
+        return False
+    now = time.monotonic()
+    with _trust_lock:
+        m = _trust_memo.get(ip)
+        if m and now - m[0] < (600 if m[1] else 10):
+            return m[1]
+    ok = verify_phone_helper(ip)
+    with _trust_lock:
+        _trust_memo[ip] = (time.monotonic(), ok)
+    if ok:
+        record_phone_ip(ip, verify_helper=False)
+    return ok
+
+
+def record_phone_ip(ip, verify_helper=True):
+    """Persist the phone's verified LAN IP to both runtime and cache files; return True if updated."""
+    if not ip or not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", ip):
+        return False
+    octets = ip.split(".")
+    if ip.startswith("127.") or not all(0 <= int(o) <= 255 for o in octets):
+        return False
+    run_file = run_path("gb-appcast-phone-ip")
+    state_file = os.path.join(STATE, "phone-ip")
+    with _phone_ip_lock:
+        if _read_trimmed(run_file) == ip and _read_trimmed(state_file) == ip:
+            return False
+        if verify_helper and not verify_phone_helper(ip):
+            return False
+        for path in (run_file, state_file):
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                tmp = f"{path}.tmp.{os.getpid()}"
+                with open(tmp, "w") as f:
+                    f.write(ip + "\n")
+                os.replace(tmp, path)
+            except OSError:
+                return False
+        return True

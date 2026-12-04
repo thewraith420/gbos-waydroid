@@ -173,6 +173,37 @@ def _cast_watcher():
         was = now
 
 
+def _enable_keepalive(sock):
+    """Detect half-open Wi-Fi drops in ~11 s instead of letting writes hang after walk-away."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 5)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 2)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+    except OSError:
+        pass
+
+
+def _drain_tsock_locked():
+    """Discard unread replies (e.g. 'cast size' status lines) so Recv-Q never fills and stalls gb-touch.jar."""
+    if _tsock is None:
+        return
+    try:
+        while True:
+            r, _, _ = select.select([_tsock], [], [], 0)
+            if not r:
+                return
+            chunk = _tsock.recv(4096)
+            if not chunk:
+                _close_tsock_locked()
+                return
+    except OSError:
+        _close_tsock_locked()
+
+
 def _ensure_touch_locked():
     """Keep one persistent connection to gb-touch.jar while cast is active. Caller holds _tlock."""
     global _tsock, _tdown_until, _tkey_ok, _tscroll_ok, _tlast_ok
@@ -186,6 +217,7 @@ def _ensure_touch_locked():
     for _ in range(2):
         try:
             _tsock = socket.create_connection(TOUCH[:2], timeout=1.0)
+            _enable_keepalive(_tsock)
             _tsock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             _tsock.settimeout(0.4)
             _tsock.sendall((TOUCH[2] + " ping\n").encode())
@@ -234,6 +266,9 @@ def touch_send_batch(rest_lines):
             try:
                 if not _ensure_touch_locked():
                     return False
+                _drain_tsock_locked()
+                if _tsock is None:
+                    continue
                 _tsock.sendall(data)
                 _tlast_ok = time.monotonic()
                 return True
@@ -263,10 +298,10 @@ def gbos_density():
     return _density
 
 
-def vscreen_streaming():
-    """True while the phone's cast helper streams the Offstage display ("vscreen=display<N>" in cast status)."""
+def vscreen_mode():
+    """Return 'desktop', 'display', or None depending on ShellCast's active Offstage mode."""
     if TOUCH is None:
-        return False
+        return None
     try:
         with socket.create_connection(TOUCH[:2], timeout=1.5) as s:
             s.settimeout(1.5)
@@ -277,9 +312,19 @@ def vscreen_streaming():
                 if not chunk:
                     break
                 data += chunk
-        return "vscreen=display" in data.decode("utf-8", "replace")
+        rep = data.decode("utf-8", "replace")
+        if "vscreen=desktop" in rep:
+            return "desktop"
+        if "vscreen=display" in rep:
+            return "display"
+        return None
     except OSError:
-        return False
+        return None
+
+
+def vscreen_streaming():
+    """True while the phone's cast helper streams any Offstage display (single-app or desktop)."""
+    return vscreen_mode() is not None
 
 
 def close_cast_window():
@@ -423,7 +468,8 @@ def handle_winsize(p):
 
 # Requests that aren't live input. They pass even while the cast reads as off: the phone's video idles when no window is
 # open, so a newly opened window's launch / Open / notification request arrives before the stream resumes.
-_ALWAYS = ("launch", "opennotif", "key", "swipehome")
+_ALWAYS = ("launch", "opennotif", "key", "swipehome", "mirror", "desktop", "desktop_home", "desktop_shade", "tablet")
+_LIVE_KEYS = {"KEYCODE_BACK": 4, "KEYCODE_APP_SWITCH": 187, "KEYCODE_HOME": 3}
 
 
 def handle(line):
@@ -441,14 +487,33 @@ def handle(line):
         handle_keyev(p)
         return
     if p[0] == "swipehome":
-        # Swipe-up-for-home in a cast window. On the Offstage display (gb-touch.jar VirtualScreen) there is no home to
-        # go to - it would just show black - so close the cast window instead, the same as its close button. On the
-        # mirrored phone it is the phone's Home key, as before.
-        if vscreen_streaming():
+        # Swipe-up-for-home in a cast window.
+        # - Single-app Offstage: no home there (black), so close the cast window.
+        # - Desktop Mode: bring SecondaryDisplayLauncher to front on the Desktop virtual display.
+        # - Mirror Phone: press Home on the physical phone.
+        mode = vscreen_mode()
+        if mode == "display":
             print("swipe home on an Offstage window -> closing the cast window", flush=True)
             close_cast_window()
             return
+        if mode == "desktop":
+            if PHONE is not None:
+                print("desktop_home", flush=True)
+                phone_send("desktop_home")
+            return
         line, p = "key KEYCODE_HOME", ["key", "KEYCODE_HOME"]
+    if p[0] == "key" and len(p) >= 2 and p[1] in _LIVE_KEYS:
+        code = _LIVE_KEYS[p[1]]
+        if p[1] == "KEYCODE_HOME" and vscreen_mode() == "desktop":
+            if PHONE is not None:
+                print("desktop_home", flush=True)
+                phone_send("desktop_home")
+            return
+        use_live = (p[1] != "KEYCODE_HOME") or (vscreen_mode() != "display")
+        if use_live and TOUCH is not None and _ensure_touch() and _tkey_ok:
+            if touch_send_batch([f"K 0 {code} 0 0", f"K 1 {code} 0 0"]):
+                print(f"key {p[1]} (live)", flush=True)
+                return
     if PHONE is not None:
         print(line, flush=True)
         phone_send(line)
