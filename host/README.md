@@ -67,18 +67,28 @@ journalctl --user -u gb-hub-link -u gb-appcast -f     # the services' own logs
 | 8099 / 8100 | host, LAN | video / input relays towards the container |
 | 8101 | host, LAN | cast audio from the phone |
 | 8091 | host, LAN | "re-arm" server the phone app's button talks to |
+| 8093 | host, LAN | phone notifications (`gb-phone-bridge`) |
+| 8094 | host, LAN | the phone's app list |
 | 8096/udp | host, LAN | discovery |
-| 8092 | Waydroid bridge / host | widget + GNOME extension link daemon |
+| a free port per window | host, LAN | video for a phone window; only the phone's address is accepted |
+| 8110 | phone | the phone helper's control channel (touch, keys, commands) |
+| 8140 | phone | phone files and PIN unlock, over TLS |
+| 8141 | host, loopback only | the local WebDAV share that GNOME Files opens |
+| 8092 | Waydroid bridge and loopback | widget + GNOME extension link daemon |
 | 8095 | Waydroid bridge only | Android 17 Task Continuity (`gb_continuity.py`) |
 
 ## Trust model (read this before exposing the PC on an untrusted network)
 
 This is built for a home or office LAN, not for a hostile one.
 
-* With the `firewall` part the phone-link ports are open only on networks you trusted. You are asked once per
+* With the `firewall` part the fixed phone-link ports are open only on networks you trusted. You are asked once per
   network (`gb-network-trust`); the list is a plain file owned by your user, so no `sudo` is needed to change it.
-
-* The video, audio and discovery listeners accept any RFC1918 peer. The audio channel uses a fixed shared token.
+* The PC verifies the phone with a pinned TLS certificate (made on first use, pushed to the phone over adb) before it
+  trusts a new address for it or accepts its sound, notification and app-list connections. The phone accepts a
+  discovery reply only if it is signed with the per-install token.
+* Phone files and PIN unlock go over TLS. **Touch and keyboard input, video, sound and notifications are not encrypted
+  yet**, and the control channel on 8110 carries the token in the clear: someone who can read the network's traffic can
+  see typed text and take over the link. Some older channels also still use a password fixed in the source.
 * The input relay (the one that can drive your phone) only accepts connections from this PC and the container,
   and the phone agent additionally checks a random per-install token.
 * `gb-link-daemon` is unauthenticated and listens on the Waydroid bridge, so **any app inside GBOS** can ask it to

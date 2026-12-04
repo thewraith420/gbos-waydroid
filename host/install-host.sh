@@ -68,7 +68,7 @@ do_system() {
         install -D -m 644 "$HERE/system/units/$u" "$unitdir/$u"
         say "installed $c: $sbin/$f, $unitdir/$u"
         if [ "$c" = firewall ] && [ -z "$STAGE" ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
-            "$sbin/gb-firewall.sh" own "$SUDO_USER"     # so gb-trust-network can ask and record, no sudo needed
+            "$sbin/gb-firewall.sh" own "$SUDO_USER"     # so gb-network-trust can ask and record, no sudo needed
         fi
     done
     ctl daemon-reload

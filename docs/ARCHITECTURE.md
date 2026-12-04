@@ -1,5 +1,10 @@
 # How it fits together
 
+![The phone, the PC services, the desktop and GBOS](../assets/readme/architecture.svg)
+
+The phone windows, notifications and files go straight between the phone and the services on the PC, with or without
+GBOS running. The rest of this page is mostly about GBOS itself.
+
 ## The pieces
 
 ```

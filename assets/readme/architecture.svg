@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="520" viewBox="0 0 960 520" font-family="Cantarell, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>How the pieces connect: the phone talks to services on the Linux PC; GBOS in Waydroid is a further, optional-to-run part</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8a94a6"/></marker>
+  </defs>
+  <rect width="960" height="520" rx="16" fill="#171a21"/>
+
+  <!-- phone -->
+  <rect x="24" y="72" width="232" height="372" rx="22" fill="#222834" stroke="#3b4456"/>
+  <text x="140" y="108" text-anchor="middle" font-size="19" font-weight="700" fill="#ffffff">Your Android phone</text>
+  <rect x="44" y="132" width="192" height="128" rx="12" fill="#2d3748"/>
+  <text x="140" y="162" text-anchor="middle" font-size="15" font-weight="700" fill="#ffffff">GBOS Cast app</text>
+  <g font-size="13" fill="#c3cbda" text-anchor="middle">
+    <text x="140" y="188">notifications and media</text>
+    <text x="140" y="208">app list</text>
+    <text x="140" y="228">Quick Settings tile</text>
+  </g>
+  <rect x="44" y="276" width="192" height="148" rx="12" fill="#2d3748"/>
+  <text x="140" y="306" text-anchor="middle" font-size="15" font-weight="700" fill="#ffffff">Phone helper</text>
+  <g font-size="13" fill="#c3cbda" text-anchor="middle">
+    <text x="140" y="332">screen and app video</text>
+    <text x="140" y="352">sound</text>
+    <text x="140" y="372">touch and keyboard</text>
+    <text x="140" y="392">files (TLS)</text>
+  </g>
+
+  <!-- link -->
+  <path d="M264 258H356" stroke="#8a94a6" stroke-width="2.5" marker-start="url(#a)" marker-end="url(#a)"/>
+  <text x="310" y="238" text-anchor="middle" font-size="13" fill="#c3cbda">your Wi-Fi</text>
+  <text x="310" y="284" text-anchor="middle" font-size="12" fill="#8a94a6">firewalled to</text>
+  <text x="310" y="300" text-anchor="middle" font-size="12" fill="#8a94a6">trusted networks</text>
+
+  <!-- PC -->
+  <rect x="364" y="24" width="572" height="472" rx="22" fill="#1e2430" stroke="#3b4456"/>
+  <text x="388" y="58" font-size="19" font-weight="700" fill="#ffffff">Your Linux PC</text>
+
+  <rect x="388" y="80" width="250" height="262" rx="12" fill="#1c3a5e"/>
+  <text x="513" y="112" text-anchor="middle" font-size="15" font-weight="700" fill="#ffffff">Phone Hub services</text>
+  <g font-size="13" fill="#cfe0f5" text-anchor="middle">
+    <text x="513" y="144">link control and re-arm</text>
+    <text x="513" y="170">notification bridge</text>
+    <text x="513" y="196">sound relay</text>
+    <text x="513" y="222">phone files (local WebDAV)</text>
+    <text x="513" y="248">discovery and network trust</text>
+    <text x="513" y="274">Continue On</text>
+    <text x="513" y="316" font-weight="700" fill="#ffffff">work with GBOS shut down</text>
+  </g>
+
+  <rect x="662" y="80" width="250" height="262" rx="12" fill="#2d3748"/>
+  <text x="787" y="112" text-anchor="middle" font-size="15" font-weight="700" fill="#ffffff">Your desktop</text>
+  <g font-size="13" fill="#c3cbda" text-anchor="middle">
+    <text x="787" y="144">Mirror, app and desktop windows</text>
+    <text x="787" y="170">notifications you can answer</text>
+    <text x="787" y="196">the phone in Files</text>
+    <text x="787" y="222">media keys and Do Not Disturb</text>
+    <text x="787" y="248">top-bar Phone Hub menu (GNOME)</text>
+    <text x="787" y="274">"Continue" launcher in the dock</text>
+  </g>
+  <path d="M640 211H660" stroke="#8a94a6" stroke-width="2.5" marker-start="url(#a)" marker-end="url(#a)"/>
+
+  <rect x="388" y="370" width="524" height="104" rx="12" fill="#35294f" stroke="#7a62b3" stroke-dasharray="6 5"/>
+  <text x="650" y="402" text-anchor="middle" font-size="15" font-weight="700" fill="#ffffff">GBOS: Googlebook OS (Android 17) in Waydroid</text>
+  <g font-size="13" fill="#ddd2f5" text-anchor="middle">
+    <text x="650" y="428">the Googlebook desktop and apps, Play Store, Google's Cross-Device link</text>
+    <text x="650" y="450">start it when you want it</text>
+  </g>
+  <path d="M513 344V368" stroke="#8a94a6" stroke-width="2.5" marker-start="url(#a)" marker-end="url(#a)"/>
+</svg>

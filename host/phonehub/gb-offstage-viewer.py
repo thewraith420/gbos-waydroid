@@ -37,7 +37,10 @@ Gst.init(None)
 TOUCH_PORT = 8110
 DEFAULT_TOKEN = "gbos-cast-v1"
 OFFSTAGE_DIR = gbos_env.run_path("offstage")
-DEFAULT_TOUCH_SCROLL_APPS = frozenset({"com.bestbuy.android"})
+# Apps whose windows get two-finger scrolls as a finger swipe instead of a mouse wheel; more can be listed, one package
+# per line, in TOUCH_SCROLL_APPS_FILE. Chrome: pages turned an up/down wheel into carousel movement even with no
+# sideways travel (FOUND 2026-12-03), which a finger, as on the phone itself, does not.
+DEFAULT_TOUCH_SCROLL_APPS = frozenset({"com.bestbuy.android", "com.android.chrome"})
 
 # Two-finger touchpad swipes become a finger on the phone (Mirror, and the apps above). The finger used to go down
 # exactly under the cursor, so a swipe only worked with the cursor parked where it had room to travel, and Back only at
@@ -47,6 +50,50 @@ SWIPE_AXIS_PX = 10.0        # stream px of travel before the swipe's direction i
 SWIPE_FLICK_S = 0.20        # Mirror: fingers lifted within this of the start make a flick (Back)
 SWIPE_BACK_MIN_PX = 24.0    # ... if it travelled at least this far sideways (stream px)
 SWIPE_EDGE_MARGIN = 0.08    # a placed finger stays this far (fraction of the width) from the sides: Back's strips
+# Two-finger scrolling sent to the phone as a mouse wheel (app and Desktop windows) is held to one direction per gesture.
+# No finger moves dead straight, and the wheel carries both axes: the sideways drift of an up/down scroll moved
+# whatever side-scrolls under the cursor (FOUND 2026-12-03: carousels in Chrome).
+WHEEL_AXIS_PX = 6.0         # touchpad travel before the gesture's direction is decided
+WHEEL_SIDEWAYS_RATIO = 1.3  # sideways only if it clearly beats up/down, which is what people mostly mean
+WHEEL_GAP_S = 0.25          # a pause this long starts a new gesture, in case no scroll-end arrives
+
+
+class ScrollAxisLock:
+    """Feed touchpad deltas; get back deltas along the gesture's one direction (nothing until it is decided)."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.axis = None
+        self.acc = [0.0, 0.0]
+        self.last = 0.0
+
+    def _pick(self):
+        return "h" if abs(self.acc[0]) > abs(self.acc[1]) * WHEEL_SIDEWAYS_RATIO else "v"
+
+    def feed(self, dx, dy, now):
+        if now - self.last > WHEEL_GAP_S:
+            self.reset()
+        self.last = now
+        if self.axis is None:
+            self.acc[0] += dx
+            self.acc[1] += dy
+            if math.hypot(*self.acc) < WHEEL_AXIS_PX:
+                return (0.0, 0.0)
+            self.axis = self._pick()
+            dx, dy = self.acc
+        return (dx, 0.0) if self.axis == "h" else (0.0, dy)
+
+    def end(self):
+        """Fingers lifted: what a gesture too short to be decided had gathered, along its direction."""
+        out = (0.0, 0.0)
+        if self.axis is None and any(self.acc):
+            out = (self.acc[0], 0.0) if self._pick() == "h" else (0.0, self.acc[1])
+        self.reset()
+        return out
+
+
 TOUCH_SCROLL_APPS_FILE = os.path.join(gbos_env.STATE, "touch-scroll-apps")
 
 
@@ -461,6 +508,7 @@ class OffstageViewerApp(Adw.Application):
         self.scroll_touch_last = 0.0
         self.scroll_last_event_at = 0.0
         self.scroll_end_timer = 0
+        self.wheel_lock = ScrollAxisLock()
         self.swipe_pending = False      # a swipe has started but the finger is not down yet (direction undecided)
         self.swipe_pt = None            # where the cursor was when it started (stream px)
         self.swipe_acc = [0.0, 0.0]     # finger travel held back while deciding (stream px)
@@ -727,6 +775,9 @@ class OffstageViewerApp(Adw.Application):
         return GLib.SOURCE_CONTINUE
 
     def _on_scroll_end(self, _ctrl):
+        dx, dy = self.wheel_lock.end()
+        if dx or dy:
+            self._send_wheel(dx, dy, Gdk.ScrollUnit.SURFACE)
         if self.swipe_pending:
             # Fingers lifted before the finger went down on the phone: a Mirror sideways flick is Back; anything else
             # this short is too small to act on.
@@ -861,6 +912,13 @@ class OffstageViewerApp(Adw.Application):
                 self._start_swipe_touch(vw, vh, now)
             return True
 
+        if unit == Gdk.ScrollUnit.SURFACE:
+            dx, dy = self.wheel_lock.feed(dx, dy, time.monotonic())
+            if not (dx or dy):
+                return True                 # held back until the gesture's direction is known
+        return self._send_wheel(dx, dy, unit)
+
+    def _send_wheel(self, dx, dy, unit):
         vw = self.vid_w or self.req_w
         vh = self.vid_h or self.req_h
         if unit == Gdk.ScrollUnit.SURFACE:
@@ -1203,6 +1261,16 @@ def run_self_test():
     assert map_keyval(Gdk.KEY_Return, 0) == (66, 0)
     assert map_keyval(Gdk.KEY_c, Gdk.ModifierType.CONTROL_MASK) == (31, META_CTRL_ON)
     assert map_keyval(Gdk.KEY_A, Gdk.ModifierType.SHIFT_MASK) == (29, META_SHIFT_ON)
+    lock, t = ScrollAxisLock(), 100.0
+    assert lock.feed(1.0, 2.0, t) == (0.0, 0.0), "undecided scroll must be held back"
+    assert lock.feed(1.0, 9.0, t + 0.01) == (0.0, 11.0), "up/down gesture keeps only up/down, held travel included"
+    assert lock.feed(30.0, 4.0, t + 0.02) == (0.0, 4.0), "sideways drift later in the gesture is dropped"
+    assert lock.end() == (0.0, 0.0)
+    assert lock.feed(-12.0, 3.0, t + 0.03) == (-12.0, 0.0), "sideways gesture stays sideways"
+    assert lock.feed(-5.0, 20.0, t + 0.04) == (-5.0, 0.0)
+    assert lock.feed(0.5, 8.0, t + 1.0) == (0.0, 8.0), "a pause starts a new gesture"
+    lock.end()
+    assert lock.feed(1.0, -3.0, t + 2.0) == (0.0, 0.0) and lock.end() == (0.0, -3.0), "short flick is not lost"
     print("SELF_TEST: OK")
 
 

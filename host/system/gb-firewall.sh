@@ -14,7 +14,7 @@
 #
 # First run without TRUSTED: the networks connected at that moment are written to it as trusted.
 #
-# You don't edit TRUSTED by hand: the installer gives it to your user (gb-firewall.sh own USER), and gb-trust-network
+# You don't edit TRUSTED by hand: the installer gives it to your user (gb-firewall.sh own USER), and gb-network-trust
 # (Phone Hub) asks you with a notification whenever you join a network it hasn't seen, writing "Name" (trusted) or
 # "!Name" (asked, not trusted) lines. The watcher re-applies within seconds of the file changing. Letting the desktop
 # user write it gives nothing away: that user can already reach the phone link from this laptop.
@@ -92,7 +92,7 @@ own() {
     sed -i '/^[[:space:]]*<.*>[[:space:]]*$/d' "$TRUSTED"
     chown "$u" "$TRUSTED"
     chmod 644 "$TRUSTED"
-    log "$TRUSTED now belongs to $u (gb-trust-network manages it)"
+    log "$TRUSTED now belongs to $u (gb-network-trust manages it)"
 }
 
 mtime() { stat -c %Y "$TRUSTED" 2>/dev/null || echo 0; }

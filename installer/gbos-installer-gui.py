@@ -18,6 +18,7 @@ import os
 import pwd
 import re
 import shlex
+import shutil
 import sys
 from pathlib import Path
 
@@ -54,7 +55,7 @@ STATUS_ICON = {"ok": ("object-select-symbolic", "success"), "warn": ("dialog-war
 
 DEFAULTS = {"downloads": str(HOME / "gbos" / "dl"), "work": str(HOME / "gbos" / "work"),
             "backups": str(HOME / "gbos" / "backups"), "source": "prebuilt", "phone_hub": True, "bluetooth": False,
-            "multi_windows": False, "phone_accessibility": False, "gnome_extension": True, "phone_addr": "", "addons": str(HOME / "gbos" / "addons"),
+            "multi_windows": False, "phone_accessibility": False, "gnome_extension": True, "firewall": True, "phone_addr": "", "addons": str(HOME / "gbos" / "addons"),
             "kernel_tree": "", "done": {}}
 
 
@@ -845,17 +846,26 @@ class Window(Adw.ApplicationWindow):
                                                                "and Phone Hub's nearby discovery)", "bluetooth"))
         gnome = "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
         ext = switch_row(self, "Phone Hub in the GNOME top bar",
-                         "A GNOME Shell extension: shows whether your phone is linked and casting, opens App Cast "
-                         "on the phone's home screen, and launches phone apps in their own App Cast window on the "
-                         "workspace you are on. Needs Phone Hub. On Wayland it appears after you log out and in."
+                         "A GNOME Shell extension: shows whether your phone is linked, opens the phone's Mirror or "
+                         "Desktop, and launches phone apps in their own windows on the workspace you are on. Needs "
+                         "Phone Hub. On Wayland it appears after you log out and in."
                          if gnome else "Only for the GNOME desktop, which this session is not running.",
                          "gnome_extension")
         g.add(ext)
+        nm = shutil.which("nmcli") is not None
+        fw = switch_row(self, "Open the phone link only on networks you trust",
+                        "A firewall rule for the phone-link ports. The network you are on while installing is trusted, "
+                        "so do this at home; you are asked about each new one." if nm else
+                        "Needs NetworkManager, which this system does not have.", "firewall")
+        g.add(fw)
         p.options.append(g)
+        p.widget.connect("map", lambda *_a: fw.set_sensitive(nm and bool(self.cfg["phone_hub"])))
         p.widget.connect("map", lambda *_a: ext.set_sensitive(gnome and bool(self.cfg["phone_hub"])))
 
         def go(_b):
             parts = ["system", "lan", "wifi"] + (["bt"] if self.cfg["bluetooth"] else [])
+            if self.cfg["phone_hub"] and self.cfg["firewall"] and shutil.which("nmcli"):
+                parts.append("firewall")
             cmds = [self.session_stop(),
                     Cmd(root=True, args=[str(REPO / "host" / "install-host.sh")] + parts,
                         script='"$1" "${@:2}"\nwaydroid container restart',
@@ -1004,9 +1014,9 @@ class Window(Adw.ApplicationWindow):
                  "2. On the phone, turn on <b>Cross-device services</b> for the account GBOS is signed in with.\n"
                  "3. In GBOS, open the Cross-device services popup and scan its QR code with the phone.\n"
                  "4. Start casting from the phone app (it finds your PC on its own), or from its <b>GBOS Cast</b> "
-                 "Quick Settings tile (long-press the tile to open the app). Then open App Cast in GBOS, or a phone "
-                 "app from the GNOME top bar. The phone's sound plays on the PC while an App Cast window is open, "
-                 "and on the phone otherwise. Apps open on the phone also show up in GBOS's taskbar as "
+                 "Quick Settings tile (long-press the tile to open the app). Then open App Cast in GBOS, or Mirror, "
+                 "Desktop or a phone app from the GNOME top bar. The phone's sound plays on the PC while a phone "
+                 "window is open, and on the phone otherwise. Apps open on the phone also show up in GBOS's taskbar as "
                  "<b>Continue On</b>.\n"
                  "5. Optional: put the <b>Phone Hub widget</b> on the GBOS desktop (right-click the desktop, Widgets, "
                  "\"Phone Hub\"). It shows whether the link is up and has a Reconnect button.\n\n"

@@ -561,6 +561,67 @@ HOST_TOOLS = [("fsck.erofs", "erofs", "build"), ("dump.erofs", "erofs", "build")
               ("adb", "adb", "phonehub"), ("curl", "curl", "phonehub"), ("xz", "xz", "phonehub")]
 
 
+# What the Phone Hub's own windows and services need beyond commands on PATH: (name, Debian package, probe).
+# The probes run under /usr/bin/python3, the interpreter the services use.
+PHONEHUB_LIBS = [
+    ("GTK 4 for Python", "python3-gi gir1.2-gtk-4.0", "gi:Gtk:4.0"),
+    ("libadwaita", "gir1.2-adw-1", "gi:Adw:1"),
+    ("GStreamer for Python", "gir1.2-gstreamer-1.0", "gi:Gst:1.0"),
+    ("video: GTK 4 sink", "gstreamer1.0-gtk4", "gst:gtk4paintablesink"),
+    ("video: H.264 parser", "gstreamer1.0-plugins-bad", "gst:h264parse"),
+    ("video: H.264 decoder", "gstreamer1.0-libav", "gst:avdec_h264"),
+    ("video: base elements", "gstreamer1.0-plugins-base", "gst:videoconvert"),
+    ("openssl (phone files)", "openssl", "cmd:openssl"),
+    ("notify-send (notices)", "libnotify-bin", "cmd:notify-send"),
+    ("zenity (reply box)", "zenity", "cmd:zenity"),
+    ("WebDAV in Files", "gvfs-backends", "file:/usr/share/gvfs/mounts/dav.mount"),
+]
+_GI_PROBE = """
+import sys
+def ok(p):
+    kind, _, rest = p.partition(":")
+    try:
+        import gi
+        if kind == "gi":
+            name, ver = rest.split(":")
+            gi.require_version(name, ver)
+            import importlib
+            importlib.import_module("gi.repository." + name)
+        else:
+            gi.require_version("Gst", "1.0")
+            from gi.repository import Gst
+            Gst.init(None)
+            return Gst.ElementFactory.find(rest) is not None
+        return True
+    except Exception:
+        return False
+for p in sys.argv[1:]:
+    print(p, int(ok(p)))
+"""
+
+
+def phonehub_libs():
+    """[(name, debian_package, present)] for PHONEHUB_LIBS; present is None if it could not be probed."""
+    probes = [p for _n, _p, p in PHONEHUB_LIBS if p.startswith(("gi:", "gst:"))]
+    found = {}
+    out = _out(["/usr/bin/python3", "-c", _GI_PROBE] + probes)
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            found[parts[0]] = parts[1] == "1"
+    res = []
+    for name, pkg, probe in PHONEHUB_LIBS:
+        kind, _, rest = probe.partition(":")
+        if kind == "cmd":
+            ok = find_tool(rest) is not None
+        elif kind == "file":
+            ok = os.path.exists(rest)
+        else:
+            ok = found.get(probe)
+        res.append((name, pkg, ok))
+    return res
+
+
 def package_manager():
     for pm, exe in (("apt", "apt-get"), ("dnf", "dnf"), ("pacman", "pacman"), ("zypper", "zypper")):
         if find_tool(exe):
@@ -687,6 +748,19 @@ def cmd_check(a):
         say("  %-10s MISSING  (package: %s, needed for the Phone Hub part)" % ("venv", vp))
         rep.add("tools", "python3 venv", "warn", "missing: python3 -m venv cannot create environments", package=vp, needed_for="phonehub")
         missing_pkgs.setdefault(vp, "phonehub")
+    say("phone windows and services (only needed for the Phone Hub part):")
+    for name, deb, ok in phonehub_libs():
+        if ok:
+            say("  %-24s ok" % name)
+            rep.add("tools", name, "ok", "present")
+            continue
+        state = "MISSING" if ok is False else "unknown"
+        say("  %-24s %s  (Debian/Ubuntu package: %s)" % (name, state, deb))
+        rep.add("tools", name, "warn", state.lower(), package=deb, needed_for="phonehub")
+        # package names are only known for apt; elsewhere they are reported, not put in the install command
+        if ok is False and pm in ("apt", None):
+            for one in deb.split():
+                missing_pkgs.setdefault(one, "phonehub")
     # Waydroid is a prerequisite: installing the package is not enough, it has to be set up and working, so it is never
     # part of the install command below.
     wp = find_tool("waydroid")
@@ -1090,6 +1164,18 @@ def newest_source(W, app):
     return newest
 
 
+def stage_smali(W, D, lock):
+    """The two jars the services.jar patch needs, put in the work folder's tool directory; returns that directory.
+    Needed before the patched files are derived, which is earlier than the apps' toolchain is laid out."""
+    tools = os.path.join(W, "svc_analysis", "tools")
+    os.makedirs(tools, exist_ok=True)
+    for name, jar_name in (("tool_smali", "smali-2.5.2.jar"), ("tool_baksmali", "baksmali-2.5.2.jar")):
+        dst = os.path.join(tools, jar_name)
+        if not os.path.exists(dst):
+            shutil.copyfile(have_file(D, lock, name), dst)
+    return tools
+
+
 def stage_apps(a, W, D, lock, st):
     """Lay out the toolchain where the apps' build.sh expect it and build + sign the system apps."""
     if not shutil.which("javac") or not shutil.which("keytool"):
@@ -1106,8 +1192,6 @@ def stage_apps(a, W, D, lock, st):
             shutil.copyfileobj(src, out)
         os.chmod(aapt2, 0o755)
     for name, dst in [("tool_apksig", os.path.join(tools, "apksig-8.13.2.jar")),
-                      ("tool_smali", os.path.join(tools, "smali-2.5.2.jar")),          # services.jar crash fix
-                      ("tool_baksmali", os.path.join(tools, "baksmali-2.5.2.jar")),
                       ("tool_r8", os.path.join(sp, "r8-8.5.35.jar")),
                       ("tool_android_all", os.path.join(sp, "android-all-16-robolectric-13921718.jar"))]:
         if not os.path.exists(dst):
@@ -1198,6 +1282,9 @@ def cmd_prepare(a):
         os.chmod(os.path.join(W, tool), 0o755)
 
     # 4) patched libraries and binaries derived from the user's own system_a
+    if not shutil.which("java"):
+        die("java is needed to patch services.jar: install default-jdk-headless")
+    tools = stage_smali(W, D, lock)
     run([sys.executable, os.path.join(HERE, "derive_patched.py"), "--system-a", os.path.join(W, "system_a.img"),
          "--out", W, "--recipe", os.path.join(ROOT, "recipe"), "--tools", tools])
     # bake-apps.sh applies its own in-line patch on top of libselinux-gb.so (see recipe/PATCHES.md)
@@ -1228,7 +1315,7 @@ def cmd_prepare(a):
     say("work folder ready: %s" % W)
     say("next (as root, from that folder):  sudo ./try.sh   then   sudo ./bake-apps.sh")
     say("then the host services:  host/install-host.sh phonehub --work %s" % W)
-    say("                          sudo host/install-host.sh system lan wifi")
+    say("                          sudo host/install-host.sh system lan wifi firewall")
     return 0
 
 

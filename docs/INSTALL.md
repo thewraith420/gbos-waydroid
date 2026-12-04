@@ -1,6 +1,7 @@
 # Installing GBOS
 
-Read the warnings in the [README](../README.md#read-before-installing) first. In particular, **step 3 resets Waydroid.**
+Read the [requirements](../README.md#requirements) and [security notes](../README.md#security) first. In particular,
+**step 3 resets Waydroid.**
 Trying it on a machine that already runs Waydroid? [FIRST-TRIAL.md](FIRST-TRIAL.md) is the same sequence as a checklist with milestones and a way back.
 
 Everything below is run from a checkout of this repository. `D` is the download folder and `W` the work folder; both
@@ -173,9 +174,18 @@ and then:
 The Wi-Fi and LAN services are what make Android believe it is on your network; Phone Hub needs both.
 
 ```sh
-sudo host/install-host.sh system lan wifi            # add `bt` to share the host Bluetooth adapter
+sudo host/install-host.sh system lan wifi firewall   # add `bt` to share the host Bluetooth adapter
 host/install-host.sh phonehub --work $W              # takes the helper apps and the touch jar from the work folder
+host/install-host.sh gnome-extension                 # GNOME only: the top-bar Phone Hub menu
 ```
+
+`firewall` keeps the phone-link ports closed except on trusted networks. It needs NetworkManager. The networks connected
+at the moment you install it are trusted, so run this at home. Later, a notification asks about each new network;
+`~/.local/share/gbos/phonehub/gb-network-trust.py list` shows and changes the choices.
+
+The phone windows, notifications and files need GTK 4, libadwaita, GStreamer (with the GTK 4 sink and H.264 plugins),
+`openssl`, `notify-send`, `zenity` and the gvfs WebDAV backend. `gbos-install.py check` reports each one that is
+missing, with the Debian package name.
 
 Details, ports and the trust model: [host/README.md](../host/README.md). Restart Waydroid after the system part.
 
@@ -261,7 +271,8 @@ Only for Intel + NVIDIA machines: [gpu/README.md](../gpu/README.md). Run `gpu/gb
 
 ## Updating
 
-* Newer scripts or apps from this repository: `git pull`, re-run `prepare` (it skips finished stages and rebuilds any app
+* Newer scripts or apps from this repository: `git pull`, re-run `fetch` (new releases can need new tools), then
+  `prepare` (it skips finished stages and rebuilds any app
   whose sources changed), stop Waydroid, `sudo ./bake-apps.sh`, start Waydroid. **Do not** re-run `try.sh` for this.
 * With Phone Hub, also refresh the PC and phone sides: `host/install-host.sh phonehub` (new user services, such as the
   notification bridge, and the new phone helper), then the installer's **Set up your phone** step (or
@@ -278,7 +289,7 @@ Only for Intel + NVIDIA machines: [gpu/README.md](../gpu/README.md). Run `gpu/gb
 
 ```sh
 host/install-host.sh phonehub --remove
-sudo host/install-host.sh system lan wifi bt --remove
+sudo host/install-host.sh system lan wifi bt firewall --remove
 sudo gpu/gbos-gpu disable --purge                     # if you enabled it
 sudo rm -f /etc/udev/rules.d/65-waydroid-input-ignore.rules /etc/udev/rules.d/66-waydroid-loop-ignore.rules /etc/udev/rules.d/99-waydroid-input-ignore.rules /etc/modules-load.d/waydroid-iptables.conf
 ```

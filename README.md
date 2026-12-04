@@ -1,314 +1,237 @@
-# GBOS: Googlebook OS on Waydroid
+# GBOS Experience Stack for Linux
 
-Run the Android 17 "Googlebook" system image from a Lenovo Googlebook 15 recovery image inside
-[Waydroid](https://waydro.id) on an ordinary Linux PC, and link it to your Android phone with Phone Hub.
+**Googlebook OS and your Android phone, on your Linux desktop.**
 
-* **Android apps on your Linux desktop.** Use the full Googlebook desktop in one window, or switch on multi-window mode
-  and GBOS apps appear in your app drawer and open in their own windows next to your Linux apps.
-* **Your phone on your PC.** Phone Hub links GBOS to your Android phone: notifications, Do Not Disturb, phone files, and
-  **App Cast**, which streams phone apps into a window you control with your mouse and keyboard, with the sound on your
-  PC. Cast apps run on their own window-shaped screen on the phone (**Offstage**), so the phone itself stays free and the
-  app lays out for your window instead of a stretched phone screen. **Continue On** picks up the app you have open on
-  the phone.
-* **Phone Hub in your Linux desktop.** An optional GNOME Shell extension shows the link and opens any phone app in App
-  Cast, and the phone's notifications appear as normal desktop notifications: reply from the PC, clear one anywhere and
-  it clears everywhere, click one to open it in an App Cast window (with GBOS off, you're asked whether to boot it
-  first; notifications still arrive and clear without GBOS). **Continue On** shows up in your taskbar too: the
-  app open on the phone appears as a launcher with a small phone badge, and one click continues it in App Cast. GBOS
-  can run in the background for all of this.
+<img alt="Two phone windows on a Linux desktop: a recipe app in a wide window and the phone's home screen in a tall one" src="assets/readme/hero.png" width="100%">
 
-**Unofficial and experimental.** This is a hobby bring-up, developed and tested on one laptop and one phone. It is not
-affiliated with or endorsed by Google, Lenovo or the Waydroid project. "Googlebook", "Android", "Pixel" and
-"Chromium" belong to their owners.
+<sub>Rendered from the real window code with made-up phone content.</sub>
+
+GBOS is two things that work together:
+
+* **Your phone, on your PC.** Mirror it, open its apps in their own windows, answer its notifications, browse its files
+  in GNOME Files. **None of this needs Android running on your PC.**
+* **Googlebook OS, when you want it.** The Android 17 "Googlebook" system from a Lenovo Googlebook 15 recovery image,
+  running inside [Waydroid](https://waydro.id) with Play Store, sound, Bluetooth and Google's own Phone Hub.
+
+> [!WARNING]
+> **Unofficial and experimental.** A hobby bring-up, developed and tested on one laptop (Debian 13, GNOME) and one phone
+> (a Pixel 7). Not affiliated with or endorsed by Google, Lenovo or the Waydroid project. "Googlebook", "Android",
+> "Pixel" and "Chromium" belong to their owners. Read [Security](#security) before using it.
+
+[What you get](#your-phone-in-linux-windows) ·
+[How it fits together](#how-it-fits-together) ·
+[Requirements](#requirements) ·
+[Install](#install) ·
+[Security](#security) ·
+[Not finished](#not-finished)
+
+## Your phone, in Linux windows
+
+<table>
+<tr>
+<td width="29%" valign="top">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/window-mirror-dark.png">
+  <img alt="The Phone Mirror window with Back, Home and Recent apps buttons" src="assets/readme/window-mirror-light.png">
+</picture>
+</td>
+<td width="71%" valign="top">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/window-app-dark.png">
+  <img alt="A phone app in its own wide window with Back, Quit app and window size buttons" src="assets/readme/window-app-light.png">
+</picture>
+</td>
+</tr>
+<tr>
+<td valign="top"><b>Mirror</b>: the phone itself, in a window.</td>
+<td valign="top"><b>App windows</b>: one app each, laid out for the window.</td>
+</tr>
+</table>
+
+* **Mirror** shows the phone's own screen, with Back, Home and Recent apps in the title bar. Closing the window sends
+  the phone to its home screen; whatever was running keeps running.
+* **App windows.** Open a phone app on its own virtual screen on the phone (we call it **Offstage**), shaped and scaled
+  like the window, so the phone's own screen stays free. Several apps can be open at once, each with its own taskbar
+  icon. Closing a window leaves the app running; the **Quit app** button stops it on the phone. One button switches
+  between a phone-shaped and a desktop-shaped window.
+* **Desktop** opens a desktop-style workspace from your phone, with your wallpaper, folders and pinned apps, a taskbar
+  and a notification shade.
+* **Mouse, keyboard and touchpad** work as you'd expect: type on your keyboard, scroll and swipe with two fingers, flick
+  sideways in Mirror to go back.
+* **Sound** plays on the PC while a window is open, or stays on the phone if you prefer.
+* **Locked phone?** App windows need the phone unlocked once; you can enter its PIN from the PC. The PIN is only ever
+  sent encrypted.
+
+<img alt="Screenshot: the Phone Desktop window, showing a taskbar and app icons, with the Phone Mirror window beside it" src="assets/readme/shot-desktop-mirror.jpg" width="100%">
+
+<sub>Screenshot of Desktop and Mirror open together, with the windows placed on a plain backdrop.</sub>
+
+## Your phone, part of your desktop
+
+<img align="right" width="300" alt="Screenshot: the GNOME top-bar Phone Hub menu with Desktop and Mirror buttons, three switches, a phone app grid and Ring phone" src="assets/readme/shot-menu.png">
+
+* **Notifications** arrive as normal desktop notifications. Reply from the PC, clear one anywhere and it clears on the
+  phone too, click one to open the app in a window. To leave an app out, add its package name to
+  `~/.config/gbos/notification-blocklist`.
+* **Files.** The phone appears in the GNOME Files sidebar while it's reachable. Browse it, copy both ways, rename and
+  delete, over an encrypted connection.
+
+* **Media, battery and focus.** What's playing on the phone shows in the desktop's media controls. Battery level and a
+  low-battery warning, two-way **Do Not Disturb** sync, **Ring phone** when you've lost it, and optionally locking the PC
+  when the phone leaves.
+* **Continue On.** The app open on your phone appears in the dock as "Continue …", and one click opens it in a window.
+* **Top-bar menu (GNOME).** An optional Shell extension with the link status, Mirror and Desktop buttons, a searchable
+  grid of your phone's apps with recents, and switches for **Pocket mode** (phone screen dark and ignoring touches, but
+  usable from the PC), audio on the laptop, and Do Not Disturb sync.
+
+<sub>The menu at right is a screenshot.</sub>
+
+<br clear="all">
+
+## The whole Googlebook desktop
+
+<img alt="Screenshot: the Googlebook desktop with the Phone Hub widget, the list of phone apps open from the taskbar, and the phone's calculator running in its own window" src="assets/readme/shot-gbos-desktop.jpg" width="100%">
+
+<sub>Screenshot of GBOS with the Phone Hub widget, the phone's app list and the phone's Calculator in an App Cast window.</sub>
+
+* The Googlebook desktop in one window, or **multi-window mode** where GBOS apps sit in your Linux app drawer and open
+  in their own windows.
+* Google account sign-in, Play Store, sound, real Bluetooth (your PC's adapter, Quick Share works), virtual Wi-Fi and a
+  place on your LAN, and the Linux Terminal VM.
+* Google's own **Phone Hub / Cross-Device** link: notification and Do Not Disturb sync, phone files, "Continue On" in the
+  Googlebook taskbar, and a **Phone Hub widget** that shows the link and reconnects it.
+
+| Works with GBOS shut down | Needs GBOS running |
+|---|---|
+| Mirror, app windows, Desktop | The Googlebook desktop and its apps |
+| Desktop notifications, media controls, battery, Do Not Disturb sync, Ring phone | Google's Cross-Device features inside GBOS |
+| Phone files in GNOME Files | The Continue On pill in the Googlebook taskbar |
+| "Continue …" launcher in the Linux dock | Refreshing the list of phone apps (it is remembered in between) |
+| | Opening the exact screen behind a clicked notification (otherwise the app opens) |
+
+## How it fits together
+
+<img alt="Diagram: the phone runs the GBOS Cast app and a helper; the Linux PC runs Phone Hub services that feed the desktop windows, notifications, files and top-bar menu; GBOS in Waydroid is an additional part you start when you want it" src="assets/readme/architecture.svg" width="100%">
+
+The phone side is a small companion app, **GBOS Cast**, plus a helper that runs with the same rights as `adb shell`. No
+root on the phone. More detail in [ARCHITECTURE](docs/ARCHITECTURE.md).
+
+## Requirements
+
+| | |
+|---|---|
+| **Waydroid** | Already working on your machine, binder included. GBOS replaces the Android image inside Waydroid; it does not install Waydroid. |
+| **CPU** | Recent x86-64. Run on a 13th-gen Intel laptop; an 8th-gen chip fails without the optional, slow [emulation module](docs/UNSUPPORTED-HARDWARE.md). The installer's first page tells you. |
+| **Desktop** | Wayland. Developed on GNOME; the top-bar menu and dock launcher are GNOME-only. |
+| **Distribution** | Developed on Debian 13. Others have had little or no testing; the installer's check names what is missing. |
+| **Disk** | About 25 GB free, on a real disk (not a RAM-backed `/tmp`). |
+| **Phone** | Android 14 or newer with Wireless debugging for setup. Tested with a Pixel 7 only. |
+
+## Install
+
+> [!CAUTION]
+> One step **resets Waydroid**: accounts and apps in your current Waydroid are removed (the old Android data is moved
+> aside, not deleted). The installer has a back-up step before it, and asks you to type `reset`.
+
+```sh
+git clone https://github.com/thewraith420/gbos-waydroid.git && cd gbos-waydroid
+sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
+installer/gbos-installer-gui.py          # as your normal user
+```
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/01-check-dark.png">
   <img alt="The GBOS installer: a sidebar of thirteen steps, with the machine check reporting Ready to install" src="assets/screenshots/01-check-light.png" width="860">
 </picture>
 
-## Before you start
+Work down the sidebar. Each page has one button, and every command is printed before it runs.
 
-* **Waydroid must already work on your machine**, binder included. GBOS replaces the Android image inside Waydroid; it
-  does not install Waydroid. Get stock Waydroid booting first.
-* **A recent CPU** (it has run on a 13th-gen Intel; an 8th-gen failed). The installer's first page tells you.
-* **About 25 GB of free disk**, on a real disk (not `/tmp` where that is RAM).
-* **Step 5 resets Waydroid.** Accounts and apps in your current Waydroid are removed (your old Android data is moved
-  aside, not deleted). Step 4 backs it all up first.
-
-The rest of the fine print is under [Read before installing](#read-before-installing).
-
-## Install with the installer
-
-Get the code and the installer's two libraries (GTK 4 and libadwaita; Debian 13, Ubuntu 24.04 and newer have recent
-enough versions), then start it as your normal user:
-
-```sh
-git clone https://github.com/thewraith420/gbos-waydroid.git && cd gbos-waydroid
-sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1     # Fedora: python3-gobject gtk4 libadwaita
-installer/gbos-installer-gui.py
-```
-
-Work down the sidebar. Each page explains its step and has one button. Every command the installer runs is printed in
-the page's **Output** pane first, so nothing happens out of sight. Steps that need root ask for your password in the
-normal system dialog. Close it whenever you like: it remembers where you were.
-
-### 1. Check this machine
-
-Pick a download folder and a work folder, then **Run the check**. It looks at your CPU, kernel, tools, disk and session
-and changes nothing. If packages are missing it shows one command for all of them: **Install** runs it (or **Copy** it to
-run yourself), then the check runs again. Carry on when it says **Ready to install**.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/01-check-missing-dark.png">
-  <img alt="The check page listing two missing packages with Copy and Install buttons" src="assets/screenshots/01-check-missing-light.png" width="760">
-</picture>
-
-If the check says a **kernel add-on** is needed (an older CPU, or some custom kernels), the same page builds and installs it,
-and installs your kernel's headers first if they are missing:
-[INSTALL.md, kernel add-ons](docs/INSTALL.md#kernel-add-ons-only-if-check-says-needed-here).
-
-### 2. Download
-
-About 10 GB from the original publishers (Google's recovery image, the Waydroid Android 16 images, an upstream WebView,
-the Android build tools). Every file is checked against its published checksum. You can stop and start again: it
-resumes. Leave the **prebuilt** option on unless you want to build the four small Android programs yourself.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/02-download-dark.png">
-  <img alt="The download page after a finished download, every file verified" src="assets/screenshots/02-download-light.png" width="760">
-</picture>
-
-### 3. Prepare
-
-Unpacks the Googlebook image, patches what needs patching and builds the small apps, all inside the work folder
-(about a minute). Leave **Phone Hub** on if you want to link a phone.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/03-prepare-dark.png">
-  <img alt="The prepare page with the build output ending in work folder ready" src="assets/screenshots/03-prepare-light.png" width="760">
-</picture>
-
-### 4. Back up (optional)
-
-If your current Waydroid holds anything you want to keep, **Back up** saves it and checks the copy. Nothing to keep?
-**Nothing to keep: skip**.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/04-backup-dark.png">
-  <img alt="The backup page after a verified backup" src="assets/screenshots/04-backup-light.png" width="760">
-</picture>
-
-### 5. Build and reset Waydroid
-
-The big one, and the only destructive step. It builds the GBOS system image, resets Waydroid onto it, and starts
-Android for the first time (a few minutes). It asks you to type **reset** before it does anything.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/05-build-confirm-dark.png">
-  <img alt="The Reset Waydroid confirmation, with reset typed into the box" src="assets/screenshots/05-build-confirm-light.png" width="760">
-</picture>
-
-### 6. Bake the overlay
-
-Installs everything that makes GBOS work on top of the image: the WebView, services, boot scripts, apps and the Phone
-Hub widget. It never touches your data, and it is also how updates are applied later. **The first boot afterwards is
-slow**; give it several minutes.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/06-bake-dark.png">
-  <img alt="The bake page with the overlay written and Waydroid starting" src="assets/screenshots/06-bake-light.png" width="760">
-</picture>
-
-### 7. Host services
-
-Gives Android Wi-Fi and a presence on your network (Phone Hub needs both) and, with Phone Hub on, installs its services
-on your PC. Switch on **Share the Bluetooth adapter** if you want Android to use your PC's Bluetooth. On GNOME, leave
-**Phone Hub in the GNOME top bar** on to install the extension (on Wayland it appears after you log out and back in).
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/07-host-dark.png">
-  <img alt="The host services page with the Bluetooth option" src="assets/screenshots/07-host-light.png" width="760">
-</picture>
-
-### 8. Main user
-
-Once GBOS has reached its desktop for the first time, **Set the main user** (Google services expect it). GBOS restarts
-and shows a user picker with one user, **Owner**: click it.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/08-mainuser-dark.png">
-  <img alt="The main user page, ready" src="assets/screenshots/08-mainuser-light.png" width="760">
-</picture>
-
-### 9. Sign in
-
-In GBOS, sign in with the Google account **you use on your phone**, from the **Finish Googlebook setup** notification
-(or Settings, Add account). Sign-in pages are slow; give each up to a minute. Then **Apply Phone Hub settings**.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/09-signin-dark.png">
-  <img alt="The sign-in page after the Phone Hub settings were applied" src="assets/screenshots/09-signin-light.png" width="760">
-</picture>
-
-### 10. Set up your phone
-
-On your Android phone (Android 14 or newer) turn on **Wireless debugging** in Developer options and copy its address and
-port into the page; the first time, also the pairing address and code from *Pair device with pairing code*. **Set up
-phone** installs the companion app GBOS Cast, grants the permissions it needs, allows its notification access, and
-checks that each change took. Picture, sound and touch all go through GBOS Cast's agent, so there is no screen-recording
-prompt and no red recording pill on the phone. Leave the accessibility switch off unless the agent cannot start on your
-phone.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/10-phonesetup-dark.png">
-  <img alt="The set-up-your-phone page with fields for the wireless debugging address and pairing code" src="assets/screenshots/10-phonesetup-light.png" width="760">
-</picture>
-
-### 11. Pair your phone
-
-In GBOS Cast press **Re-arm touch forwarding** once, turn on Cross-device services on the phone, and scan the QR code
-GBOS shows. The page lists each step. Then start casting from GBOS Cast or its **Quick Settings tile** (long-press the
-tile to open the app), and open a phone app from App Cast in GBOS or from the GNOME top bar. The phone's sound plays on
-the PC while an App Cast window is open, and on the phone when none is. Put the **Phone Hub widget** on the GBOS desktop
-to see the link and reconnect it in one click.
-
-From then on the phone's notifications also show up as desktop notifications on the PC (the `gb-phone-bridge` user
-service; GBOS Cast connects to it by itself). Every app's notifications are mirrored unless its package name is listed,
-one per line, in `~/.config/gbos/notification-blocklist`.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/11-phone-dark.png">
-  <img alt="The pair-your-phone page listing the steps" src="assets/screenshots/11-phone-light.png" width="760">
-</picture>
-
-### 12. Window mode
-
-Choose how GBOS shows up on your desktop. **Single-window** (the default) keeps the whole Googlebook desktop in one
-window. **Multi-window** puts GBOS apps in your Linux app drawer, each opening in its own window; you can still open the
-full desktop any time (`waydroid show-full-ui`). Switching restarts Waydroid and never touches your apps or data.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/12-window-mode-dark.png">
-  <img alt="The window mode page with the multi-window switch" src="assets/screenshots/12-window-mode-light.png" width="760">
-</picture>
-
-### 13. Health check
-
-A read-only check of the whole install. Anything it flags comes with the command that fixes it. Run it whenever
-something seems off. **Start GBOS** opens it.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/13-doctor-dark.png">
-  <img alt="The health check reporting nothing broken" src="assets/screenshots/13-doctor-light.png" width="760">
-</picture>
-
-The screenshots are the real installer, showing output from a real install on the developer's machine (home folders
-renamed).
-
-## Install from the command line
-
-Everything the installer does is a documented command. The same install by hand:
-
-```sh
-installer/gbos-install.py check   --downloads ~/gbos/dl --work ~/gbos/work
-installer/gbos-install.py fetch   --downloads ~/gbos/dl --with-ndk          # about 10 GB, resumable, sha256-checked
-installer/gbos-install.py prepare --downloads ~/gbos/dl --work ~/gbos/work --ndk auto --phone-hub
-cd ~/gbos/work && sudo ./try.sh                                              # DESTRUCTIVE, read INSTALL first
-```
-
-Then the rest of [docs/INSTALL.md](docs/INSTALL.md): bake the overlay, install the host services, set up adb, pair a phone.
-
-## What works
-
-All of this was verified on the developer's machine (see [HARDWARE](docs/HARDWARE.md)). A second, older and unsupported
-machine (a Pixel Slate with an 8th-gen CPU) has reached the desktop with working touch, with no kernel rebuild; see
-[UNSUPPORTED-HARDWARE](docs/UNSUPPORTED-HARDWARE.md). Everything else in the table is verified on the first machine only.
-
-| Area | State |
+| Steps | What happens |
 |---|---|
-| Boot to the Googlebook desktop (fullscreen or Waydroid multi-window); keyboard, mouse, touch | works |
-| Google account sign-in, Play Store installs and updates | works (with the upstream WebView the installer fetches) |
-| Sound out; real Bluetooth (the host adapter is shared; Quick Share works) | works |
-| USB host support | present; actual device passthrough is untested |
-| Hiding the host panel for true fullscreen (used to crash Android) | fix is in the recipe; no verification is recorded |
-| Android sees Wi-Fi (virtual radio named after your real network) and sits on your LAN | works |
-| Linux Terminal (Debian VM through Android's virtualization framework) | VM boots, networking works |
-| Phone Hub: link to a Pixel, notification sync, Do Not Disturb sync, Task Continuity ("Continue On"), Quick Access to phone files | works |
-| GNOME Shell Phone Hub extension & GBOS desktop widget (`com.gbos.hub`) | works (top-bar status indicator, searchable phone app launcher, standalone App Cast launch) |
-| Phone Hub **app streaming** (App Cast): phone apps in a resizable window, touch/scroll & physical keyboard forwarding, auto-switching PC/phone audio, no status-bar red pill | works through `ShellCast` (`gb-touch.jar`), `host_relay`, and `feed_live` |
-| **Offstage**: cast apps run on a virtual screen the shape and density of the window, phone screen untouched; apps that size themselves from the phone's own display get the phone's exact size (list in `/data/local/tmp/gb-offstage-phonesize` on the phone) | works (one phone app at a time) |
-| Phone notifications as **desktop notifications** (reply, two-way clearing, click opens the notification's own screen in App Cast) | works (GNOME; other desktops with a freedesktop notification server should work, untested) |
-| Cross-Device reconnects no longer crash Android's framework (a companion-device race in `services.jar`, fixed by `patch-services-cdm-race.py`) | works; fix deployed 2026-11-29, so watch for regressions |
-| First-run setup wizard | only its sign-in step runs (the "Finish Googlebook setup" notification); the rest is disabled on purpose, it needs a Google security-chip service that does not exist here |
+| 1-3 | Check your machine, download about 10 GB from the original publishers (checksummed), build in a work folder |
+| 4-6 | Optional backup, reset Waydroid onto GBOS, install everything on top |
+| 7 | Host services: Wi-Fi, LAN, Phone Hub, the GNOME menu and the network firewall |
+| 8-9 | Set the main user, sign in with the Google account your phone uses |
+| 10-11 | Set up and pair your phone |
+| 12-13 | Pick single- or multi-window mode, run the health check |
 
-Why app streaming takes our own route: the official stream is refused because the phone verifies a hardware
-attestation GBOS cannot provide. Instead the phone-side companion stack pushes H.264 video and internal audio
-(while an App Cast window is open) to relays on your PC, which feed GBOS's own streaming window. See
-[ARCHITECTURE](docs/ARCHITECTURE.md).
+**[The installer step by step, with screenshots](docs/INSTALLER.md)** ·
+[the same thing as commands](docs/INSTALL.md) ·
+[trying it on a machine that already runs Waydroid](docs/FIRST-TRIAL.md)
+
+**Updating** an existing install does not need a reset: see [Updating](docs/INSTALL.md#updating).
+
+## Security
+
+The phone link gives a PC a lot of power over a phone, so here is what is and isn't protected today.
+
+**Protected**
+
+* **Only trusted networks.** A firewall keeps the phone-link ports closed except on networks you've trusted. A
+  notification asks the first time you join a new one.
+* **The PC checks it's really your phone** (a pinned TLS certificate) before trusting a new address for it, or
+  accepting its sound, notification or app-list connections.
+* **The phone only follows a signed discovery reply**, so another machine on the network can't pose as your PC.
+* **Phone files and PIN unlock** travel over TLS.
+
+**Not yet encrypted**
+
+* Touch and **keyboard input**, the **screen video**, **sound** and **notifications** cross your network unencrypted,
+  and the control channel carries the link's access token in the clear. Anyone who can read traffic on the same network
+  could see what you type into a phone window and take over the link.
+
+So: **trust only networks you control**, and not cafés, hotels or other shared Wi-Fi. Encrypting the rest is the next
+piece of work. Also note that GBOS itself is a development-grade Android (a userdebug build with root `adb`, plus
+`frida` inside the container), and that the Phone Hub setup edits Play services' local databases to switch on features
+Google has not rolled out to this device. Details: [host/README](host/README.md#trust-model-read-this-before-exposing-the-pc-on-an-untrusted-network).
 
 ## Not finished
 
-* **A clean install has been run end to end up to pairing the phone** (on the developer's machine, with its old
-  Android data set aside): `check` → `prepare` → `try.sh` → `bake-apps.sh` → host services → main user → Google sign-in
-  → `gb-userfixes.sh`, ending with `gbos-doctor.py` at 0 broken. **Pairing a phone and the latest multi-window / GNOME /
-  ShellCast / Task Continuity updates have not yet been re-tested from a fresh clean install** (they work on the
-  developer's running install). The optional GPU mode was not part of that run.
-* **The graphical installer is new.** Its read-only pages are tested, and every root step runs the same scripts as the
-  command line, but no one has clicked through a whole clean install with it yet. If a step fails, its Output pane shows
-  the command, so you can run it in a terminal.
-* **The phone setup step (`gb-phone-setup.sh`)** installs GBOS Cast, grants permissions, enables notification access,
-  and reads every change back.
-* **One phone app at a time.** Opening a second phone app replaces the first in the App Cast window; Google's App Cast
-  window can only exist once, so several at once would need a viewer of our own.
-* **After a long time away from home** the Cross-Device link can stay at "Looking for your nearby devices" even with the
-  phone back on the LAN. Restarting GBOS clears it; the link keeper does not yet do that by itself.
-* Only tested on one machine (a 13th-gen Intel laptop with an NVIDIA hybrid GPU). Reports from other hardware are welcome.
+* **A full clean install has not been re-run for this release.** The download-and-build part (`prepare`) was run into
+  an empty folder; the last full run, up to pairing the phone, was several releases ago. Everything newer has been run
+  on the developer's long-running install.
+* **The graphical installer's root steps** have never been clicked through on a clean machine. If a step fails, its
+  Output pane shows the command to run in a terminal.
+* **One test machine, one phone.** Reports from other hardware are very welcome.
+* **Setup after a phone reboot** needs one press of **Re-arm** in GBOS Cast, with the services on the PC running.
+* **Long trips:** Google's Cross-Device link inside GBOS can stay at "Looking for your nearby devices" after the phone
+  has been away a long time. Restarting GBOS clears it.
+* **First-run setup wizard:** only its sign-in step runs; the rest needs a Google security chip that doesn't exist here.
 
-The prebuilt Android binaries (`input-bridge`, `vpd-stub`, `libgb-sf-waydroid.so`, `libgb-hwc-waydroid.so`, and the
-optional GPU shim) are attached to each
-[release](https://github.com/thewraith420/gbos-waydroid/releases) and checked against [`prebuilt.sha256`](prebuilt.sha256)
-on download. If you'd rather not trust them, build them yourself with the Android NDK, which the installer can fetch for you.
-The build is reproducible, so your build should match the published checksums.
-
-## Read before installing
-
-* **A working Waydroid is a prerequisite.** GBOS replaces the Android *image* inside Waydroid; it does **not** install
-  or patch Waydroid's binder layer. If Waydroid doesn't already run on your machine, get it working first — on a distro
-  whose stock kernel ships no binderfs (e.g. Debian) that usually means the binder DKMS module a normal Waydroid setup
-  adds. `gbos-install.py check` flags it if binder/binderfs isn't there.
-* **It needs a recent CPU.** The image uses GFNI, VAES, VPCLMULQDQ, AVX-VNNI and SHA-NI in its first boot processes. It has been
-  run on an Intel 13th-gen laptop; an Intel 8th-gen chip (a Pixel Slate) failed immediately. `gbos-install.py check` tells you before
-  you download anything. See [HARDWARE](docs/HARDWARE.md).
-* **`try.sh` resets Waydroid** (`waydroid init -f`): it deletes Waydroid's data, i.e. any accounts and apps already in
-  it. It asks you to type `reset` first, and `installer/gbos-backup.py` can save and restore everything it would delete.
-  Updates afterwards use `bake-apps.sh`, which never touches your data.
-* The Android side is a **userdebug build with root `adb`**. Authentication is on, and the LAN-facing network
-  interface drops the adb port, but treat the container as a development environment.
-* The Phone Hub part **edits Play services' local databases** to switch on features Google has not rolled out to this
-  device. It changes nothing on Google's servers, but it is not something Google supports.
-* Scratch space: allow about **25 GB** free. Do not point the installer at a RAM-backed directory such as `/tmp` on
-  systems where that is tmpfs; `check` warns about it.
+The official Phone Hub app streaming is refused on this device because the phone verifies a hardware attestation GBOS
+cannot provide, which is why the windows above use this project's own route.
 
 ## Bring your own image
 
-This repository contains **no Google, Lenovo, Lineage or Chromium binaries.** The installer downloads each input
-from its original publisher, checks its sha256 against [`sources.lock`](sources.lock), and then patches **your own
-copies** with small scripts that assert the exact bytes they expect and stop on any mismatch. You are responsible for
-complying with the license terms of what you download. The code here is [MIT](LICENSE), except the kernel modules in
-[`kernel/`](kernel/README.md) (`vexemu/`, `secctx/`) and the patch in `kernel/patches/`, which are GPL-2.0 because they link
-against GPL-only kernel symbols; the CPU-emulation arithmetic is not in this repository at all (it is fetched at build time
-from a pinned upstream patch and checked by sha256).
+This repository contains **no Google, Lenovo, Lineage or Chromium binaries.** The installer downloads each input from its
+original publisher, checks its sha256 against [`sources.lock`](sources.lock), and patches **your own copies** with small
+scripts that assert the exact bytes they expect and stop on any mismatch. You are responsible for complying with the
+license terms of what you download.
 
-## Layout
+A few small Android programs built from this repository's sources are attached to each
+[release](https://github.com/thewraith420/gbos-waydroid/releases) and checked against
+[`prebuilt.sha256`](prebuilt.sha256) on download. If you'd rather not trust them, the installer can fetch the Android NDK
+and build them; the core ones are reproducible.
 
-| Path | What it is |
+The code is [MIT](LICENSE), except the kernel modules in [`kernel/`](kernel/README.md) (`vexemu/`, `secctx/`) and the
+patch in `kernel/patches/`, which are GPL-2.0 because they link against GPL-only kernel symbols. The CPU-emulation
+arithmetic is not in this repository at all (it is fetched at build time from a pinned upstream patch and checked by
+sha256).
+
+## Documentation
+
+| | |
 |---|---|
-| [`installer/`](installer) | **`gbos-installer-gui.py`** (the graphical installer), `gbos-install.py` (check / fetch / prepare), `extract_recovery.py` (reads the recovery image), `derive_patched.py` (builds the nine patched libraries from your image), **`gbos-backup.py`** (back up / restore Waydroid and its data), **`gbos-doctor.py`** (read-only health check) |
-| [`recipe/`](recipe) | the scripts that build and install the system: `try.sh`, `bake-apps.sh`, the patch scripts, the in-container services. [`PATCHES.md`](recipe/PATCHES.md) says what every binary patch is and where its input comes from |
-| [`native/`](native) | C sources built into the container (input bridge, signin helper, stubs) |
-| [`android/`](android) | sources of the small Android apps (build and signing are done by the installer) |
-| [`host/`](host) | services on the PC: LAN, virtual Wi-Fi, Bluetooth bridge, and the Phone Hub / App Cast stack. [README](host/README.md) |
-| [`gpu/`](gpu) | **optional** Intel + NVIDIA hybrid-GPU mode. Most machines should skip it. [README](gpu/README.md) |
-| [`docs/`](docs) | [INSTALL](docs/INSTALL.md), [ARCHITECTURE](docs/ARCHITECTURE.md), [HARDWARE](docs/HARDWARE.md), [TROUBLESHOOTING](docs/TROUBLESHOOTING.md), [FIRST-TRIAL](docs/FIRST-TRIAL.md) (a checklist for trying it on a machine that already runs Waydroid), [FIX-CATALOG](docs/FIX-CATALOG.md) (why each fix exists), [adb tutorial](docs/TUTORIAL-adb.md), [RELEASING](docs/RELEASING.md) |
-| [`assets/screenshots/`](assets/screenshots) | the README screenshots (rendered from the real installer, dark and light) |
-| [`tools/scrub.sh`](tools/scrub.sh) | run before any commit: fails if the tree contains keys, tokens, personal paths or third-party binaries |
+| [Installer, step by step](docs/INSTALLER.md) · [Install by command line](docs/INSTALL.md) · [adb tutorial](docs/TUTORIAL-adb.md) | getting it running |
+| [Troubleshooting](docs/TROUBLESHOOTING.md) · [Hardware](docs/HARDWARE.md) · [Unsupported hardware](docs/UNSUPPORTED-HARDWARE.md) | when something is off |
+| [Architecture](docs/ARCHITECTURE.md) · [Fix catalog](docs/FIX-CATALOG.md) · [Patches](recipe/PATCHES.md) · [Host services](host/README.md) | how and why it works |
+| [Releasing](docs/RELEASING.md) | for maintainers |
+
+| Folder | What's in it |
+|---|---|
+| [`installer/`](installer) | the graphical installer, check/fetch/prepare, backup and the health check |
+| [`recipe/`](recipe) | the scripts that build and install the system |
+| [`host/`](host) | services on the PC, the phone windows and the GNOME extension |
+| [`android/`](android) | sources of the Android apps and the phone helper |
+| [`native/`](native), [`kernel/`](kernel/README.md), [`gpu/`](gpu/README.md) | native helpers, optional kernel add-ons, optional hybrid-GPU mode |
+| [`tools/`](tools) | `scrub.sh` (run before any commit), release and README rendering scripts |

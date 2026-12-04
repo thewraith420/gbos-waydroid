@@ -284,8 +284,9 @@ def check_overlay(a):
         ok("overlay", "nothing in the writable layer shadows a baked file")
 
 
-SYSTEM_UNITS = ["gb-lan", "gb-wifi-host", "gb-bt-bridge"]
-USER_UNITS = ["gb-hub-link", "gb-appcast", "gb-audio", "gb-discover", "gb-link-daemon", "gb-autostop", "gb-phone-bridge", "gbos-venus"]
+SYSTEM_UNITS = ["gb-lan", "gb-wifi-host", "gb-bt-bridge", "gb-firewall"]
+USER_UNITS = ["gb-hub-link", "gb-appcast", "gb-audio", "gb-discover", "gb-link-daemon", "gb-autostop", "gb-phone-bridge",
+              "gb-phone-files", "gb-network-trust", "gbos-venus"]
 
 
 def check_services(a, home):
