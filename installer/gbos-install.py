@@ -1276,6 +1276,7 @@ def cmd_prepare(a):
     say("copy recipe and app sources")
     copy_tree(os.path.join(ROOT, "recipe"), W)
     copy_tree(os.path.join(ROOT, "android"), W)
+    copy_tree(os.path.join(ROOT, "assets", "lock_prompt"), os.path.join(W, "assets", "lock_prompt"))
     stage_native(a, W)
     for tool in ("gbos-backup.py", "gbos-doctor.py"):          # next to try.sh, so the destructive step can use them
         shutil.copy2(os.path.join(HERE, tool), os.path.join(W, tool))
