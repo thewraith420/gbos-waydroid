@@ -190,9 +190,9 @@ switch on features Google has not rolled out to this device. Details:
 
 ## Not finished
 
-* **A full clean install has not been re-run for this release.** The download-and-build part (`prepare`) was run into
-  an empty folder; the last full run, up to pairing the phone, was several releases ago. Everything newer has been run
-  on the developer's long-running install.
+* **A full clean install has not been re-run for this release.** The download-and-build part (`prepare`) was last run
+  into an empty folder for v0.4.0-pre; the last full run, up to pairing the phone, was several releases ago. Everything
+  newer has been run on the developer's long-running install.
 * **The graphical installer's root steps** have never been clicked through on a clean machine. If a step fails, its
   Output pane shows the command to run in a terminal.
 * **One test machine, one phone.** Reports from other hardware are very welcome.

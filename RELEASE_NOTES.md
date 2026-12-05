@@ -1,102 +1,87 @@
-# GBOS Experience Stack for Linux — v0.4.0-pre
+# GBOS Experience Stack for Linux — v0.5.0-pre
 
-Preview release, and a new name for the project: it has grown from "Googlebook OS on Waydroid" into a stack. Your
-phone's screen, apps, notifications and files now work on your Linux desktop **without Android running on the PC**, and
-the Googlebook desktop is there when you want it.
+Preview release. The big change: **the whole link between your phone and your PC is now encrypted.**
 
-**Preview quality.** The new features were built and run on the developer's long-running install (one Debian 13 laptop,
-one Pixel 7). `prepare` was run into an empty work folder for this release, but the steps after it (reset, bake,
-pairing) have **not** been re-run from clean. Expect to read the docs and do some troubleshooting. Back up first:
-`try.sh` resets Waydroid.
+**Preview quality.** Built and run on the developer's long-running install (one Debian 13 laptop, one Pixel 7). Expect to
+read the docs and do some troubleshooting. Back up first: `try.sh` resets Waydroid.
 
 **Prerequisite:** a working Waydroid install, binder included.
 
-> **If you tried v0.3.0-pre:** its `prepare` step crashed (`NameError: name 'tools' is not defined`), so it could not be
-> installed or upgraded to. That is fixed here. A second problem behind it, on new work folders, is fixed too.
+> **Upgrading from v0.4.0-pre or earlier? Update both sides.** The old and new phone software cannot talk to each other.
+> Follow [Upgrading](#upgrading-from-v040-pre) below, including phone setup, which pairs the two.
 
-## New since v0.3.0-pre
+## New since v0.4.0-pre
 
-### Your phone without GBOS running
+### The phone link is encrypted
 
-- **Native phone windows.** Mirror, Desktop and individual phone apps open in GTK/libadwaita windows that follow your
-  system theme. Several apps can be open at once, each with its own virtual screen on the phone and its own taskbar icon.
-- **Closing a window behaves like a phone.** Closing Mirror sends the phone home; closing an app window leaves the app
-  running. A new **Quit app** button stops it. Music keeps playing when a window closes.
-- **Better touchpad swipes.** Two-finger swipes no longer depend on where the cursor is: a quick sideways flick in Mirror
-  is Back, and longer swipes have room to travel.
-- **Scrolling in app windows stays on course.** Each two-finger scroll keeps to one direction until you lift your
-  fingers. Chrome windows send your scroll as a finger swipe, so scrolling a page no longer spins a carousel under the
-  cursor. Other apps that need this can be listed, one package per line, in `~/.cache/gbos/touch-scroll-apps`.
-- **Phone files in GNOME Files.** The phone appears in the sidebar while it's reachable, over TLS.
-- **Notifications, media controls, battery, Do Not Disturb sync and Ring phone** work with GBOS shut down.
-- **Continue On in the Linux dock**: the app open on your phone appears as a "Continue …" launcher.
-- **GNOME menu:** Mirror and Desktop buttons, Pocket mode, audio on laptop or phone, Do Not Disturb sync, PIN unlock,
-  Ring phone, Close Desktop UI and Shut Down GBOS.
+- Touch and keyboard input, screen video, sound, notifications, the app list, files, PIN unlock and the control channel
+  all use TLS 1.3. Each side accepts only the other's certificate, exchanged over adb when you pair the phone. There is
+  no unencrypted fallback.
+- The phone's remaining plain ports answer only to the phone itself, and the PC's relays for GBOS listen only on the
+  container bridge.
+- Phone setup pairs GBOS Cast with your PC and replaces an old short access token with a longer one.
+- GBOS Cast no longer needs an accessibility service.
 
-### Security
+Someone on your network can still see that the phone and PC are talking, and how much, and nobody else has audited this.
+See [Security](README.md#security).
 
-- **The phone-link ports open only on networks you trust.** New optional firewall (on by default in the graphical
-  installer), with a notification that asks about each new network.
-- **The PC verifies the phone with a pinned TLS certificate** before trusting its address. Previously it sent the link
-  token in the clear to whatever address it was checking.
-- **Signed discovery:** the phone only follows a reply signed with your install's token. Before, anything that answered
-  on a network could pose as your PC.
-- **PIN unlock only over TLS**, and the local file share rejects requests from web pages (DNS rebinding).
-- **Still not encrypted:** touch and keyboard input, video, sound and notifications, and the control channel carries the
-  token in the clear. Use it only on networks you control. See [Security](README.md#security).
+### The GBOS Cast Quick Settings tile
+
+- Tap to start or stop casting without a screen opening. Hold it to open the app.
+- Stopping works with the PC asleep or on another network.
+- If something is wrong, the reason shows under the tile's name, such as **Waiting for laptop**.
 
 ### Fixes
 
-- A second Cross-Device crash: two association changes at once could crash Google's Cross-Device app. The
-  `services.jar` patch now covers it.
-- Virtual Wi-Fi could stay unconnected because Android never scanned on its own.
-- GBOS's many internal loop devices no longer fill the GNOME Files sidebar.
-- GBOS Cast finds the PC again after you change networks.
-
-### Installer
-
-- `check` now reports the libraries the phone windows need, with Debian package names.
-- The host-services page offers the network firewall.
-- The health check (`gbos-doctor.py`) now covers the phone files service, the network prompt and the firewall.
+- After moving between networks, the phone could keep using the PC's address from the old one for minutes, or until you
+  typed it in. It now looks for the PC first, accepts a new address while casting is off, and searches again as soon as
+  its Wi-Fi changes.
+- A phone helper built by the installer was missing the words of the locked-phone prompt in cast windows. It has them
+  now.
 
 ## What's in this release
 
-- **Source** (`gbos-0.4.0-pre-src.tar.gz`): the whole repository.
+- **Source** (`gbos-0.5.0-pre-src.tar.gz`): the whole repository.
 - **Prebuilt Android binaries** (`input-bridge`, `vpd-stub`, `libgb-sf-waydroid.so`, `libgb-hwc-waydroid.so`,
   `vulkan.hybrid64.so`), checked against the committed [`prebuilt.sha256`](prebuilt.sha256) on download.
 
 ```sh
 installer/gbos-install.py fetch-prebuilt \
-  --url https://github.com/thewraith420/gbos-waydroid/releases/download/v0.4.0-pre --dest DIR
+  --url https://github.com/thewraith420/gbos-waydroid/releases/download/v0.5.0-pre --dest DIR
 ```
 
-GBOS Cast (1.13) and the phone helper (v41) are built from source by the installer.
+GBOS Cast (1.15) and the phone helper (v43) are built from source by the installer.
 
-## Upgrading from v0.3.0-pre
+## Upgrading from v0.4.0-pre
 
-You don't need to reinstall, and **don't re-run `try.sh`**: it resets Waydroid.
+You don't need to reinstall, **don't re-run `try.sh`** (it resets Waydroid), and nothing inside GBOS needs re-baking.
 
 ```sh
 git pull
-installer/gbos-install.py check --downloads D --work WORK      # lists any new packages to install
-installer/gbos-install.py fetch --downloads D                  # picks up two small new tools (smali, baksmali)
-installer/gbos-install.py fetch-prebuilt --url https://github.com/thewraith420/gbos-waydroid/releases/download/v0.4.0-pre --dest DIR
+installer/gbos-install.py check --downloads D --work WORK
+installer/gbos-install.py fetch --downloads D
+installer/gbos-install.py fetch-prebuilt --url https://github.com/thewraith420/gbos-waydroid/releases/download/v0.5.0-pre --dest DIR
 installer/gbos-install.py prepare --downloads D --work WORK --prebuilt DIR --phone-hub
 host/install-host.sh phonehub --work WORK
-host/install-host.sh gnome-extension                           # GNOME; then log out and back in
-sudo host/install-host.sh system firewall                      # run this on your home network
-sudo install -m 644 recipe/66-waydroid-loop-ignore.rules /etc/udev/rules.d/ && sudo udevadm control --reload
-waydroid session stop && sudo waydroid container stop
-cd WORK && sudo ./bake-apps.sh
 ```
 
-Then start Waydroid, update GBOS Cast on the phone with `host/phonehub/gb-phone-setup.sh` over wireless debugging (or
-USB), press **Re-arm touch forwarding** in GBOS Cast once, and check with `installer/gbos-doctor.py`.
+Then log out and back in so the PC's services restart, and on the phone:
+
+1. Turn on Wireless debugging and run `host/phonehub/gb-phone-setup.sh --connect IP:PORT --work WORK`. This updates
+   GBOS Cast and pairs it with the PC.
+2. Press **Re-arm touch forwarding** in GBOS Cast once, so the phone runs the new helper.
+3. Check with `installer/gbos-doctor.py`.
+
+Coming from v0.3.0-pre or earlier? Follow the [v0.4.0-pre upgrade steps](https://github.com/thewraith420/gbos-waydroid/releases/tag/v0.4.0-pre)
+first (that release adds packages and re-bakes GBOS), using this release's source and download address.
 
 ## Known limits
 
-- Only `prepare` was re-tested from an empty folder; the graphical installer's root steps have not been clicked through on
-  a clean machine.
+- A full install from scratch was not re-run for this release. The prebuilt binaries and the install scripts are
+  unchanged since v0.4.0-pre; the two phone programs were built from this release's source archive.
+- The graphical installer's root steps have not been clicked through on a clean machine.
+- Moving between networks with the new address handling was tested by planting a wrong address, not yet on a real trip.
+- Starting casting from the tile right after a phone reboot has not been tested.
 - Opening the exact screen behind a clicked notification needs GBOS running; otherwise the app opens.
 - The list of phone apps refreshes only while GBOS runs.
 - After a long time away, the Cross-Device link can stay at "Looking for your nearby devices" until GBOS is restarted.
