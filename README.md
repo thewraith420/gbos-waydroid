@@ -11,7 +11,7 @@ GBOS is two things that work together:
 * **Your phone, on your PC.** Mirror it, open its apps in their own windows, answer its notifications, browse its files
   in GNOME Files. **None of this needs Android running on your PC.**
 * **Googlebook OS, when you want it.** The Android 17 "Googlebook" system from a Lenovo Googlebook 15 recovery image,
-  running inside [Waydroid](https://waydro.id) with Play Store, sound, Bluetooth and Google's own Phone Hub.
+  running inside [Waydroid](https://waydro.id) with Play Store, ARM apps, sound, Bluetooth and Google's own Phone Hub.
 
 > [!WARNING]
 > **Unofficial and experimental.** A hobby bring-up, developed and tested on one laptop (Debian 13, GNOME) and one phone
@@ -98,6 +98,9 @@ GBOS is two things that work together:
 
 * The Googlebook desktop in one window, or **multi-window mode** where GBOS apps sit in your Linux app drawer and open
   in their own windows.
+* **ARM apps run on x86.** The Googlebook image brings Google's own ARM translation layer, and the install sets Waydroid
+  up to use it, so there is no separate libhoudini or libndk script to add. 64-bit ARM (arm64) only: 32-bit-only apps
+  won't run.
 * Google account sign-in, Play Store, sound, real Bluetooth (your PC's adapter, Quick Share works), virtual Wi-Fi and a
   place on your LAN, and the Linux Terminal VM.
 * Google's own **Phone Hub / Cross-Device** link: notification and Do Not Disturb sync, phone files, "Continue On" in the
