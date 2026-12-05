@@ -167,23 +167,24 @@ The phone link gives a PC a lot of power over a phone, so here is what is and is
 
 **Protected**
 
+* **The phone link is encrypted.** Touch, keyboard, screen video, sound, notifications, the app list, files and PIN
+  unlock all travel over TLS 1.3. Each side accepts only the other's certificate, exchanged over adb when you pair the
+  phone, and there is no unencrypted fallback.
+* **Only your phone and your PC.** Each proves itself to the other before anything is accepted. The phone also follows
+  only a signed discovery reply, so another machine on the network can't pose as your PC.
 * **Only trusted networks.** A firewall keeps the phone-link ports closed except on networks you've trusted. A
   notification asks the first time you join a new one.
-* **The PC checks it's really your phone** (a pinned TLS certificate) before trusting a new address for it, or
-  accepting its sound, notification or app-list connections.
-* **The phone only follows a signed discovery reply**, so another machine on the network can't pose as your PC.
-* **Phone files and PIN unlock** travel over TLS.
 
-**Not yet encrypted**
+**Still true**
 
-* Touch and **keyboard input**, the **screen video**, **sound** and **notifications** cross your network unencrypted,
-  and the control channel carries the link's access token in the clear. Anyone who can read traffic on the same network
-  could see what you type into a phone window and take over the link.
+* This is a hobby project that nobody else has audited. Someone on your network can still see that the phone and PC are
+  talking, and how much, and can try the open ports.
+* The keys are ordinary files in your home folder: anyone who can read them can use the link.
 
-So: **trust only networks you control**, and not cafés, hotels or other shared Wi-Fi. Encrypting the rest is the next
-piece of work. Also note that GBOS itself is a development-grade Android (a userdebug build with root `adb`, plus
-`frida` inside the container), and that the Phone Hub setup edits Play services' local databases to switch on features
-Google has not rolled out to this device. Details: [host/README](host/README.md#trust-model-read-this-before-exposing-the-pc-on-an-untrusted-network).
+So still prefer networks you control. Note that GBOS itself is a development-grade Android (a userdebug build with
+root `adb`, plus `frida` inside the container), and that the Phone Hub setup edits Play services' local databases to
+switch on features Google has not rolled out to this device. Details:
+[host/README](host/README.md#trust-model-read-this-before-exposing-the-pc-on-an-untrusted-network).
 
 ## Not finished
 

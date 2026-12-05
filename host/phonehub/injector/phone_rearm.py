@@ -25,6 +25,7 @@ which one is adbd (it does the TLS handshake and the key check, so a wrong port 
 
 USAGE
     python3 phone_rearm.py --phone 192.0.2.99 --agent-port 8110 --token <hex> [--relay-pid FILE]
+    python3 phone_rearm.py --pair SERIAL          pair the phone on adb with this PC (gb-phone-setup.sh)
 
 The app connects to TCP 8091 (--listen-port) and sends a line starting with "REARM". Only the
 configured phone IP is accepted; anything else is logged and dropped.
@@ -32,7 +33,7 @@ configured phone IP is accepted; anything else is logged and dropped.
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "lib"))
 import gbos_env  # noqa: E402  shared runtime config: private run dir, container/LAN discovery
-import gbos_files_tls  # noqa: E402  TLS identity for the phone's file server
+import gbos_files_tls  # noqa: E402  TLS for the phone link, both directions
 import argparse
 import os
 import re
@@ -285,15 +286,41 @@ def find_adbd(phone_ip, skip, lo, hi, bad_ports):
     return None, False
 
 
-def push_files_keystore(serial):
-    """Give the helper its TLS identity for the phone's file server (made here on first use; see gbos_files_tls).
-    Without it the helper simply does not serve files."""
+def push_files_keystore(serial, token=None):
+    """Give the phone both halves of the TLS link over adb (made here on first use; see gbos_files_tls): the helper its
+    key pair and our fingerprint, and the GBOS Cast app our fingerprint and link secret. Without them nothing gets
+    through: there is no plaintext fallback."""
     ks = gbos_files_tls.ensure()
-    if not ks:
-        log("WARN: no TLS identity for phone files (openssl missing?) — Pixel storage in Files stays off")
-        return
+    pin = gbos_files_tls.link_pin()
+    if not ks or not pin:
+        log("ERROR: could not make the TLS identities (openssl missing?) — the phone link cannot work")
+        return False
     adb("-s", serial, "push", ks, gbos_files_tls.PHONE_KEYSTORE, timeout=30)
     adb("-s", serial, "shell", "chmod", "600", gbos_files_tls.PHONE_KEYSTORE)
+    adb("-s", serial, "shell", f"echo {pin} > {gbos_files_tls.PHONE_LAPTOP_PIN}")
+    return provision_app(serial, token)
+
+
+def provision_app(serial, token=None):
+    """Tell the GBOS Cast app who the laptop is (its fingerprint) and give it the link secret. Sent from adb's shell:
+    the app's receiver takes it from nobody else. True if the app confirmed."""
+    token = token or gbos_env._read_trimmed(os.path.join(gbos_env.STATE, "agent-token"))
+    pin = gbos_files_tls.link_pin()
+    if not token or not pin:
+        return False
+    r = adb("-s", serial, "shell", "am", "broadcast", "--include-stopped-packages",
+            "-n", "com.gbos.cast/.ProvisionReceiver",
+            "--es", "pin", pin, "--es", "secret", gbos_files_tls.link_secret(token), timeout=30)
+    ok = 'data="paired"' in (r.stdout or "")
+    log("GBOS Cast on the phone is paired with this PC" if ok else
+        "WARN: GBOS Cast did not take the pairing (not installed, or too old: run gb-phone-setup.sh)")
+    return ok
+
+
+def parse_touch_port(out):
+    """The port to reach the touch helper on, from the agent script's output (None if it didn't start). The script
+    reports the helper's loopback port; from here it is reached on its TLS port."""
+    return gbos_files_tls.PHONE_TLS_PORT if re.search(r"TOUCH_PORT=\d+\s+TOUCH_READY", out) else None
 
 
 def start_agent(serial, token, want_port):
@@ -302,7 +329,7 @@ def start_agent(serial, token, want_port):
     adb("-s", serial, "shell", "chmod", "755", AGENT)
     if TOUCH_JAR.exists():
         adb("-s", serial, "push", str(TOUCH_JAR), TOUCH_REMOTE, timeout=60)
-        push_files_keystore(serial)
+        push_files_keystore(serial, token)
     else:
         log(f"WARN: {TOUCH_JAR} missing — live touch disabled (gestures use tap/swipe)")
     r = adb("-s", serial, "shell", "sh", AGENT, "start", token, str(want_port),
@@ -313,9 +340,8 @@ def start_agent(serial, token, want_port):
     if r.stderr.strip():
         log(f"agent stderr: {r.stderr.strip()}")
     m_agent = re.search(r"AGENT_PORT=(\d+)\s+AGENT_READY", out)
-    m_touch = re.search(r"TOUCH_PORT=(\d+)\s+TOUCH_READY", out)
     agent_port = int(m_agent.group(1)) if m_agent else None
-    touch_port = int(m_touch.group(1)) if m_touch else None
+    touch_port = parse_touch_port(out)
     return agent_port, touch_port
 
 
@@ -323,42 +349,40 @@ def start_agent(serial, token, want_port):
 # session start: "rediscover" (v8) is ShellCast finding the laptop again after a network change; "privacy" (v9) darkens
 # the phone panel while a cast window is open; "keyframe" (v10) keeps a still screen streaming so a new window
 # never waits for the screen to change.
-TOUCH_REQUIRED_CAPS = ("key", "fg", "cast", "rediscover", "privacy", "keyframe", "vwatch", "lockprompt", "vscreen", "osize", "agentport", "waitok", "phonesize", "pocket", "battery", "dnd", "ring", "unlock", "desktop", "tablet", "desktopshade", "desktophome", "audioroute", "mirrorportrait", "offstage2", "offstageaudio", "offstagemulti", "offstagemodes", "offstagephonesize", "offstagephonedpi", "offstageallphonedpi", "files", "tlsunlock", "authdiscover")
+TOUCH_REQUIRED_CAPS = ("key", "fg", "cast", "rediscover", "privacy", "keyframe", "vwatch", "lockprompt", "vscreen", "osize", "agentport", "waitok", "phonesize", "pocket", "battery", "dnd", "ring", "unlock", "desktop", "tablet", "desktopshade", "desktophome", "audioroute", "mirrorportrait", "offstage2", "offstageaudio", "offstagemulti", "offstagemodes", "offstagephonesize", "offstagephonedpi", "offstageallphonedpi", "files", "tlsunlock", "authdiscover", "tlscontrol")
 
 
 def touch_outdated(port, caps):
     return port is None or any(c not in caps.split() for c in TOUCH_REQUIRED_CAPS)
 
 
+def _ask(sock, token, line, limit=1024):
+    """One request on a control connection: its one-line reply ('' if the phone closed)."""
+    sock.sendall(f"{token} {line}\n".encode())
+    data = b""
+    while b"\n" not in data and len(data) < limit:
+        chunk = sock.recv(512)
+        if not chunk:
+            break
+        data += chunk
+    return data.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
+
+
 def probe_touch_caps(phone_ip, token):
-    """(port, pong_reply) for a running live touch injector (8110..8129), or (None, '')."""
-    for p in range(8110, 8130):
-        s = None
-        try:
-            s = socket.create_connection((phone_ip, p), timeout=0.6)
-            s.settimeout(0.4)
-            s.sendall((token + " ping\n").encode())
-            rep = b""
-            while b"\n" not in rep and len(rep) < 1024:
-                chunk = s.recv(512)
-                if not chunk:
-                    break
-                rep += chunk
-            if rep.startswith(b"pong"):
-                return p, rep.decode("utf-8", "replace").strip()
-        except OSError:
-            pass
-        finally:
-            if s is not None:
-                try:
-                    s.close()
-                except OSError:
-                    pass
+    """(port, pong_reply) for a running live touch injector reachable over TLS, or (None, ''). A helper from before the
+    TLS control channel reads as not running, which gets it replaced; the token is never offered to it in clear."""
+    try:
+        with gbos_files_tls.control_connect(phone_ip, token, timeout=1.5) as s:
+            rep = _ask(s, token, "ping")
+        if rep.startswith("pong"):
+            return gbos_files_tls.PHONE_TLS_PORT, rep
+    except OSError:
+        pass
     return None, ""
 
 
 def probe_touch_injector(phone_ip, token):
-    """Port of a running live touch injector (8110..8129), or None."""
+    """The control port of a running live touch injector, or None."""
     return probe_touch_caps(phone_ip, token)[0]
 
 
@@ -367,27 +391,11 @@ def _touch_cmd(phone_ip, token, cmd):
     port, caps = probe_touch_caps(phone_ip, token)
     if port is None or "cast" not in caps.split():
         return None
-    s = None
     try:
-        s = socket.create_connection((phone_ip, port), timeout=1.5)
-        s.settimeout(2.0)
-        s.sendall(f"{token} {cmd}\n".encode())
-        buf = b""
-        while b"\n" not in buf and len(buf) < 512:
-            chunk = s.recv(256)
-            if not chunk:
-                break
-            buf += chunk
-        rep = buf.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
-        return rep or None
+        with gbos_files_tls.control_connect(phone_ip, token, timeout=2.0) as s:
+            return _ask(s, token, cmd, limit=512) or None
     except OSError:
         return None
-    finally:
-        if s is not None:
-            try:
-                s.close()
-            except OSError:
-                pass
 
 
 def _host_lan_ip():
@@ -434,7 +442,7 @@ def restart_relay(serial, phone_ip, port, token, touch_port=None):
             pass
     logf = open(gbos_env.run_path("appcast_input_relay.log"), "a")
     relay_env = dict(os.environ)
-    relay_env["GB_RELAY_BIND"] = "0.0.0.0"
+    relay_env["GB_RELAY_BIND"] = gbos_env.BRIDGE_IP       # GBOS reads it; never the LAN
     relay_env["GB_INPUT_ALLOW"] = gbos_env.input_allow()
     p = subprocess.Popen(["python3", str(APPDIR / "input_relay.py"), serial or "lan",
                           "--phone-tcp", phone_ip, str(port), token] + touch_args,
@@ -447,40 +455,15 @@ def restart_relay(serial, phone_ip, port, token, touch_port=None):
 
 
 def check_alive_agent(phone_ip, token, preferred_port=None):
-    """Port of the live input agent, or None.
-
-    MEASURED (2026-11-03): the agent defaults to 8099 and walks up when that is busy (it landed on 8102),
-    while the live touch injector owns 8110+. The old probe tried [8099, preferred, 8110], so it never
-    found the agent and happily "found" the injector, which accepts any TCP connection: the relay was
-    pointed at the injector and every tap, launch and notification click vanished. The injector answers
-    "pong" to a ping and the agent never replies, which tells them apart.
-    """
-    candidates = [8099, preferred_port] + list(range(8099, 8110))
-    seen = set()
-    for p in candidates:
-        if not p or p in seen or p == 8097 or p >= 8110:
-            continue
-        seen.add(p)
-        try:
-            s = socket.create_connection((phone_ip, p), timeout=0.8)
-        except OSError:
-            continue
-        try:
-            s.settimeout(0.4)
-            s.sendall((token + " ping\n").encode())
-            try:
-                if s.recv(16).startswith(b"pong"):
-                    continue          # that is the touch injector, not the agent
-            except OSError:
-                pass                  # silence / reset: the agent (or an unrelated listener)
-            return p
-        except OSError:
-            pass
-        finally:
-            try:
-                s.close()
-            except OSError:
-                pass
+    """Port of the live gesture agent, or None. The agent listens on the phone's loopback only, so the helper is asked
+    (it names the port only if the agent answers there); no helper means no way to reach an agent either."""
+    try:
+        with gbos_files_tls.control_connect(phone_ip, token, timeout=1.5) as s:
+            parts = _ask(s, token, "agentport", limit=64).split()
+    except OSError:
+        return None
+    if len(parts) >= 2 and parts[0] == "agentport" and parts[1].isdigit():
+        return int(parts[1])
     return None
 
 
@@ -556,16 +539,17 @@ def handle(args, req):
             time.sleep(1.5)
         if serial:
             adb("-s", serial, "push", str(TOUCH_JAR), TOUCH_REMOTE, timeout=60)
-            push_files_keystore(serial)
+            push_files_keystore(serial, args.token)
             adb("-s", serial, "push", str(APPDIR / "phone_agent.sh"), AGENT, timeout=60)
             adb("-s", serial, "shell", "chmod", "755", AGENT)
             r = adb("-s", serial, "shell", "sh", AGENT, "touch", args.token, _host_lan_ip() or "", timeout=60)
             out = (r.stdout or "").strip()
             for line in out.splitlines():
                 log(f"agent: {line}")
-            m_touch = re.search(r"TOUCH_PORT=(\d+)\s+TOUCH_READY", out)
-            if m_touch:
-                touch_port = int(m_touch.group(1))
+            touch_port = parse_touch_port(out) or touch_port
+            m_agent = re.search(r"AGENT_PORT=(\d+)\s+AGENT_READY", out)
+            if m_agent:                                  # an agent from before it was loopback-only was replaced
+                alive_port = int(m_agent.group(1))
             restart_relay(serial, phone_ip, alive_port, args.token, touch_port=touch_port)
             if args.disable_after:
                 r = adb("-s", serial, "shell", "settings", "put", "global", "adb_wifi_enabled", "0")
@@ -619,7 +603,14 @@ def handle(args, req):
     return f"OK {port}"
 
 
+def pair(serial):
+    """Pair the phone on adb with this PC (gb-phone-setup.sh): fingerprints and secrets both ways."""
+    return bool(push_files_keystore(serial, gbos_env.agent_token(create=True, renew_old=True)))
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--pair":
+        sys.exit(0 if pair(sys.argv[2]) else 1)
     ap = argparse.ArgumentParser()
     ap.add_argument("--phone", required=True, help="the phone's LAN IP")
     ap.add_argument("--token", required=True, help="token the re-armed agent must accept")
@@ -637,48 +628,53 @@ def main():
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("0.0.0.0", args.listen_port))
     srv.listen(2)
-    log(f"listening 0.0.0.0:{args.listen_port}; only {args.phone} may re-arm")
+    log(f"listening 0.0.0.0:{args.listen_port} (TLS); the phone was last at {args.phone}")
 
-    while True:
-        conn, addr = srv.accept()
-        peer, req = addr[0], ""
+    one_at_a_time = threading.Lock()          # a re-arm drives adb: requests queue, a slow handshake doesn't
+
+    def serve(conn, peer):
+        token = gbos_env.agent_token() or args.token         # pairing may have renewed it since this server started
+        try:
+            # TLS with our pinned certificate, and the link secret inside it: only our phone gets past this. That is
+            # also what lets it be found at a new address (after a reboot, before the helper is back).
+            conn = gbos_files_tls.accept_link(conn, token)
+        except OSError as e:
+            log(f"refused {peer}: {e}")
+            return
+        reply = None
         try:
             conn.settimeout(5)
             req = conn.recv(256).decode("utf-8", "replace")
             log(f"request from {peer}: {req.strip()!r}")
-            if peer != args.phone or not gbos_env.trusted_phone(peer):
-                try:
-                    cached = Path(gbos_env.run_path("gb-appcast-phone-ip")).read_text().strip()
-                except Exception:
-                    cached = ""
-                # Never adopt one of this laptop's own addresses as "the phone": a status query from the laptop itself
-                # re-pointed the server at the laptop (MEASURED 2026-11-30: CAST_STATUS then answered NO_SHELL_CAST).
-                if _is_local_address(peer):
-                    log(f"refused: {peer} is this laptop")
-                    conn.sendall(b"ERR not-allowed\n")
-                    continue
-                # Requests make this server send the token to the peer (cast commands) or push it over adb (re-arm), so
-                # the peer must be our phone: proven over TLS, or (re-arm after a phone reboot, when the helper and its
-                # TLS port are down) the address last proven. A same-/24 guess used to be enough.
-                if gbos_env.trusted_phone(peer) or peer == cached:
-                    if peer != args.phone:
-                        log(f"updating phone IP from {args.phone} to {peer}")
+            with one_at_a_time:
+                args.token = token
+                if peer != args.phone:
+                    log(f"updating phone IP from {args.phone} to {peer}")
                     args.phone = peer
-                else:
-                    log(f"refused: {peer} is not our phone")
-                    conn.sendall(b"ERR not-allowed\n")
-                    continue
-            reply = handle(args, req)
+                    gbos_env.record_phone_ip(peer, verify_helper=False)
+                reply = handle(args, req)
         except Exception as e:                      # never let one bad request kill the server
             reply = f"ERR {type(e).__name__}: {e}"
             log(f"failed: {reply}")
         finally:
             try:
-                conn.sendall((reply + "\n").encode())
+                if reply is not None:
+                    conn.sendall((reply + "\n").encode())
             except OSError:
                 pass
             conn.close()
             log(f"replied {reply}")
+
+    while True:
+        conn, addr = srv.accept()
+        peer = addr[0]
+        # Never adopt one of this laptop's own addresses as "the phone": a status query from the laptop itself
+        # re-pointed the server at the laptop (MEASURED 2026-11-30: CAST_STATUS then answered NO_SHELL_CAST).
+        if _is_local_address(peer):
+            log(f"refused: {peer} is this laptop")
+            conn.close()
+            continue
+        threading.Thread(target=serve, args=(conn, peer), daemon=True).start()
 
 
 if __name__ == "__main__":

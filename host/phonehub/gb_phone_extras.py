@@ -1,4 +1,5 @@
-"""Phone battery and Do Not Disturb for the Linux desktop, talking to the phone helper (gb-touch, port 8110) directly.
+"""Phone battery and Do Not Disturb for the Linux desktop, talking to the phone helper (gb-touch) directly over its
+TLS control channel.
 
 Runs inside gb-phone-bridge (it already has the GLib main loop and knows when the phone is connected), so it works
 with GBOS shut down, like the notifications:
@@ -15,15 +16,14 @@ with GBOS shut down, like the notifications:
 Needs phone helper v17 (battery / dnd verbs); an older helper simply doesn't answer and this backs off.
 """
 import os
-import socket
 import subprocess
 import threading
 import time
 
 import gbos_env
+import gbos_files_tls
 from gi.repository import Gio, GLib
 
-HELPER_PORT = 8110
 LOW = int(os.environ.get("GB_LOW_BATTERY", "15"))
 DND_SYNC = os.environ.get("GB_DND_SYNC", "1") != "0"
 DND_SYNC_OFF_FLAG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "gbos",
@@ -47,8 +47,7 @@ def helper(ip, cmd, timeout=3.0):
     except OSError:
         return ""
     try:
-        with socket.create_connection((ip, HELPER_PORT), timeout=timeout) as s:
-            s.settimeout(timeout)
+        with gbos_files_tls.control_connect(ip, token, timeout=timeout) as s:
             s.sendall(f"{token} {cmd}\n".encode())
             data = b""
             while b"\n" not in data:

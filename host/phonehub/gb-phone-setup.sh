@@ -4,7 +4,7 @@
 #   gb-phone-setup.sh --connect IP:PORT --work W     install W/gbcast_app/build/gbcast.apk and set everything up
 #   gb-phone-setup.sh --connect IP:PORT --check      only report what is set up, change nothing
 #   first time on this PC: add  --pair IP:PORT --code 123456  (see below)
-#   other options: --apk FILE (instead of --work)   --serial S (an adb serial)   --no-accessibility (see 5. below)
+#   other options: --apk FILE (instead of --work)   --serial S (an adb serial)
 #
 # Before you run it, on the phone: Settings > About phone > tap Build number 7 times (Developer options), then
 # Developer options > Wireless debugging ON (phone and PC on the same Wi-Fi). The Wireless debugging screen shows the
@@ -20,9 +20,9 @@
 #      phone reboot, so the PC can restart the touch agent, then switches it off again).
 #   3. grants RECORD_AUDIO (the phone's sound is sent along with the picture) and POST_NOTIFICATIONS.
 #   4. allows its notification listener (a notification tapped on GBOS opens on the phone).
-#   5. enables its accessibility service "GBOS Cast input" (touch and typing from GBOS). Optional: the touch agent of
-#      step 7 does the same job, and Android's Advanced Protection blocks accessibility services from outside the Play
-#      Store anyway. --no-accessibility skips it.
+#   5. pairs it with this PC: each end gets the other's certificate fingerprint, and the app a secret. Everything
+#      between them is encrypted and refused from anyone else. Run this again after reinstalling the app. A link token
+#      from before the encryption is replaced here.
 #   6. opens the app.
 # Wireless debugging can be switched off again afterwards; Re-arm turns it on by itself for a few seconds when needed.
 # It does not touch anything else on the phone. Undo: uninstall GBOS Cast (that drops every grant with it).
@@ -32,10 +32,10 @@
 set -u
 PKG=com.gbos.cast
 LISTENER=$PKG/$PKG.NotifListener
-ACC=$PKG/$PKG.CastAccessibilityService
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MIN_SDK=34
 
-WORK=""; APK=""; SERIAL=""; CHECK=0; ACCESSIBILITY=1; CONNECT=""; PAIR=""; CODE=""
+WORK=""; APK=""; SERIAL=""; CHECK=0; CONNECT=""; PAIR=""; CODE=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --work) WORK="$2"; shift ;;
@@ -45,7 +45,7 @@ while [ $# -gt 0 ]; do
         --pair) PAIR="$2"; shift ;;
         --code) CODE="$2"; shift ;;
         --check) CHECK=1 ;;
-        --no-accessibility) ACCESSIBILITY=0 ;;
+        --no-accessibility) ;;          # accepted from older instructions; there is no accessibility step any more
         -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -182,22 +182,11 @@ if listener_on; then ok "notification listener allowed"
 elif [ "$CHECK" = 1 ]; then warn "notification listener not allowed (tapping a phone notification on GBOS will not open it)"
 else bad "notification listener could not be allowed: Settings > Notifications > Device & app notifications > GBOS Cast"; fi
 
-# ---- 5. accessibility ------------------------------------------------------------------------------------------
-say "== 5. touch control through accessibility (optional)"
-acc_on() { SH settings get secure enabled_accessibility_services | tr ':' '\n' | grep -qix "$ACC"; }
-if acc_on; then ok "accessibility service \"GBOS Cast input\" is on"
-elif [ "$CHECK" = 1 ] || [ "$ACCESSIBILITY" = 0 ]; then
-    say "  info  accessibility service off: touch control comes from the touch agent instead (step 7)"
-else
-    cur=$(SH settings get secure enabled_accessibility_services)
-    case "$cur" in null|"") new="$ACC" ;; *) new="$cur:$ACC" ;; esac   # append; never drop the user's own services
-    SH settings put secure enabled_accessibility_services "$new" >/dev/null
-    SH settings put secure accessibility_enabled 1 >/dev/null
-    sleep 1
-    if acc_on; then ok "accessibility service \"GBOS Cast input\" turned on"
-    else warn "Android did not keep the accessibility service on (Advanced Protection or restricted settings block it)."
-         say  "        That is fine: the touch agent (step 7) does the same job."
-    fi
+# ---- 5. pair with this PC --------------------------------------------------------------------------------------
+if [ "$CHECK" = 0 ]; then
+    say "== 5. pairing GBOS Cast with this PC (the encrypted link)"
+    if python3 "$HERE/injector/phone_rearm.py" --pair "$SERIAL"; then ok "paired: both ends know each other's certificate"
+    else bad "pairing failed (see above): without it nothing gets through between the phone and this PC"; fi
 fi
 
 # ---- 6. open the app --------------------------------------------------------------------------------------------

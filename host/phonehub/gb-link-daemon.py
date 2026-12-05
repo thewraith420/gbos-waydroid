@@ -7,7 +7,7 @@ Allows the Waydroid home screen widget to trigger gb-reconnect.sh and query stat
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "lib"))
 import gbos_env  # noqa: E402  shared runtime config: private run dir, container/LAN discovery
-import gbos_files_tls  # noqa: E402  the phone helper's TLS port (PIN unlock)
+import gbos_files_tls  # noqa: E402  the phone helper's TLS port (control channel, PIN unlock)
 import gb_continuity  # noqa: E402  Android 17 Task Continuity ("Continue on") bridge
 import gb_continue_dock  # noqa: E402  Continue On as a launcher in the Linux taskbar
 import base64
@@ -212,7 +212,7 @@ def _helper(cmd, timeout=2.0):
     if not ip or not token:
         return None
     try:
-        with socket.create_connection((ip, 8110), timeout=2.0) as s:
+        with gbos_files_tls.control_connect(ip, token, timeout=2.0) as s:
             s.settimeout(timeout)
             s.sendall(f"{token} {cmd}\n".encode())
             data = b""
@@ -248,7 +248,7 @@ def _phone_cast_enabled_uncached(phone_ip):
     if not ip or not token:
         return False
     try:
-        with socket.create_connection((ip, 8110), timeout=1.0) as s:
+        with gbos_files_tls.control_connect(ip, token, timeout=1.0) as s:
             s.settimeout(1.0)
             s.sendall(f"{token} cast status\n".encode())
             data = b""

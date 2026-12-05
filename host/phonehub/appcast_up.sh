@@ -277,12 +277,12 @@ resolve_phone() {
         fi
     fi
 
-    # Check ARP cache / ip neigh for candidate on current subnet answering on port 8099
+    # Check ARP cache / ip neigh for a neighbour on this subnet that proves to be the phone
     local arp_ip
     for arp_ip in $(ip -4 neigh show dev "$(gb_lan_iface)" 2>/dev/null | awk -v pfx="$local_sub" '$1 ~ pfx && ($4=="REACHABLE" || $4=="STALE" || $4=="DELAY") && $1 !~ /\.(1|254)$/ {print $1}'); do
-        if python3 -c "import socket; s=socket.create_connection(('$arp_ip', 8099), timeout=0.3); s.close()" 2>/dev/null; then
+        if gb_is_phone "$arp_ip"; then
             mkdir -p "$STATE"; echo "$arp_ip" >"$STATE/phone-ip"
-            log "phone found via ARP & port 8099 probe: $arp_ip"
+            log "phone found among this network's neighbours: $arp_ip"
             echo "$arp_ip"; return 0
         fi
     done
@@ -317,11 +317,7 @@ watch_phone() {
                 # the relay's launch / Home lines were silently dropped (apps opened from GBOS showed whatever the
                 # phone had up) while live touch, restarted with the new token, kept working.
                 local tok
-                tok=$(cat "$STATE/agent-token" 2>/dev/null)
-                if [ -z "$tok" ]; then
-                    tok=$("$PY" -c 'import secrets;print(secrets.token_hex(8))')
-                    (umask 077; echo "$tok" >"$STATE/agent-token")
-                fi
+                tok=$("$PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); import gbos_env; print(gbos_env.agent_token(create=True))' "$W/lib")
                 "$PY" "$APPDIR/phone_rearm.py" --phone "$ip" --token "$tok" \
                     >>$GB_RUN/appcast_rearm.log 2>&1 &
             fi

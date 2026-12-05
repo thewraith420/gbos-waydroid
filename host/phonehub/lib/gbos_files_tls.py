@@ -1,13 +1,23 @@
-"""TLS identity for the phone's file server (gb-touch.jar PhoneFiles, :8140) and the laptop's pin of it.
+"""TLS for the phone link, both directions, with pinned certificates and no plaintext fallback.
 
-The laptop makes the key pair, pushes the PKCS12 to the phone over adb with the helper, and keeps the certificate to
-pin: the phone side serves files only with this keystore, the laptop only talks to a server presenting this exact
-certificate. Made once, kept in the private state dir.
+Laptop to phone (control channel and files, the helper's :8140): the laptop makes the phone's key pair, pushes the
+PKCS12 over adb with the helper, and keeps the certificate to pin. The token goes only inside that TLS.
+
+Phone to laptop (video, sound, notifications, app list, re-arm): the laptop has a key pair of its own whose
+fingerprint the phone gets over adb, and the phone pins it. Inside TLS it first sends a "link secret" derived from the
+token, so the laptop knows it is the phone; accept_link() checks that and hands the caller an ordinary socket.
+
+Keys are made once and kept in the private state dir.
 """
 import hashlib
+import hmac
 import os
+import select
+import socket
 import ssl
 import subprocess
+import threading
+import time
 
 import gbos_env
 
@@ -66,6 +76,163 @@ def client_context():
 
 PHONE_TLS_PORT = 8140
 
+PHONE_LAPTOP_PIN = "/data/local/tmp/gb-laptop.pin"      # the helper reads the laptop's fingerprint here (LinkTls)
+
+
+def link_dir():
+    return os.path.join(gbos_env.STATE, "link-tls")
+
+
+def ensure_link():
+    """(cert path, key path) of the laptop's own identity, creating it on first use; None if openssl fails."""
+    d = link_dir()
+    cert, key = os.path.join(d, "cert.pem"), os.path.join(d, "key.pem")
+    if os.path.exists(cert) and os.path.exists(key):
+        return cert, key
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    old = os.umask(0o077)
+    try:
+        tmp = f".{os.getpid()}.tmp"                      # several listeners may start at once: first writer wins
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                        "-nodes", "-days", "36500", "-subj", "/CN=gbos-laptop",
+                        "-keyout", key + tmp, "-out", cert + tmp], check=True, capture_output=True, timeout=30)
+        import fcntl
+        with open(os.path.join(d, ".lock"), "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            if not (os.path.exists(cert) and os.path.exists(key)):
+                os.replace(key + tmp, key)
+                os.replace(cert + tmp, cert)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        os.umask(old)
+        for f in (key + f".{os.getpid()}.tmp", cert + f".{os.getpid()}.tmp"):
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+    return cert, key
+
+
+def link_pin():
+    """SHA-256 of the laptop certificate, as the phone pins it; None without an identity."""
+    ident = ensure_link()
+    if not ident:
+        return None
+    with open(ident[0]) as f:
+        return hashlib.sha256(ssl.PEM_cert_to_DER_cert(f.read())).hexdigest()
+
+
+def link_secret(token):
+    """What the phone sends to prove it is the phone. Derived from the token, so the app that holds it cannot drive
+    the helper with it."""
+    return hmac.new(token.encode(), b"gbos-link-v1", hashlib.sha256).hexdigest()
+
+
+def _server_context():
+    ident = ensure_link()
+    if not ident:
+        raise OSError("no laptop TLS identity (is openssl installed?)")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.num_tickets = 0          # a send-only phone never reads them, and unread data turns its close into a reset
+    ctx.load_cert_chain(*ident)
+    return ctx
+
+
+def accept_link(conn, token=None, timeout=5.0):
+    """Turn a connection just accepted from the network into the phone's, or raise OSError and close it.
+
+    Does the TLS handshake as the laptop and requires "GBLINK1 <link secret>" inside it, all within `timeout`. Returns
+    an ordinary local socket carrying the decrypted stream, so callers keep using select, makefile and friends; set
+    TCP options (keepalive, nodelay) on `conn` before calling. Nothing unencrypted is ever accepted."""
+    tls = None
+    try:
+        if token is None:
+            with open(os.path.join(gbos_env.STATE, "agent-token")) as f:
+                token = f.read().strip()
+        if not token:
+            raise OSError("no token yet")
+        deadline = time.monotonic() + timeout
+        conn.settimeout(timeout)
+        tls = _server_context().wrap_socket(conn, server_side=True)
+        line = b""
+        while not line.endswith(b"\n"):
+            left = deadline - time.monotonic()
+            if left <= 0 or len(line) > 128:
+                raise OSError("no link greeting")
+            tls.settimeout(left)
+            c = tls.recv(1)
+            if not c:
+                raise OSError("closed before the link greeting")
+            line += c
+        if not hmac.compare_digest(line, f"GBLINK1 {link_secret(token)}\n".encode()):
+            raise OSError("wrong link secret")
+        mine, theirs = socket.socketpair()
+        threading.Thread(target=_pump, args=(tls, theirs), daemon=True, name="gb-link-tls").start()
+        return mine
+    except (OSError, ValueError) as e:
+        for s in (tls, conn):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        raise OSError(f"phone link refused: {e}") from e
+
+
+def _pump(tls, plain):
+    """Copy between the TLS socket and the local one until either side ends. One thread for both directions: an SSL
+    object must not be used from two at once. Reads from a side only while nothing is waiting to go to the other."""
+    to_plain = to_tls = b""
+    try:
+        tls.setblocking(False)
+        plain.setblocking(False)
+        while True:
+            if not to_plain and tls.pending():
+                to_plain = tls.recv(65536)
+            reads = ([] if to_plain else [tls]) + ([] if to_tls else [plain])
+            writes = ([plain] if to_plain else []) + ([tls] if to_tls else [])
+            ready_r, ready_w, _ = select.select(reads, writes, [], 30.0)
+            if to_tls and not ready_r and not ready_w:
+                return          # the phone has taken nothing for 30 s: gone, and nothing else would tell us
+            if tls in ready_r:
+                try:
+                    to_plain = tls.recv(65536)
+                    if not to_plain:
+                        return
+                except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                    pass
+            if plain in ready_r:
+                to_tls = plain.recv(65536)
+                if not to_tls:
+                    return
+            if to_plain:
+                try:
+                    to_plain = to_plain[plain.send(to_plain):]
+                except BlockingIOError:
+                    pass
+            if to_tls:
+                try:
+                    to_tls = to_tls[tls.send(to_tls):]
+                except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                    pass
+    except (OSError, ValueError):
+        pass
+    finally:
+        # what the phone sent just before closing still reaches the reader
+        try:
+            if to_plain:
+                plain.settimeout(2.0)
+                plain.sendall(to_plain)
+        except OSError:
+            pass
+        for s in (tls, plain):
+            try:
+                s.close()
+            except OSError:
+                pass
+
 
 def phone_call(ip, token, line, timeout=2.0):
     """One request to the phone helper over its TLS port; its one-line reply, or None. The phone must present the
@@ -95,6 +262,61 @@ def phone_call(ip, token, line, timeout=2.0):
     finally:
         try:
             raw.close()
+        except OSError:
+            pass
+
+
+def control_connect(ip, token, timeout=2.0):
+    """A connection to the helper's control protocol (touch, keys, cast commands) over TLS, ready for
+    "<token> <verb>" lines. Raises OSError (ssl errors are OSError) if the phone can't be reached, doesn't present the
+    pinned certificate (checked before the token is sent), or runs a helper too old to offer it. There is no
+    plaintext fallback."""
+    import socket
+    if not ip or not token or not os.path.exists(cert_path()):
+        raise OSError("no phone address, token or pinned certificate")
+    raw = socket.create_connection((ip, PHONE_TLS_PORT), timeout=timeout)
+    try:
+        raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        s = client_context().wrap_socket(raw)
+    except (OSError, ValueError) as e:
+        raw.close()
+        raise OSError(f"TLS with {ip}: {e}") from e
+    try:
+        s.settimeout(timeout)
+        if hashlib.sha256(s.getpeercert(binary_form=True)).hexdigest() != pinned_fingerprint():
+            raise OSError(f"{ip} presents a different certificate")
+        s.sendall(f"{token} control\n".encode())
+        data = b""
+        while b"\n" not in data and len(data) < 256:
+            chunk = s.recv(64)
+            if not chunk:
+                break
+            data += chunk
+        if data.strip() != b"OK control":
+            raise OSError(f"{ip} refused the control channel: {data[:60]!r}")
+        return s
+    except BaseException:
+        s.close()
+        raise
+
+
+def drain(sock):
+    """Throw away whatever replies are waiting on an idle control connection without blocking; False once the phone
+    has closed it. (select + MSG_PEEK doesn't work on TLS: a readable socket may hold only handshake records.)"""
+    old = sock.gettimeout()
+    try:
+        sock.setblocking(False)
+        while True:
+            try:
+                if not sock.recv(4096):
+                    return False
+            except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+                return True
+    except (OSError, ValueError):
+        return False
+    finally:
+        try:
+            sock.settimeout(old)
         except OSError:
             pass
 

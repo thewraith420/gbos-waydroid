@@ -21,6 +21,7 @@ Env: GB_AUDIO_PORT (8101) · GB_AUDIO_LATENCY_MS (60: PipeWire node latency; rai
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "lib"))
 import gbos_env  # noqa: E402  shared runtime config: private run dir, container/LAN discovery
+import gbos_files_tls  # noqa: E402  TLS for what the phone sends us
 import os
 import re
 import socket
@@ -242,6 +243,7 @@ def serve(conn, addr):
             # The header's password is shared and public; the sender must be our proven phone.
             log(f"refused {ip}: not our phone")
             return
+        conn = gbos_files_tls.accept_link(conn)
         hdr = read_header(conn)
         parts = (hdr or "").split()
         if len(parts) != 4 or parts[0] != "GBAUD1" or parts[1] != TOKEN:

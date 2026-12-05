@@ -122,10 +122,9 @@ In GBOS, sign in with the Google account **you use on your phone**, from the **F
 
 On your Android phone (Android 14 or newer) turn on **Wireless debugging** in Developer options and copy its address and
 port into the page; the first time, also the pairing address and code from *Pair device with pairing code*. **Set up
-phone** installs the companion app GBOS Cast, grants the permissions it needs, allows its notification access, and
-checks that each change took. Picture, sound and touch all go through GBOS Cast's agent, so there is no screen-recording
-prompt and no red recording pill on the phone. Leave the accessibility switch off unless the agent cannot start on your
-phone.
+phone** installs the companion app GBOS Cast, grants the permissions it needs, allows its notification access, pairs it
+with this PC so that everything between them is encrypted, and checks that each change took. Picture, sound and touch all
+go through GBOS Cast's agent, so there is no screen-recording prompt and no red recording pill on the phone.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/10-phonesetup-dark.png">

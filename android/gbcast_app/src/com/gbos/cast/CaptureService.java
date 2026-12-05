@@ -63,11 +63,8 @@ public class CaptureService extends Service {
     private static final int NOTIF_ID = 41;
     static final String TAG = "GBOSCast";
 
-    /**
-     * Shared secret for the gesture channel. Both ends are ours, and the listener additionally
-     * only accepts connections from the configured laptop address, so a stray device on the LAN
-     * cannot drive the phone.
-     */
+    /** The word in the greeting of each channel to the PC. Not a secret and not relied on: Link authenticates both
+     * ends before anything is sent. */
     static final String INPUT_TOKEN = "gbos-cast-v1";
 
     /** Portrait cap matching phone aspect ratio (720x1600 on 1080x2400) for crisp App Cast text. */
@@ -85,8 +82,6 @@ public class CaptureService extends Service {
     private Thread pump;
     private Socket socket;
     private OutputStream out;
-    private ServerSocket inputSrv;
-    private Thread inputThread;
     private PowerManager.WakeLock awake;
     private AudioStreamer audio;
     private boolean mutedByUs;
@@ -97,11 +92,6 @@ public class CaptureService extends Service {
 
     static int port(Context c) {
         return c.getSharedPreferences("gbos", MODE_PRIVATE).getInt("port", 8098);
-    }
-
-    /** Gestures arrive on their own port; 8098 is the video push and must not be reused. */
-    static int inputPort(Context c) {
-        return c.getSharedPreferences("gbos", MODE_PRIVATE).getInt("inputPort", 8097);
     }
 
     @Override
@@ -169,7 +159,6 @@ public class CaptureService extends Service {
             }
         }, new Handler(getMainLooper()));
 
-        startInput();
         recoverVolume(this);                 // a previous run killed mid-cast may have left the volume at 0
         try {
             audio = new AudioStreamer(this, projection, () -> { applyMute(); refreshNotification(); });
@@ -315,95 +304,6 @@ public class CaptureService extends Service {
         }
     }
 
-    /**
-     * Gesture channel: the laptop connects here and sends "<token> tap X Y" lines, the same
-     * protocol the shell agent used, so input_relay.py only needs a different address.
-     */
-    private void startInput() {
-        try {
-            inputSrv = new ServerSocket();
-            inputSrv.setReuseAddress(true);
-            inputSrv.bind(new InetSocketAddress(inputPort(this)));
-        } catch (IOException e) {
-            Log.e(TAG, "gesture listener could not bind port " + inputPort(this), e);
-            inputSrv = null;
-            return;
-        }
-        inputThread = new Thread(this::inputLoop, "gbos-input");
-        inputThread.start();
-        Log.i(TAG, "gesture listener on " + inputPort(this));
-    }
-
-    private void inputLoop() {
-        String allowed = host(this);
-        while (running && inputSrv != null && !inputSrv.isClosed()) {
-            Socket s = null;
-            try {
-                s = inputSrv.accept();
-                String from = s.getInetAddress().getHostAddress();
-                if (!from.equals(allowed)) {
-                    Log.w(TAG, "gesture connection refused from " + from);
-                    s.close();
-                    continue;
-                }
-                BufferedReader r = new BufferedReader(
-                        new InputStreamReader(s.getInputStream(), "UTF-8"));
-                String line;
-                while ((line = r.readLine()) != null) handleGesture(line);
-            } catch (IOException e) {
-                if (running) Log.w(TAG, "gesture channel: " + e);
-            } finally {
-                try {
-                    if (s != null) s.close();
-                } catch (IOException ignored) {
-                }
-            }
-        }
-    }
-
-    private void handleGesture(String line) {
-        String[] p = line.trim().split("\\s+");
-        if (p.length < 2 || !INPUT_TOKEN.equals(p[0])) return;
-        CastAccessibilityService acc = CastAccessibilityService.get();
-        if (acc == null) {
-            Log.w(TAG, "gesture dropped — enable GBOS Cast under Settings > Accessibility");
-            return;
-        }
-        try {
-            switch (p[1]) {
-                case "tap":
-                    acc.tap(Float.parseFloat(p[2]), Float.parseFloat(p[3]));
-                    break;
-                case "swipe":
-                    acc.swipe(Float.parseFloat(p[2]), Float.parseFloat(p[3]),
-                            Float.parseFloat(p[4]), Float.parseFloat(p[5]),
-                            p.length > 6 ? Long.parseLong(p[6]) : 150);
-                    break;
-                case "key":
-                    // Only the global actions; arbitrary key injection needs a privileged app.
-                    if ("KEYCODE_BACK".equals(p[2])) acc.global(android.accessibilityservice
-                            .AccessibilityService.GLOBAL_ACTION_BACK);
-                    else if ("KEYCODE_HOME".equals(p[2])) acc.global(android.accessibilityservice
-                            .AccessibilityService.GLOBAL_ACTION_HOME);
-                    else if ("KEYCODE_APP_SWITCH".equals(p[2])) acc.global(
-                            android.accessibilityservice.AccessibilityService
-                                    .GLOBAL_ACTION_RECENTS);
-                    break;
-                case "launch":
-                    Intent li = getPackageManager().getLaunchIntentForPackage(p[2]);
-                    if (li != null) {
-                        li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                        startActivity(li);
-                    }
-                    break;
-                default:
-                    break;
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "bad gesture: " + line);
-        }
-    }
-
     private static byte[] codecConfig(MediaFormat f) {
         ByteArrayOutputStream bo = new ByteArrayOutputStream();
         for (String key : new String[]{"csd-0", "csd-1"}) {
@@ -468,9 +368,7 @@ public class CaptureService extends Service {
         String h = host(this);
         int p = port(this);
         try {
-            Socket s = new Socket();
-            s.connect(new InetSocketAddress(h, p), 3000);
-            s.setTcpNoDelay(true);
+            Socket s = Link.connect(this, h, p, 3000);
             socket = s;
             out = s.getOutputStream();
             Log.i(TAG, "connected to " + h + ":" + p);
@@ -522,11 +420,6 @@ public class CaptureService extends Service {
         }
         awake = null;
         closeSocket();
-        try {
-            if (inputSrv != null) inputSrv.close();
-        } catch (IOException ignored) {
-        }
-        inputSrv = null;
         display = null;
         codec = null;
         projection = null;

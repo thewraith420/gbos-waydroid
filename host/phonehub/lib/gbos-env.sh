@@ -38,6 +38,12 @@ gb_container() {
 }
 
 # Interface the default route leaves through, e.g. wlp3s0 / enp5s0.
+# True if $1 is our phone: it presents the pinned TLS certificate and accepts the token. Used to search neighbours.
+gb_is_phone() {
+    python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import gbos_env; sys.exit(0 if gbos_env.verify_phone_helper(sys.argv[2], 0.7) else 1)' \
+        "$(dirname "${BASH_SOURCE[0]}")" "$1" 2>/dev/null
+}
+
 gb_lan_iface() {
     if [ -n "${GB_LAN_IFACE:-}" ]; then echo "$GB_LAN_IFACE"; return; fi
     ip -4 route get 8.8.8.8 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}'

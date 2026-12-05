@@ -7,8 +7,8 @@
 #     Protection on and it refuses to grant the accessibility role to a sideloaded app, so that
 #     route cannot be enabled at all. (The app ships with it; it is permanently inert here.)
 #   * This: uid `shell` is the one Android lets inject input. Start it ONCE over adb (~2 s after a
-#     phone reboot), it detaches with setsid, survives adbd going away, then speaks plain LAN TCP.
-#     After bootstrap, Wireless debugging can be switched off and gestures keep working.
+#     phone reboot), it detaches with setsid and survives adbd going away. After bootstrap, Wireless debugging can be
+#     switched off and gestures keep working: they arrive through the helper's TLS channel (gb-touch.jar).
 #
 # The video half that used to live here (`screenrecord` piped to nc) is GONE on purpose: video now
 # comes from the GBOS Cast app via MediaProjection, which has no 180 s cap. Leaving the old loop in
@@ -20,7 +20,8 @@
 #
 # `start` prints the port that actually WORKS on "AGENT_PORT=<n> AGENT_READY" — see PORT PROBE.
 #
-# Wire protocol (one gesture per line, token first, everything else ignored):
+# Wire protocol (one gesture per line, token first, everything else ignored), on 127.0.0.1 only; the laptop reaches
+# it as "gesture <line>" on the helper's TLS control channel:
 #   <token> tap <x> <y>
 #   <token> swipe <x1> <y1> <x2> <y2> [ms]
 #   <token> key <keyevent>
@@ -38,7 +39,7 @@
 #   listener, connects to ITSELF, sends "<token> ping", and only reports a port whose ping shows up
 #   in the log. If the port is taken it walks up the range and reports the one that works.
 #
-# Security: the token is the only thing between the LAN and `input`, and the verbs are an
+# Security: loopback only, token on every line (other apps on the phone can reach loopback), and the verbs are an
 # ALLOWLIST. Never replace the case statement with `| sh`, which would turn this port into an
 # unauthenticated remote shell — strictly worse than leaving wireless debugging on.
 
@@ -72,7 +73,9 @@ input_loop() {
     start=$(date +%s 2>/dev/null || echo 0)
     # -L, NOT -l: `nc -l` serves one connection then sits on a full backlog, so later clients
     # connect successfully and their bytes are dropped. -L backgrounds each connection.
-    nc -L -p "$port" 2>>"$LOG" | while read -r tok verb a b c d e; do
+    # -s 127.0.0.1: this is plaintext, so the network never reaches it. The laptop sends gestures to the helper over
+    # TLS and the helper passes them on here.
+    nc -L -s 127.0.0.1 -p "$port" 2>>"$LOG" | while read -r tok verb a b c d e; do
       [ "$tok" = "$token" ] || continue
       case "$verb" in
         ping) note "ping" ;;
@@ -232,7 +235,7 @@ try_port() {
     [ -n "$p" ] && kill -9 "$p" 2>/dev/null
     rm -f "$PIDFILE"
   fi
-  pkill -9 -f "nc -L -p $port" 2>/dev/null
+  pkill -9 -f "nc -L .*-p $port" 2>/dev/null
   return 1
 }
 
@@ -293,9 +296,30 @@ vscreen_display() {
 }
 
 stop_all() {
-  : > "$STOP"
   pkill -9 -f 'com.gbos.touch.Main' 2>/dev/null
   rm -f "$TOUCHPORTFILE"
+  stop_agent
+}
+
+# Start the gesture agent on the first usable port from $2 (token $1); sets "started", or fails.
+start_agent() {
+  token=$1; want=$2
+  rm -f "$STOP" "$LOG"
+  echo "$token" > "$TOKFILE"
+  chmod 600 "$TOKFILE"
+  base=$want
+  i=0
+  started=""
+  while [ "$i" -lt 20 ]; do
+    if try_port "$base" "$token"; then started=$base; break; fi
+    base=$((base + 1))
+    i=$((i + 1))
+  done
+  [ -n "$started" ]
+}
+
+stop_agent() {
+  : > "$STOP"
   if [ -f "$PIDFILE" ]; then
     p=$(cat "$PIDFILE" 2>/dev/null)
     [ -n "$p" ] && kill -9 -- "-$p" 2>/dev/null
@@ -303,7 +327,7 @@ stop_all() {
     rm -f "$PIDFILE"
   fi
   p=$(cat "$PORTFILE" 2>/dev/null)
-  [ -n "$p" ] && pkill -9 -f "nc -L -p $p" 2>/dev/null
+  [ -n "$p" ] && pkill -9 -f "nc -L .*-p $p" 2>/dev/null
   pkill -9 -f 'gb-phone-agent.sh _input' 2>/dev/null
   rm -f "$TOKFILE" "$PORTFILE"
   true
@@ -316,18 +340,7 @@ case "${1:-}" in
       echo "usage: $0 start <token> [preferred_port] [allowed_ip]" >&2; exit 2
     fi
     stop_all
-    rm -f "$STOP" "$LOG"
-    echo "$token" > "$TOKFILE"
-    chmod 600 "$TOKFILE"
-    base=$want
-    i=0
-    started=""
-    while [ "$i" -lt 20 ]; do
-      if try_port "$base" "$token"; then started=$base; break; fi
-      base=$((base + 1))
-      i=$((i + 1))
-    done
-    if [ -z "$started" ]; then
+    if ! start_agent "$token" "$want"; then
       echo "FAILED: no free port in $want..$((want + 19))" >&2
       exit 1
     fi
@@ -347,10 +360,21 @@ case "${1:-}" in
     input_loop "$2" "$3"
     ;;
   touch)
-    # Start (or restart) ONLY the live touch injector, leaving the running gesture agent alone.
+    # Start (or restart) ONLY the live touch injector, leaving the running gesture agent alone - except one from
+    # before it was bound to loopback, which is replaced: it takes gestures and the token from the network in clear.
     token=$2; allow_ip=${3:-}
     [ -z "$token" ] && { echo "usage: $0 touch <token> [allowed_ip]" >&2; exit 2; }
     pkill -9 -f 'com.gbos.touch.Main' 2>/dev/null
+    if pgrep -f 'nc -L -p ' >/dev/null 2>&1; then
+      old=$(cat "$PORTFILE" 2>/dev/null)
+      stop_agent
+      pkill -9 -f 'nc -L -p ' 2>/dev/null
+      if start_agent "$token" "${old:-8099}"; then
+        echo "AGENT_PORT=$started AGENT_READY"
+      else
+        echo "gesture agent did not restart" >&2
+      fi
+    fi
     if start_touch 8110 "$token" "$allow_ip"; then
       echo "TOUCH_PORT=$(cat "$TOUCHPORTFILE") TOUCH_READY"
     else
@@ -364,7 +388,7 @@ case "${1:-}" in
   status)
     echo "input pid: $(cat "$PIDFILE" 2>/dev/null || echo none)"
     echo "port: $(cat "$PORTFILE" 2>/dev/null || echo unknown)"
-    ps -A -o PID,ELAPSED,ARGS 2>/dev/null | grep -E 'nc -L -p' | grep -v grep
+    ps -A -o PID,ELAPSED,ARGS 2>/dev/null | grep -E 'nc -L ' | grep -v grep
     echo "-- last gestures --"; tail -5 "$LOG" 2>/dev/null
     ;;
   *)

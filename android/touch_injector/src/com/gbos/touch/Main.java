@@ -29,6 +29,10 @@ import java.util.List;
  * (app_process, no root, the same trick scrcpy uses) and kept running, so a finger dragged or a key
  * pressed on GBOS applies in REAL TIME on the phone.
  *
+ * The network reaches this only over TLS: PhoneFiles' port takes "<token> control" and hands the connection here
+ * (serveControl). The plaintext port below answers loopback only (adb forward, and the GBOS Cast app's "laptop" ask);
+ * keystrokes and the token used to cross the network on it in clear.
+ *
  * Wire format, one line per event, "<token> <verb> [args]":
  *   D <id> <x> <y>                    finger id goes down
  *   M <id> <x> <y>                    finger id moves
@@ -37,9 +41,10 @@ import java.util.List;
  *   K <action> <keyCode> <meta> [rep] inject KeyEvent (action 0=DOWN, 1=UP)
  *   KC                                release every held key (focus lost / disconnect)
  *   ping                              answers "pong v2 key" (capability & RTT probe)
- * Coordinates are phone pixels. Allowed peers: loopback (adb forward), anyone on the same subnet as one of
- * the phone's own addresses (so it follows home/work/any Wi-Fi with no restart; the token is the real
- * credential), and the explicit allowedIp argument if given.
+ *   gesture <verb> [args]             passed to the gesture agent (loopback only); answers "gesture ok|fail"
+ * Coordinates are phone pixels. Network peers must be on the same subnet as one of the phone's own addresses
+ * (checked by PhoneFiles before TLS); the token is the credential. The explicit allowedIp argument, if given, is
+ * only the laptop's address for ShellCast.
  *
  * Safety: if the laptop vanishes or goes quiet with a finger or key down, it is released — a stuck
  * finger or stuck modifier key on a phone is much worse than a dropped gesture/keystroke.
@@ -101,9 +106,11 @@ public class Main {
             System.exit(2);
             return;
         }
+        // The TLS port: the laptop's only way in (control, and the phone's storage for its Files). Started before
+        // TOUCH_READY so the laptop can connect as soon as it reads that.
+        if (!PhoneFiles.start(PhoneFiles.PORT, token))
+            System.out.println("WARN: no TLS port, so the laptop cannot control this phone (re-arm pushes the keystore)");
         System.out.println("TOUCH_READY port=" + port + " uid=" + android.os.Process.myUid());
-        // The phone's storage for the laptop's Files, over TLS (only if the laptop has pushed its keystore).
-        PhoneFiles.start(PhoneFiles.PORT, token);
 
         Thread guard = new Thread(new Runnable() {
             public void run() {
@@ -129,14 +136,41 @@ public class Main {
 
         while (true) {
             final Socket s = srv.accept();
-            String peer = s.getInetAddress().getHostAddress();
-            boolean ok = s.getInetAddress().isLoopbackAddress() || (allowed != null && allowed.equals(peer))
-                    || onLocalSubnet(s.getInetAddress());
-            if (!ok) { System.out.println("refused " + peer); s.close(); continue; }
+            if (!s.getInetAddress().isLoopbackAddress()) {
+                System.out.println("refused plaintext from " + s.getInetAddress().getHostAddress());
+                s.close();
+                continue;
+            }
             // No "client <peer>" / "client gone" lines: every status poll from the laptop is a connection, and those two
             // lines were most of a log that grew to 14k+ lines a day (MEASURED 2026-11-30). Errors are still logged.
             // One client at a time is the contract; a new one replaces the old.
-            new Thread(new Runnable() { public void run() { serve(s, token); } }, "gb-touch-client").start();
+            new Thread(new Runnable() {
+                public void run() {
+                    try { serve(s, s.getInputStream(), token); } catch (java.io.IOException e) { System.out.println("client: " + e); }
+                }
+            }, "gb-touch-client").start();
+        }
+    }
+
+    private static int agentPort() {
+        try (BufferedReader r = new BufferedReader(new java.io.FileReader("/data/local/tmp/gb-agent-input.port"))) {
+            String l = r.readLine();
+            if (l != null && l.trim().matches("[0-9]{2,5}")) return Integer.parseInt(l.trim());
+        } catch (Throwable ignored) {}
+        return -1;
+    }
+
+    /** One line to the gesture agent (phone_agent.sh), which listens on loopback only. */
+    private static boolean toAgent(String line) {
+        int port = agentPort();
+        if (port <= 0) return false;
+        try (Socket a = new Socket()) {
+            a.connect(new java.net.InetSocketAddress("127.0.0.1", port), 1000);
+            a.getOutputStream().write((line + "\n").getBytes("UTF-8"));
+            a.getOutputStream().flush();
+            return true;
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -211,10 +245,12 @@ public class Main {
         return vscreenScale();
     }
 
-    private static void serve(Socket s, String token) {
+    /** The control protocol on one connection: a loopback socket, or a TLS one handed over by PhoneFiles (with the
+     * stream it has been reading from). */
+    static void serve(Socket s, java.io.InputStream raw, String token) {
         try {
             s.setTcpNoDelay(true);
-            BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream()));
+            BufferedReader in = new BufferedReader(new InputStreamReader(raw));
             OutputStream out = s.getOutputStream();
             String line;
             while ((line = in.readLine()) != null) {
@@ -233,7 +269,7 @@ public class Main {
                 ShellCast.updateHost(s.getInetAddress().getHostAddress());
                 String v = p[1];
                 try {
-                    if (v.equals("ping")) { out.write("pong v41 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop\n".getBytes()); out.flush(); }
+                    if (v.equals("ping")) { out.write("pong v42 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol\n".getBytes()); out.flush(); }
                     else if (v.equals("target") && p.length >= 3) {
                         if ("mirror".equals(p[2])) {
                             CONN_TARGET.set(1);
@@ -248,16 +284,20 @@ public class Main {
                         }
                         out.write("ok\n".getBytes()); out.flush();
                     }
+                    else if (v.equals("gesture") && p.length >= 3) {
+                        StringBuilder g = new StringBuilder(p[0]);
+                        for (int i = 2; i < p.length; i++) g.append(' ').append(p[i]);
+                        out.write((toAgent(g.toString()) ? "gesture ok\n" : "gesture fail\n").getBytes("US-ASCII"));
+                        out.flush();
+                    }
                     else if (v.equals("agentport")) {
                         // The gesture agent's current port (it falls back to 8100+ when 8099 is still in TIME_WAIT
                         // after a restart); the laptop relay asks when its connection to the agent is refused.
-                        String ap = "none";
-                        try (java.io.BufferedReader r = new java.io.BufferedReader(
-                                new java.io.FileReader("/data/local/tmp/gb-agent-input.port"))) {
-                            String l = r.readLine();
-                            if (l != null && l.trim().matches("[0-9]{2,5}")) ap = l.trim();
-                        } catch (Throwable ignored) {}
-                        out.write(("agentport " + ap + "\n").getBytes()); out.flush();
+                        // "none" unless something is really listening: the laptop reads this as "the agent is alive".
+                        int ap = agentPort();
+                        out.write(("agentport " + (ap > 0 && toAgent(p[0] + " ping") ? String.valueOf(ap) : "none") + "\n")
+                                .getBytes("US-ASCII"));
+                        out.flush();
                     }
                     else if (v.equals("battery")) { out.write((PhoneExtras.battery() + "\n").getBytes()); out.flush(); }
                     else if (v.equals("dnd")) { out.write((PhoneExtras.dnd(p.length >= 3 ? p[2] : "status") + "\n").getBytes()); out.flush(); }

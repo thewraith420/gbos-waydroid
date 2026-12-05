@@ -243,10 +243,8 @@ final class PhoneBridge {
                 sleep(5000);
                 continue;
             }
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress(host, PORT), 3000);
+            try (Socket s = Link.connect(listener, host, PORT, 3000)) {
                 s.setSoTimeout(10_000);              // the laptop heartbeats every 2 s
-                s.setTcpNoDelay(true);
                 sock = s;
                 OutputStream o = s.getOutputStream();
                 BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));

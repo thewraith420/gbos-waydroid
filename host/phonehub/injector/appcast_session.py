@@ -53,7 +53,6 @@ import os
 import re
 import shutil
 import signal
-import secrets
 import socket
 import subprocess
 import sys
@@ -75,8 +74,6 @@ FGS = f"{PKG}/.multidevicesync.devicelink.dtdi.foreground.ForegroundDiscoverySer
 ACT = f"{PKG}/.multidevicesync.appcast.receiver.AppCastActivity"
 GRID = f"{PKG}/.multidevicesync.appcast.receiver.launcher.RemoteAppsLauncherActivity"
 DEVICE_ID = "b1c2d3e4-0000-4a4a-b4b4-c5c5c5c5c5c5"
-# Must match CaptureService.INPUT_TOKEN in waydroid/gbcast_app.
-APP_INPUT_TOKEN = "gbos-cast-v1"
 
 stop_requested = False
 
@@ -131,7 +128,6 @@ def log(msg):
 
 
 APPS_DIR = Path(os.environ.get("GB_APPS_DIR", str(Path(gbos_env.STATE) / "apps")))
-AGENT_TOKEN_FILE = Path(gbos_env.STATE) / "agent-token"
 APPS_BUNDLE_MAX = 3_000_000      # bytes of embedded JS; ~100 apps at 96 px is ~0.6 MB, this is a runaway guard
 
 
@@ -198,24 +194,18 @@ TOUCH_JAR = Path(os.environ.get("GB_TOUCH_JAR") or APPDIR.parent / "touch" / "gb
 TOUCH_PORT = None          # set by start_phone_input_agent / ensure_touch_injector
 
 
-def _push_touch_files(pixel):
+def _push_touch_files(pixel, token):
     """The live touch injector is a jar run through app_process; ship it with the agent script."""
     if TOUCH_JAR.exists():
         adb(pixel, "push", str(TOUCH_JAR), "/data/local/tmp/gb-touch.jar")
-        phone_rearm.push_files_keystore(pixel)
+        phone_rearm.push_files_keystore(pixel, token)
         return True
     log(f"WARN: {TOUCH_JAR} missing — build it with touch_injector/build.sh (gestures use tap/swipe)")
     return False
 
 
 def _parse_touch_port(out):
-    for line in out.splitlines():
-        if "TOUCH_PORT=" in line and "TOUCH_READY" in line:
-            try:
-                return int(line.split("TOUCH_PORT=")[1].split()[0])
-            except (IndexError, ValueError):
-                return None
-    return None
+    return phone_rearm.parse_touch_port(out)
 
 
 def probe_touch_injector(phone_ip, token):
@@ -227,7 +217,7 @@ def ensure_touch_injector(pixel, phone_ip, token, allow_ip):
     """Find a running injector, or (with adb) start/upgrade one without touching the gesture agent."""
     global TOUCH_PORT
     port, caps = phone_rearm.probe_touch_caps(phone_ip, token) if phone_ip else (None, "")
-    if phone_rearm.touch_outdated(port, caps) and pixel and _push_touch_files(pixel):
+    if phone_rearm.touch_outdated(port, caps) and pixel and _push_touch_files(pixel, token):
         adb(pixel, "push", str(APPDIR / "phone_agent.sh"), "/data/local/tmp/gb-phone-agent.sh")
         r = adb(pixel, "shell", "sh", "/data/local/tmp/gb-phone-agent.sh", "touch", token,
                 allow_ip or "", timeout=60)
@@ -257,7 +247,7 @@ def start_phone_input_agent(pixel, token, want_port):
     global TOUCH_PORT
     adb(pixel, "push", str(APPDIR / "phone_agent.sh"), "/data/local/tmp/gb-phone-agent.sh")
     adb(pixel, "shell", "chmod", "755", "/data/local/tmp/gb-phone-agent.sh")
-    _push_touch_files(pixel)
+    _push_touch_files(pixel, token)
     r = adb(pixel, "shell", "sh", "/data/local/tmp/gb-phone-agent.sh",
             "start", token, str(want_port), host_lan_ip() or "", timeout=90)
     out = (r.stdout or "").strip()
@@ -524,12 +514,8 @@ def main():
                          "-> TCP): no screenrecord, no adb at all in the video path")
     ap.add_argument("--input-agent", action="store_true",
                     help="with --phone-app: gestures go to the shell-uid agent (phone_agent.sh) over "
-                         "plain LAN. NEEDS ADB FOR ~2 s PER PHONE BOOT to start the agent, and nothing "
+                         "the helper's TLS channel. NEEDS ADB FOR ~2 s PER PHONE BOOT to start it, and nothing "
                          "after that — wireless debugging can be switched off.")
-    ap.add_argument("--input-app", action="store_true",
-                    help="with --phone-app: gestures go to the app's own listener "
-                         "(AccessibilityService). Needs GBOS Cast enabled under Settings > "
-                         "Accessibility, which Advanced Protection refuses for a sideloaded app")
     ap.add_argument("--drop-adb", action="store_true",
                     help="with --input-agent: disconnect the Pixel's adb once the agent is running "
                          "(proves the session no longer needs it)")
@@ -604,12 +590,8 @@ def main():
         return p
 
     agent_token, agent_port = None, None
-    if args.input_agent and args.input_app:
-        log("FATAL: --input-agent and --input-app are two different gesture paths; pick one")
-        Path(LOCK).unlink(missing_ok=True)
-        return 1
-    if (args.input_agent or args.input_app) and not args.phone_app:
-        log("FATAL: --input-agent/--input-app need --phone-app (video from the app)")
+    if args.input_agent and not args.phone_app:
+        log("FATAL: --input-agent needs --phone-app (video from the app)")
         Path(LOCK).unlink(missing_ok=True)
         return 1
 
@@ -625,20 +607,17 @@ def main():
             subprocess.run(["pkill", "-f", r"^[^ ]*python[0-9.]* [^ ]*/input_relay\.py"], stderr=subprocess.DEVNULL)
             time.sleep(0.2)
             ilog = open(gbos_env.run_path("appcast_input_relay.log"), "w")
-            # Relays listen on the LAN address when one was found, so the container does not depend
-            # on `adb reverse` at all; the reverse tunnels are still set up as the fallback.
+            # The relays GBOS reads from listen on Waydroid's bridge, which only the container and this PC can reach
+            # (not the LAN address: they are plaintext), so GBOS does not depend on `adb reverse`.
             relay_env = dict(os.environ)
-            if lan_ip:
-                relay_env["GB_RELAY_BIND"] = lan_ip
-                # Only these peers may inject input: this host, the container's two addresses.
-                relay_env["GB_INPUT_ALLOW"] = gbos_env.input_allow()
-                log(f"relays bind {lan_ip}; container may drive them on the LAN (fallback 127.0.0.1)")
+            relay_env["GB_RELAY_BIND"] = gbos_env.BRIDGE_IP
+            # Only these peers may inject input: this host, the container's two addresses.
+            relay_env["GB_INPUT_ALLOW"] = gbos_env.input_allow()
+            log(f"relays bind {gbos_env.BRIDGE_IP} (the container bridge)")
             if args.phone_app:
                 # The app dials us; there is no video bootstrap and nothing to tear down on the
-                # phone. Gestures take one of two routes:
-                #   --input-agent  shell uid over LAN (needs ~2 s of adb once per phone boot)
-                #   --input-app    the app's AccessibilityService (no adb ever; blocked by
-                #                  Advanced Protection on this Pixel)
+                # phone. Gestures (--input-agent) go to the shell-uid helper over TLS (~2 s of adb once per
+                # phone boot to start it).
                 # Nothing here needs the phone's serial: it dials us. host_relay's PIXEL argument
                 # is only used by the screenrecord (pull) mode, which this path never runs.
                 spawn_relay("video relay",
@@ -657,14 +636,7 @@ def main():
                     # The token must outlive a laptop reboot: the phone's agent and touch injector keep running
                     # with the token they were started with. MEASURED 2026-11-03: /tmp was wiped by a reboot, the
                     # session minted a new token, and every gesture was silently ignored by the phone.
-                    token_file = AGENT_TOKEN_FILE
-                    if token_file.exists():
-                        agent_token = token_file.read_text().strip()
-                    else:
-                        agent_token = secrets.token_hex(8)
-                    token_file.parent.mkdir(parents=True, exist_ok=True)
-                    token_file.write_text(agent_token)
-                    os.chmod(token_file, 0o600)             # the token authorises input on the phone
+                    agent_token = gbos_env.agent_token(create=True)
 
                     # Probe if the agent is already alive on the phone across known ports
                     if phone_ip:
@@ -684,10 +656,7 @@ def main():
                         else:
                             log("no Pixel in adb devices: skipping the gesture bootstrap — the "
                                 "app's Re-arm button starts the agent over the LAN")
-                if args.input_app:
-                    token, port = APP_INPUT_TOKEN, args.phone_input_port
-                    desc = f"the app on {phone_ip}:{port} (no adb at all)"
-                elif agent_port:
+                if agent_port:
                     token, port = agent_token, agent_port
                     desc = f"the shell agent on {phone_ip}:{port} (no adb after bootstrap)"
                 else:
@@ -827,11 +796,9 @@ def main():
         log("you can switch Wireless debugging off on the phone now; this session will not notice")
 
     # Tell the injected script where the relays are. FEED_OPTS is evaluated as JS before the
-    # scripts run; the LAN address is tried first and loopback second, inside connectHost().
-    opts = args.opts
-    if lan_ip:
-        lan_opts = '{"videoHost":"%s","inputHost":"%s"}' % (lan_ip, lan_ip)
-        opts = f"Object.assign({lan_opts},{opts})" if opts else lan_opts
+    # scripts run; the bridge address is tried first and loopback second, inside connectHost().
+    bridge_opts = '{"videoHost":"%s","inputHost":"%s"}' % (gbos_env.BRIDGE_IP, gbos_env.BRIDGE_IP)
+    opts = f"Object.assign({bridge_opts},{args.opts})" if args.opts else bridge_opts
 
     rig = Rig(serial, "ambient", args.runtime)
     try:

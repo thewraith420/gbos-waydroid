@@ -23,6 +23,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
 import gbos_env  # noqa: E402
+import gbos_files_tls  # noqa: E402  the TLS control channel to the phone helper
 
 import gi
 gi.require_version("Adw", "1")
@@ -34,7 +35,6 @@ from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gst, Gtk  # noqa: E402
 
 Gst.init(None)
 
-TOUCH_PORT = 8110
 DEFAULT_TOKEN = "gbos-cast-v1"
 OFFSTAGE_DIR = gbos_env.run_path("offstage")
 # Apps whose windows get two-finger scrolls as a finger swipe instead of a mouse wheel; more can be listed, one package
@@ -335,7 +335,7 @@ def read_phone_creds():
     if ip:
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.connect((ip, TOUCH_PORT))
+                s.connect((ip, gbos_files_tls.PHONE_TLS_PORT))
                 host_ip = s.getsockname()[0]
         except OSError:
             pass
@@ -377,9 +377,7 @@ class TouchConn:
         if self._sock is not None:
             return self._sock
         try:
-            s = socket.create_connection((self.phone_ip, TOUCH_PORT), timeout=2.0)
-            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            s.settimeout(2.0)
+            s = gbos_files_tls.control_connect(self.phone_ip, self.token, timeout=2.0)
             if self.target:
                 s.sendall(f"{self.token} target {self.target}\n".encode())
                 buf = b""
@@ -1076,6 +1074,11 @@ class OffstageViewerApp(Adw.Application):
                 break
             if self.phone_ip and addr[0] != self.phone_ip:
                 conn.close()
+                continue
+            try:
+                conn = gbos_files_tls.accept_link(conn, self.token)
+            except OSError as e:
+                print(f"[gb-offstage-viewer] video refused from {addr[0]}: {e}", flush=True)
                 continue
             self.peer_sock = conn
             conn.settimeout(2.0)

@@ -244,13 +244,12 @@ Then:
    host/phonehub/gb-phone-setup.sh --connect IP:PORT --work $W                                          # afterwards
    ```
 
-   `--check` only reports; `--no-accessibility` skips the optional part. A USB cable with USB debugging works too: leave
-   out `--connect`/`--pair`. The installer GUI has the same step ("Set up your phone").
+   `--check` only reports. A USB cable with USB debugging works too: leave out `--connect`/`--pair`. The installer GUI has the same step ("Set up your phone").
 
    It installs the phone app GBOS Cast (built into `W/gbcast_app/build/`, signed with your key), grants
    `WRITE_SECURE_SETTINGS` (for its Re-arm button), `RECORD_AUDIO` and `POST_NOTIFICATIONS`, allows its notification
-   listener, optionally turns on its accessibility service (touch control; Advanced Protection blocks it, and the touch
-   agent below does the same job), opens it, and reads every change back. An existing copy signed with a different key
+   listener, pairs it with this PC (each gets the other's certificate fingerprint; run the script again after
+   reinstalling the app), opens it, and reads every change back. An existing copy signed with a different key
    is kept, not removed. Then press **Re-arm touch forwarding** once in the app, with App Cast running on the PC; it
    starts the touch agent, and is needed again only after the phone reboots. Wireless debugging can be switched off
    afterwards; Re-arm turns it on by itself for a few seconds when it needs it.
@@ -278,6 +277,9 @@ Only for Intel + NVIDIA machines: [gpu/README.md](../gpu/README.md). Run `gpu/gb
   notification bridge, and the new phone helper), then the installer's **Set up your phone** step (or
   `gb-phone-setup.sh`) to update GBOS Cast on the phone, then **Re-arm touch forwarding** in GBOS Cast once so the phone
   runs the new helper.
+* **Updating from v0.4.0-pre or earlier** (before the link was encrypted) needs all of those, in that order, plus a
+  restart of the PC's Phone Hub services (or log out and in): the old and new sides do not talk to each other, and the
+  setup step is what pairs them and replaces the old token.
 * Re-run `try.sh` only for a clean rebuild or a new Googlebook build (it resets Waydroid, see step 3).
 * If you (or an app) ran `waydroid upgrade` or `waydroid init`, Waydroid's container config was rewritten and Android
   will not boot cleanly: run `sudo ./restore-container-tweaks.sh` (non-destructive, it keeps backups), and

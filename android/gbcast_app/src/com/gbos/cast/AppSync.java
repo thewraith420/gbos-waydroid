@@ -204,8 +204,7 @@ final class AppSync {
     }
 
     private static boolean pushTo(Context c, String host, List<Entry> apps) {
-        try (Socket s = new Socket()) {
-            s.connect(new InetSocketAddress(host, PORT), 3000);
+        try (Socket s = Link.connect(c, host, PORT, 3000)) {
             s.setSoTimeout(15000);
             DataOutputStream o = new DataOutputStream(new BufferedOutputStream(s.getOutputStream(), 65536));
             o.write(("GBAPPS1 " + CaptureService.INPUT_TOKEN + "\n").getBytes(StandardCharsets.UTF_8));

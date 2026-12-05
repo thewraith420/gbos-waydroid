@@ -23,6 +23,7 @@ Behaviour (chosen 2026-11-29):
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "lib"))
 import gbos_env  # noqa: E402
+import gbos_files_tls  # noqa: E402  TLS for what the phone sends us
 import gb_phone_extras  # noqa: E402  phone battery + Do Not Disturb sync
 import gb_phone_media  # noqa: E402  phone now-playing as an MPRIS player
 import base64
@@ -98,6 +99,7 @@ class Bridge:
         # screen instead of the notification's own screen (MEASURED 2026-11-29 21:26: cancel 0.84 s ahead of the open).
         self.activated = set()
         self.conn = None          # the phone's socket
+        self.peer = None          # and its address
         self.media = gb_phone_media.PhoneMedia(
             self.bus, self.send, log, playing_file=gbos_env.run_path("gb-phone-media-playing")
         )
@@ -237,18 +239,19 @@ class Bridge:
             log(f"reply {'sent' if ok else 'NOT sent (phone not connected)'}")
 
     def phone_ip(self):
-        """The connected phone's address, or None."""
-        c = self.conn
-        try:
-            return c.getpeername()[0] if c is not None else None
-        except OSError:
-            return None
+        """The connected phone's address, or None. (Not asked of the socket: self.conn is accept_link's local end.)"""
+        return self.peer if self.conn is not None else None
 
     # ---- phone connection
     def serve(self, conn, addr):
         ip = addr[0]
         if not private_peer(ip):
             conn.close()
+            return
+        try:
+            conn = gbos_files_tls.accept_link(conn)
+        except OSError as e:
+            log(f"refused {ip}: {e}")
             return
         conn.settimeout(PHONE_SILENT_S)
         f = conn.makefile("rb")
@@ -264,6 +267,7 @@ class Bridge:
             conn.sendall(b"OK\n")
             with self.lock:
                 old, self.conn = self.conn, conn
+                self.peer = ip
             if old is not None:
                 try:
                     old.close()

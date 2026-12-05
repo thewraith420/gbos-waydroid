@@ -18,6 +18,7 @@
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "lib"))
 import gbos_env  # noqa: E402  shared runtime config: private run dir, container/LAN discovery
+import gbos_files_tls  # noqa: E402  TLS for what the phone pushes to us
 import json, os, re, select, signal, socket, struct, subprocess, sys, threading
 
 argv = [a for a in sys.argv[1:]]
@@ -158,6 +159,7 @@ def serve_apps():
                 # The shared app-list password is public; the sender must also be our proven phone.
                 print(f"app list from {addr[0]} refused: not our phone", flush=True)
                 continue
+            conn = gbos_files_tls.accept_link(conn)
             n, nbytes = _recv_apps(conn)
             print(f"app list from {addr[0]}: {n} apps, {nbytes} icon bytes", flush=True)
         except Exception as e:
@@ -271,6 +273,11 @@ def serve_listen(srv):
                         else:
                             print(f"phone push connected from {paddr}", flush=True)
                         _enable_keepalive(new_phone)
+                        try:
+                            new_phone = gbos_files_tls.accept_link(new_phone, timeout=3.0)
+                        except OSError as e:
+                            print(f"refused a video push from {paddr[0]}: {e}", flush=True)
+                            raise
                         new_phone.setblocking(False)
                         phone = new_phone
                         _set_cast_active(paddr[0])

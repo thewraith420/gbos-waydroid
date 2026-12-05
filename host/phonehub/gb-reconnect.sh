@@ -56,10 +56,10 @@ for serial in $(adb devices 2>/dev/null | awk -v c="$CONT" '$2=="device" && $1!=
     fi
 done
 
-# Check ARP table probe on port 8099
+# Search this network's neighbours for one that proves to be the phone
 if [ -z "$phone_ip" ]; then
     for arp_ip in $(ip -4 neigh show dev "$(gb_lan_iface)" 2>/dev/null | awk -v pfx="$local_sub" '$1 ~ pfx && ($4=="REACHABLE" || $4=="STALE" || $4=="DELAY") && $1 !~ /\.(1|254)$/ {print $1}'); do
-        if python3 -c "import socket; s=socket.create_connection(('$arp_ip', 8099), timeout=0.3); s.close()" 2>/dev/null; then
+        if gb_is_phone "$arp_ip"; then
             phone_ip="$arp_ip"
             break
         fi

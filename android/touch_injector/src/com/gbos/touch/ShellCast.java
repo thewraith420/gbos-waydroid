@@ -962,9 +962,8 @@ final class ShellCast {
                     s = kept;
                 } else {
                     closeQuiet(kept);
-                    s = new Socket();
                     try {
-                        s.connect(new InetSocketAddress(host, VIDEO_PORT), 2000);
+                        s = LinkTls.connect(host, VIDEO_PORT, 2000);
                     } catch (IOException connectErr) {
                         // MEASURED 2026-11-28: moving from home to work Wi-Fi left this loop retrying the home
                         // laptop's address for 40 minutes; nothing told the phone the laptop's new address until
@@ -975,7 +974,6 @@ final class ShellCast {
                     }
                     videoConnectFails = 0;
                     discoverIntervalMs = DISCOVER_MIN_INTERVAL_MS;
-                    s.setTcpNoDelay(true);
                 }
                 videoSock = s;
                 OutputStream out = s.getOutputStream();
@@ -1430,15 +1428,13 @@ final class ShellCast {
             AudioRecord rec = null;
             boolean ok = false;
             try {
-                s = new Socket();
                 try {
-                    s.connect(new InetSocketAddress(host, AUDIO_PORT), 1500);
+                    s = LinkTls.connect(host, AUDIO_PORT, 1500);
                 } catch (IOException connectErr) {
                     audioConnectFails++;
                     throw connectErr;
                 }
                 audioConnectFails = 0;
-                s.setTcpNoDelay(true);
                 s.setSoTimeout(1500);
                 audioSock = s;
 

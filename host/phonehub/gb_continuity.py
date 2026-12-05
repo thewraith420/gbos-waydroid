@@ -14,9 +14,13 @@ import re
 import shlex
 import socket
 import struct
+import sys
 import threading
 import time
 from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import gbos_files_tls  # noqa: E402  the TLS control channel to the phone helper
 
 MSG_ONEWAY_TASK_CONTINUITY = 0x43678884
 
@@ -169,7 +173,6 @@ class _PhoneFgClient:
     def __init__(self, gbos_env):
         self.gbos_env = gbos_env
         self._sock = None
-        self._port = None
         self._ip = None
         self._token = None
         self._has_close = False
@@ -205,45 +208,39 @@ class _PhoneFgClient:
 
     def _connect(self, ip, tok):
         self._close()
-        ports = ([self._port] if self._port else []) + [
-            p for p in range(8110, 8130) if p != self._port
-        ]
-        for port in ports:
-            s = None
-            try:
-                s = socket.create_connection((ip, port), timeout=0.8)
-                s.settimeout(1.5)
-                s.sendall(f"{tok} ping\n".encode())
-                data = b""
-                while b"\n" not in data and len(data) < 2048:
-                    chunk = s.recv(512)
-                    if not chunk:
-                        break
-                    data += chunk
-                reply = data.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
-                if reply.startswith("pong"):
-                    if "fg" not in reply.split():
-                        s.close()
-                        self._no_fg_until = time.monotonic() + 30.0
-                        if not self._warned_no_fg:
-                            print("[gb-continuity] phone gb-touch.jar lacks 'fg' verb; re-arm phone to enable live sync", flush=True)
-                            self._warned_no_fg = True
-                        return False
-                    self._sock = s
-                    self._port = port
-                    self._ip = ip
-                    self._token = tok
-                    self._has_close = "close" in reply.split()
-                    self._warned_no_fg = False
-                    print(f"[gb-continuity] connected to phone fg sensor at {ip}:{port} (close={self._has_close})", flush=True)
-                    return True
-                s.close()
-            except OSError:
-                if s:
-                    try:
-                        s.close()
-                    except OSError:
-                        pass
+        s = None
+        try:
+            s = gbos_files_tls.control_connect(ip, tok, timeout=1.5)
+            s.sendall(f"{tok} ping\n".encode())
+            data = b""
+            while b"\n" not in data and len(data) < 2048:
+                chunk = s.recv(512)
+                if not chunk:
+                    break
+                data += chunk
+            reply = data.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
+            if reply.startswith("pong"):
+                if "fg" not in reply.split():
+                    s.close()
+                    self._no_fg_until = time.monotonic() + 30.0
+                    if not self._warned_no_fg:
+                        print("[gb-continuity] phone gb-touch.jar lacks 'fg' verb; re-arm phone to enable live sync", flush=True)
+                        self._warned_no_fg = True
+                    return False
+                self._sock = s
+                self._ip = ip
+                self._token = tok
+                self._has_close = "close" in reply.split()
+                self._warned_no_fg = False
+                print(f"[gb-continuity] connected to phone fg sensor at {ip} (close={self._has_close})", flush=True)
+                return True
+            s.close()
+        except OSError:
+            if s:
+                try:
+                    s.close()
+                except OSError:
+                    pass
         return False
 
     def poll(self):

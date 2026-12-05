@@ -43,6 +43,8 @@ import javax.net.ssl.SSLServerSocket;
  *   move <src> <dst> <0|1> | copy <src> <dst> <0|1>     last arg: overwrite an existing destination
  *   space                       OK <freeBytes> <totalBytes>
  *   unlock <pin>                OK unlock ok|wrong|failed <why>   (pocket mode's PIN entry: PhoneUnlock)
+ *   control                     OK control, and from then on the connection speaks Main's control protocol (touch,
+ *                               keys, cast commands)
  *
  * The PIN travels only here: the helper's plaintext port refuses "unlock" (FOUND 2026-12-03: the PIN used to cross the
  * network in clear on it).
@@ -128,6 +130,12 @@ final class PhoneFiles {
                 if (p.length < 2 || !constantTimeEq(token, p[0])) {
                     // A wrong token ends the connection: no guessing several per handshake.
                     reply(out, "ERR auth");
+                    return;
+                }
+                if ("control".equals(p[1])) {
+                    s.setSoTimeout(0);                          // a cast window may sit idle for hours
+                    reply(out, "OK control");
+                    Main.serve(s, in, token);                   // returns when the laptop goes away
                     return;
                 }
                 try {

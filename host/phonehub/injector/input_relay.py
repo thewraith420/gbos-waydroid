@@ -6,8 +6,8 @@
 # Two DELIVERY modes:
 #   (default)             `adb -s <pixel> shell input …` — needs the Pixel's adb connected.
 #   --phone-tcp IP PORT TOKEN
-#                         send gestures to phone_agent.sh, which applies them on the phone. Uses
-#                         plain LAN TCP and no adbd, so wireless debugging can be switched off.
+#                         send gestures to the phone (phone_agent.sh applies them), through the helper's TLS control
+#                         channel; no adbd, so wireless debugging can be switched off. PORT is informational.
 #
 #   --phone-touch IP PORT TOKEN
 #                         ALSO stream live finger events ("touch D|M|U <id> <x> <y>", "touch C") to the
@@ -20,6 +20,7 @@
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "lib"))
 import gbos_env  # noqa: E402  shared runtime config: private run dir, container/LAN discovery
+import gbos_files_tls  # noqa: E402  the TLS control channel to the phone helper
 import os, select, socket, subprocess, sys, threading, time
 
 _argv = list(sys.argv[1:])
@@ -38,11 +39,10 @@ if "--phone-touch" in _argv:
 PIXEL = _argv[0] if _argv else ""
 if not PIXEL:
     sys.exit("usage: input_relay.py <PIXEL_SERIAL|lan> [--phone-tcp IP PORT TOKEN] [--phone-touch IP PORT TOKEN]")
-# GB_RELAY_BIND: the container reaches this socket either through `adb reverse` (loopback) or
-# directly on the LAN; the latter is needed because the reverse tunnel has been measured to accept
-# connections and forward zero bytes after a while. GB_INPUT_ALLOW keeps a LAN-bound relay from
-# letting any other host drive the phone.
-HOST = os.environ.get("GB_RELAY_BIND", "0.0.0.0")
+# GB_RELAY_BIND: the container reaches this socket on Waydroid's bridge (the default; `adb reverse` has been measured
+# to accept connections and forward zero bytes after a while). It is plaintext and can drive the phone, so it is never
+# bound to the LAN; GB_INPUT_ALLOW further limits who on the bridge may use it.
+HOST = os.environ.get("GB_RELAY_BIND", gbos_env.BRIDGE_IP)
 ALLOW = [a for a in os.environ.get("GB_INPUT_ALLOW", "").split(",") if a]
 PORT = 8100
 CAST_STATE = os.environ.get("GB_CAST_STATE", gbos_env.run_path("gb-appcast-cast-active"))
@@ -53,76 +53,28 @@ def cast_active():
     return os.path.exists(CAST_STATE)
 
 
-def _alive(s):
-    """False when the peer has closed. A write to such a socket still succeeds, so without this
-    check the first gesture after the agent is restarted (e.g. a Re-arm on the phone) is written
-    into a dead socket and silently lost."""
-    try:
-        r, _, _ = select.select([s], [], [], 0)
-        if not r:
-            return True
-        return s.recv(1, socket.MSG_PEEK) != b""
-    except OSError:
-        return False
-
-
 def phone_send(line):
-    """Forward one already-validated protocol line to the phone agent (token-prefixed).
-    Connects per gesture and closes so nc flushes EOF and the line executes immediately.
-    """
+    """Hand one already-validated protocol line to the phone's gesture agent, through the helper's TLS control
+    channel. Connects per gesture: this is the path for the occasional tap, key or launch, not for live fingers."""
     err = None
-    for attempt in range(8):
-        s = None
+    for _ in range(4):
         try:
-            s = socket.create_connection(PHONE[:2], timeout=2)
-            s.sendall((PHONE[2] + " " + line + "\n").encode())
-            s.close()
-            return
+            with gbos_files_tls.control_connect(PHONE[0], PHONE[2], timeout=2) as s:
+                s.sendall(f"{PHONE[2]} gesture {line}\n".encode())
+                data = b""
+                while b"\n" not in data:
+                    chunk = s.recv(64)
+                    if not chunk:
+                        break
+                    data += chunk
+            if data.strip() == b"gesture ok":
+                return
+            err = "the gesture agent is not running (re-arm on the phone)"
         except OSError as e:
             err = e
-            if s:
-                try:
-                    s.close()
-                except Exception:
-                    pass
-            time.sleep(0.1)
-    # Refused every time: the agent may have restarted on another port (8099 lingers in TIME_WAIT after a restart,
-    # so it falls back to 8100+). Ask the touch helper where it is now and retry there once.
-    if isinstance(err, ConnectionRefusedError) and _rediscover_agent():
-        try:
-            with socket.create_connection(PHONE[:2], timeout=2) as s:
-                s.sendall((PHONE[2] + " " + line + "\n").encode())
-            return
-        except OSError as e:
-            err = e
+        time.sleep(0.15)
     print("phone input err:", err, flush=True)
 
-
-def _rediscover_agent():
-    """Point PHONE at the gesture agent's current port, as reported by the touch helper ("agentport")."""
-    global PHONE
-    if TOUCH is None:
-        return False
-    try:
-        with socket.create_connection(TOUCH[:2], timeout=1.5) as s:
-            s.settimeout(1.5)
-            s.sendall(f"{TOUCH[2]} agentport\n".encode())
-            data = b""
-            while b"\n" not in data:
-                chunk = s.recv(64)
-                if not chunk:
-                    break
-                data += chunk
-        parts = data.decode("utf-8", "replace").split()
-        if len(parts) >= 2 and parts[0] == "agentport" and parts[1].isdigit():
-            port = int(parts[1])
-            if port != PHONE[1]:
-                print(f"gesture agent moved: port {PHONE[1]} -> {port}", flush=True)
-                PHONE = (PHONE[0], port, PHONE[2])
-                return True
-    except OSError:
-        pass
-    return False
 
 _tlock = threading.Lock()
 _tsock = None
@@ -189,18 +141,7 @@ def _enable_keepalive(sock):
 
 def _drain_tsock_locked():
     """Discard unread replies (e.g. 'cast size' status lines) so Recv-Q never fills and stalls gb-touch.jar."""
-    if _tsock is None:
-        return
-    try:
-        while True:
-            r, _, _ = select.select([_tsock], [], [], 0)
-            if not r:
-                return
-            chunk = _tsock.recv(4096)
-            if not chunk:
-                _close_tsock_locked()
-                return
-    except OSError:
+    if _tsock is not None and not gbos_files_tls.drain(_tsock):
         _close_tsock_locked()
 
 
@@ -211,14 +152,13 @@ def _ensure_touch_locked():
         return False
     # Skip per-event select() + MSG_PEEK while actively streaming (< 1 s since last ok write).
     if _tsock is not None:
-        if (time.monotonic() - _tlast_ok) < 1.0 or _alive(_tsock):
+        if (time.monotonic() - _tlast_ok) < 1.0 or gbos_files_tls.drain(_tsock):
             return True
         _close_tsock_locked()
     for _ in range(2):
         try:
-            _tsock = socket.create_connection(TOUCH[:2], timeout=1.0)
+            _tsock = gbos_files_tls.control_connect(TOUCH[0], TOUCH[2], timeout=1.0)
             _enable_keepalive(_tsock)
-            _tsock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             _tsock.settimeout(0.4)
             _tsock.sendall((TOUCH[2] + " ping\n").encode())
             reply = b""
@@ -303,8 +243,7 @@ def vscreen_mode():
     if TOUCH is None:
         return None
     try:
-        with socket.create_connection(TOUCH[:2], timeout=1.5) as s:
-            s.settimeout(1.5)
+        with gbos_files_tls.control_connect(TOUCH[0], TOUCH[2], timeout=1.5) as s:
             s.sendall(f"{TOUCH[2]} cast status\n".encode())
             data = b""
             while b"\n" not in data:
@@ -539,7 +478,7 @@ def handle(line):
 
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind((HOST, PORT)); srv.listen(1)
+gbos_env.bind_when_ready(srv, (HOST, PORT), "input_relay"); srv.listen(1)
 threading.Thread(target=_cast_watcher, daemon=True, name="gb-cast-watch").start()
 print(f"input_relay listening {HOST}:{PORT} -> "
       f"{'phone agent ' + str(PHONE[:2]) if PHONE else 'Pixel ' + PIXEL}"

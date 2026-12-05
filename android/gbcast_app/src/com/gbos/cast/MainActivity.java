@@ -269,24 +269,8 @@ public class MainActivity extends Activity {
         rearmLp.topMargin = dp(12);
         rearm.setLayoutParams(rearmLp);
 
-        Button enableInput = new Button(this);
-        enableInput.setText("Accessibility settings (blocked by Advanced Protection)");
-        enableInput.setTextSize(13);
-        enableInput.setTextColor(getColor(R.color.m3_on_surface_variant));
-        enableInput.setBackground(getDrawable(R.drawable.btn_outlined));
-        enableInput.setStateListAnimator(null);
-        enableInput.setMinHeight(dp(48));
-        enableInput.setPadding(dp(16), dp(10), dp(16), dp(10));
-        enableInput.setOnClickListener(v ->
-                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-        LinearLayout.LayoutParams enableLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        enableLp.topMargin = dp(8);
-        enableInput.setLayoutParams(enableLp);
-
         touchCard.addView(inputStatus);
         touchCard.addView(rearm);
-        touchCard.addView(enableInput);
 
         // Preferences Card
         LinearLayout prefCard = createCard();
@@ -516,19 +500,19 @@ public class MainActivity extends Activity {
     /** askRearm on the saved laptop; if it doesn't answer, find the laptop on this network once and ask there. */
     static String askLaptop(Context c, String msg, int timeoutMs) {
         String host = CaptureService.host(c);
-        String rep = askRearm(host, msg, timeoutMs);
+        String rep = askRearm(c, host, msg, timeoutMs);
         if (rep.startsWith("ERR") && !rep.equals("ERR no-reply")) {
             String moved = Discovery.relocate(c, host);
-            if (moved != null) rep = askRearm(moved, msg, timeoutMs);
+            if (moved != null) rep = askRearm(c, moved, msg, timeoutMs);
         }
         return rep;
     }
 
-    static String askRearm(String host, String msg, int timeoutMs) {
+    static String askRearm(Context c, String host, String msg, int timeoutMs) {
         if (host == null || host.isEmpty()) return "ERR no-host";
-        Socket s = new Socket();
+        Socket s = null;
         try {
-            s.connect(new InetSocketAddress(host, REARM_PORT), 3000);
+            s = Link.connect(c, host, REARM_PORT, 3000);
             s.setSoTimeout(timeoutMs);
             s.getOutputStream().write((msg + "\n").getBytes("UTF-8"));
             BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream()));
@@ -537,15 +521,14 @@ public class MainActivity extends Activity {
         } catch (IOException e) {
             return "ERR " + e.getMessage();
         } finally {
-            try { s.close(); } catch (IOException ignored) { }
+            try { if (s != null) s.close(); } catch (IOException ignored) { }
         }
     }
 
     /** One line request/response with the laptop's re-arm server. */
     private String ask(String host, String msg) throws IOException {
-        Socket s = new Socket();
+        Socket s = Link.connect(this, host, REARM_PORT, 5000);
         try {
-            s.connect(new InetSocketAddress(host, REARM_PORT), 5000);
             // Room for a port scan plus pushing and starting the agent on the far side.
             s.setSoTimeout(90000);
             s.getOutputStream().write((msg + "\n").getBytes("UTF-8"));
@@ -601,24 +584,13 @@ public class MainActivity extends Activity {
                 }
                 if (p != null) {
                     inputStatus.setText("Touch forwarding: ACTIVE (armed on port " + p + ")");
-                } else if (inputEnabled()) {
-                    inputStatus.setText("Touch forwarding: ON via accessibility.");
+                } else if (!Link.paired(MainActivity.this)) {
+                    inputStatus.setText("Not paired with a PC yet: run phone setup on the PC.");
                 } else {
                     inputStatus.setText("Touch forwarding: idle. Tap Re-arm after a reboot.");
                 }
             });
         }).start();
-    }
-
-    private boolean inputEnabled() {
-        String enabled = Settings.Secure.getString(getContentResolver(),
-                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-        if (enabled == null) return false;
-        String me = getPackageName() + "/" + CastAccessibilityService.class.getName();
-        for (String part : enabled.split(":")) {
-            if (part.equalsIgnoreCase(me)) return true;
-        }
-        return false;
     }
 
     private void finishShellCastStart() {
@@ -663,11 +635,11 @@ public class MainActivity extends Activity {
                 });
             }
 
-            String castRep = askRearm(targetHost, "CAST_START", 4000);
+            String castRep = askRearm(MainActivity.this, targetHost, "CAST_START", 4000);
             if (castRep.startsWith("ERR") && autoStarted) {
                 for (int i = 0; i < 2 && castRep.startsWith("ERR"); i++) {
                     try { Thread.sleep(2000); } catch (InterruptedException ignored) { break; }
-                    castRep = askRearm(targetHost, "CAST_START", 4000);
+                    castRep = askRearm(MainActivity.this, targetHost, "CAST_START", 4000);
                 }
             }
             if (castRep.startsWith("SHELL_CAST")) {
@@ -687,9 +659,9 @@ public class MainActivity extends Activity {
                         weEnabled = true;
                         Thread.sleep(1500);
                     }
-                    String rearmRep = askRearm(targetHost, "REARM", 90000);
+                    String rearmRep = askRearm(MainActivity.this, targetHost, "REARM", 90000);
                     if (rearmRep.startsWith("OK") || rearmRep.startsWith("ALREADY_ARMED")) {
-                        String retryCast = askRearm(targetHost, "CAST_START", 4000);
+                        String retryCast = askRearm(MainActivity.this, targetHost, "CAST_START", 4000);
                         if (retryCast.startsWith("SHELL_CAST")) {
                             runOnUiThread(this::finishShellCastStart);
                             return;
@@ -754,17 +726,12 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Cheap reachability probe of the configured host: does the relay port accept a connection? */
+    /** Reachability probe of the configured host: is our PC there, accepting video? */
     private boolean hostAnswers(String host, int port) {
         if (host == null || host.isEmpty()) return false;
         try {
-            Socket s = new Socket();
-            try {
-                s.connect(new InetSocketAddress(host, port), 700);
-                return true;
-            } finally {
-                s.close();
-            }
+            Link.connect(this, host, port, 700).close();
+            return true;
         } catch (IOException e) {
             return false;
         }

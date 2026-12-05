@@ -63,16 +63,16 @@ journalctl --user -u gb-hub-link -u gb-appcast -f     # the services' own logs
 
 | Port | Where | Purpose |
 |---|---|---|
-| 8098 | host, LAN | video pushed by the phone app |
-| 8099 / 8100 | host, LAN | video / input relays towards the container |
-| 8101 | host, LAN | cast audio from the phone |
-| 8091 | host, LAN | "re-arm" server the phone app's button talks to |
-| 8093 | host, LAN | phone notifications (`gb-phone-bridge`) |
-| 8094 | host, LAN | the phone's app list |
-| 8096/udp | host, LAN | discovery |
-| a free port per window | host, LAN | video for a phone window; only the phone's address is accepted |
-| 8110 | phone | the phone helper's control channel (touch, keys, commands) |
-| 8140 | phone | phone files and PIN unlock, over TLS |
+| 8098 | host, LAN, TLS | video pushed by the phone |
+| 8101 | host, LAN, TLS | cast audio from the phone |
+| 8091 | host, LAN, TLS | "re-arm" server the phone app's button talks to |
+| 8093 | host, LAN, TLS | phone notifications (`gb-phone-bridge`) |
+| 8094 | host, LAN, TLS | the phone's app list |
+| a free port per window | host, LAN, TLS | video for a phone window |
+| 8096/udp | host, LAN | discovery (signed replies) |
+| 8099 / 8100 | Waydroid bridge only | video / input relays towards the container |
+| 8140 | phone, TLS | the phone helper's control channel (touch, keys, commands), phone files, PIN unlock |
+| 8110 and the gesture agent (8099+) | phone, loopback only | reached only from the phone itself |
 | 8141 | host, loopback only | the local WebDAV share that GNOME Files opens |
 | 8092 | Waydroid bridge and loopback | widget + GNOME extension link daemon |
 | 8095 | Waydroid bridge only | Android 17 Task Continuity (`gb_continuity.py`) |
@@ -81,14 +81,18 @@ journalctl --user -u gb-hub-link -u gb-appcast -f     # the services' own logs
 
 This is built for a home or office LAN, not for a hostile one.
 
+* **Everything between the PC and the phone is TLS 1.3 with pinned certificates**, set up over adb when the phone is
+  paired (`gb-phone-setup.sh`, and again with each re-arm). There is no plaintext fallback.
+  * PC to phone: the PC accepts only the phone's certificate, then sends the per-install token inside TLS.
+  * Phone to PC: the phone accepts only the PC's certificate, then proves itself with a secret derived from the token.
+    The GBOS Cast app holds that secret, not the token, so it cannot drive the helper.
+  * The greetings inside some channels still contain a fixed word from the source (`gbos-cast-v1`). Nothing relies on
+    it.
+* What remains in clear on the network: discovery (the phone asking where the PC is; replies are signed with the
+  token), and the ordinary metadata of who talks to whom, when and how much.
 * With the `firewall` part the fixed phone-link ports are open only on networks you trusted. You are asked once per
   network (`gb-network-trust`); the list is a plain file owned by your user, so no `sudo` is needed to change it.
-* The PC verifies the phone with a pinned TLS certificate (made on first use, pushed to the phone over adb) before it
-  trusts a new address for it or accepts its sound, notification and app-list connections. The phone accepts a
-  discovery reply only if it is signed with the per-install token.
-* Phone files and PIN unlock go over TLS. **Touch and keyboard input, video, sound and notifications are not encrypted
-  yet**, and the control channel on 8110 carries the token in the clear: someone who can read the network's traffic can
-  see typed text and take over the link. Some older channels also still use a password fixed in the source.
+* The keys and token live in `~/.cache/gbos/` (mode 0600/0700). Anyone who can read your files can use the link.
 * The input relay (the one that can drive your phone) only accepts connections from this PC and the container,
   and the phone agent additionally checks a random per-install token.
 * `gb-link-daemon` is unauthenticated and listens on the Waydroid bridge, so **any app inside GBOS** can ask it to

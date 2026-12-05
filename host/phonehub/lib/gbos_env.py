@@ -195,6 +195,23 @@ def _read_trimmed(path):
         return ""
 
 
+def agent_token(create=False, renew_old=False):
+    """The phone link's token, "" if there is none. create: make one if missing. renew_old: also replace one from
+    before the link was encrypted (16 hex digits; it crossed the network in clear), which means pairing the phone
+    again, so only the pairing step asks for it."""
+    path = os.path.join(STATE, "agent-token")
+    token = _read_trimmed(path)
+    if (create and not token) or (renew_old and len(token) < 32):
+        import secrets
+        token = secrets.token_hex(16)
+        os.makedirs(STATE, exist_ok=True)
+        fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(token + "\n")
+        os.replace(path + ".tmp", path)
+    return token
+
+
 def verify_phone_helper(ip, timeout=2.0):
     """True only if ip is our phone helper, proven over its TLS port with the pinned certificate (gbos_files_tls).
     Never sends the token in clear: the older check sent "<token> ping" to the address it was checking, so anything on

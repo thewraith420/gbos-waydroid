@@ -146,9 +146,7 @@ final class AudioStreamer {
             }
             if (out == null) {
                 try {
-                    s = new Socket();
-                    s.connect(new InetSocketAddress(CaptureService.host(ctx), PORT), 1500);
-                    s.setTcpNoDelay(true);
+                    s = Link.connect(ctx, CaptureService.host(ctx), PORT, 1500);
                     out = s.getOutputStream();
                     out.write(("GBAUD1 " + CaptureService.INPUT_TOKEN + " " + RATE + " " + CHANNELS + "\n")
                             .getBytes("US-ASCII"));

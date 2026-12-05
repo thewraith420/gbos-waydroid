@@ -376,9 +376,7 @@ final class OffstageStream {
                     if (kept != null && !kept.isClosed()) {
                         s = kept;
                     } else {
-                        s = new Socket();
-                        s.connect(new InetSocketAddress(targetHost, targetPort), 3000);
-                        s.setTcpNoDelay(true);
+                        s = LinkTls.connect(targetHost, targetPort, 3000);
                     }
                     activeSock = s;
                     OutputStream out = s.getOutputStream();

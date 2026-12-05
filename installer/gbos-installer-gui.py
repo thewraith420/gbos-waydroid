@@ -55,7 +55,7 @@ STATUS_ICON = {"ok": ("object-select-symbolic", "success"), "warn": ("dialog-war
 
 DEFAULTS = {"downloads": str(HOME / "gbos" / "dl"), "work": str(HOME / "gbos" / "work"),
             "backups": str(HOME / "gbos" / "backups"), "source": "prebuilt", "phone_hub": True, "bluetooth": False,
-            "multi_windows": False, "phone_accessibility": False, "gnome_extension": True, "firewall": True, "phone_addr": "", "addons": str(HOME / "gbos" / "addons"),
+            "multi_windows": False, "gnome_extension": True, "firewall": True, "phone_addr": "", "addons": str(HOME / "gbos" / "addons"),
             "kernel_tree": "", "done": {}}
 
 
@@ -958,8 +958,7 @@ class Window(Adw.ApplicationWindow):
                  "sound, notifications), allows its notification access so a phone notification tapped on GBOS opens on "
                  "the phone, and opens it. Picture, sound and touch all go through the app's agent, which you start "
                  "with <b>Re-arm</b> in the next step; it needs no screen-recording prompt and shows no red recording "
-                 "pill. Its accessibility service is an older route to the same thing and stays off unless you switch "
-                 "it on below. Every "
+                 "pill. It also pairs the app with this PC, so that everything between them is encrypted. Every "
                  "change is read back. Nothing else on the phone is touched; uninstalling GBOS Cast undoes all of it. "
                  "<b>Check phone</b> only reports.",
                  "Set up phone")
@@ -972,10 +971,6 @@ class Window(Adw.ApplicationWindow):
         pair_code = Adw.EntryRow(title="First time only: 6-digit pairing code")
         g.add(pair_addr)
         g.add(pair_code)
-        g.add(switch_row(self, "Also turn on touch control through accessibility",
-                         "Not needed: the app's agent already handles touch. Only for phones where the agent cannot "
-                         "start. Android's Advanced Protection blocks it for apps from outside the Play Store",
-                         "phone_accessibility"))
         p.options.append(g)
         tool = REPO / "host" / "phonehub" / "gb-phone-setup.sh"
 
@@ -989,8 +984,6 @@ class Window(Adw.ApplicationWindow):
             if check:
                 return a + ["--check"]
             a += ["--work", self.W]
-            if not self.cfg["phone_accessibility"]:
-                a.append("--no-accessibility")
             return a
         chk = Gtk.Button(label="Check phone")
         chk.add_css_class("pill")

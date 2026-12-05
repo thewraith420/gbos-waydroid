@@ -128,7 +128,7 @@ phone_nearby() {
     # Never this laptop or GBOS itself (see gbos_env.not_the_phone): those always answer.
     case "$ip" in "${GB_BRIDGE_IP%.*}".*) continue ;; esac
     ip -4 -o addr show 2>/dev/null | grep -qF " $ip/" && continue
-    if timeout 2 bash -c "exec 3<>/dev/tcp/$ip/8110" 2>/dev/null || ping -c 1 -W 2 "$ip" >/dev/null 2>&1; then
+    if timeout 2 bash -c "exec 3<>/dev/tcp/$ip/8140" 2>/dev/null || ping -c 1 -W 2 "$ip" >/dev/null 2>&1; then
       [ "$ip" = "$saved" ] || { echo "$ip" > "$saved_f.tmp" && mv -f "$saved_f.tmp" "$saved_f"; } 2>/dev/null
       return 0
     fi
