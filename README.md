@@ -2,9 +2,9 @@
 
 **Googlebook OS and your Android phone, on your Linux desktop.**
 
-<img alt="Two phone windows on a Linux desktop: a recipe app in a wide window and the phone's home screen in a tall one" src="assets/readme/hero.png" width="100%">
+<img alt="Screenshot: a GNOME desktop with two phone apps in their own windows, the Phone Mirror window and the Phone Hub top-bar menu open" src="assets/readme/shot-hero.jpg" width="100%">
 
-<sub>Rendered from the real window code with made-up phone content.</sub>
+<sub>Screenshot: two phone apps in their own windows, Phone Mirror and the top-bar menu. Message details are covered.</sub>
 
 GBOS is two things that work together:
 
@@ -26,27 +26,6 @@ GBOS is two things that work together:
 [Not finished](#not-finished)
 
 ## Your phone, in Linux windows
-
-<table>
-<tr>
-<td width="29%" valign="top">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/window-mirror-dark.png">
-  <img alt="The Phone Mirror window with Back, Home and Recent apps buttons" src="assets/readme/window-mirror-light.png">
-</picture>
-</td>
-<td width="71%" valign="top">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/window-app-dark.png">
-  <img alt="A phone app in its own wide window with Back, Quit app and window size buttons" src="assets/readme/window-app-light.png">
-</picture>
-</td>
-</tr>
-<tr>
-<td valign="top"><b>Mirror</b>: the phone itself, in a window.</td>
-<td valign="top"><b>App windows</b>: one app each, laid out for the window.</td>
-</tr>
-</table>
 
 * **Mirror** shows the phone's own screen, with Back, Home and Recent apps in the title bar. Closing the window sends
   the phone to its home screen; whatever was running keeps running.
@@ -90,6 +69,17 @@ GBOS is two things that work together:
 
 <br clear="all">
 
+<table>
+<tr>
+<td valign="top" width="57%"><img alt="Screenshot: a Continue Health icon in the desktop's top panel" src="assets/readme/shot-continue-on.jpg" width="500"></td>
+<td valign="top" width="43%"><img alt="Screenshot: the phone's Quick Settings with the GBOS Cast tile showing Casting" src="assets/readme/shot-tile.jpg" width="380"></td>
+</tr>
+<tr>
+<td valign="top"><b>Continue On</b>: the app open on the phone, one click away.</td>
+<td valign="top"><b>The Quick Settings tile</b> on the phone, seen in Mirror.</td>
+</tr>
+</table>
+
 ## The whole Googlebook desktop
 
 <img alt="Screenshot: the Googlebook desktop with the Phone Hub widget, the list of phone apps open from the taskbar, and the phone's calculator running in its own window" src="assets/readme/shot-gbos-desktop.jpg" width="100%">
@@ -105,6 +95,10 @@ GBOS is two things that work together:
   place on your LAN, and the Linux Terminal VM.
 * Google's own **Phone Hub / Cross-Device** link: notification and Do Not Disturb sync, phone files, "Continue On" in the
   Googlebook taskbar, and a **Phone Hub widget** that shows the link and reconnects it.
+
+<img alt="Screenshot: the GNOME app grid with Android apps from GBOS, marked with a blue badge, beside Linux apps" src="assets/readme/shot-app-grid.jpg" width="100%">
+
+<sub>Screenshot of multi-window mode: GBOS apps (blue badge) in the GNOME app grid beside Linux apps.</sub>
 
 | Works with GBOS shut down | Needs GBOS running |
 |---|---|
@@ -240,4 +234,4 @@ sha256).
 | [`host/`](host) | services on the PC, the phone windows and the GNOME extension |
 | [`android/`](android) | sources of the Android apps and the phone helper |
 | [`native/`](native), [`kernel/`](kernel/README.md), [`gpu/`](gpu/README.md) | native helpers, optional kernel add-ons, optional hybrid-GPU mode |
-| [`tools/`](tools) | `scrub.sh` (run before any commit), release and README rendering scripts |
+| [`tools/`](tools) | `scrub.sh` (run before any commit) and the release script |
