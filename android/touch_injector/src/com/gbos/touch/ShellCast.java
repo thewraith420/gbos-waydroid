@@ -166,6 +166,8 @@ final class ShellCast {
                 hostChanged = true;
             }
             enabled = true;
+            videoConnectFails = 0;
+            discoverIntervalMs = DISCOVER_MIN_INTERVAL_MS;
             if (hostChanged) {
                 closeQuiet(videoSock);
                 closeQuiet(audioSock);
@@ -831,14 +833,22 @@ final class ShellCast {
             return;
         }
         synchronized (LIFECYCLE_LOCK) {
-            if (explicitStop) return;
-            if (!enabled && hostIp == null) {
-                start(peerIp);
-            } else if (enabled && !peerIp.equals(hostIp)) {
-                hostIp = peerIp;
-                closeQuiet(videoSock);
-                closeQuiet(audioSock);
-            }
+            if (!explicitStop && !enabled && hostIp == null) start(peerIp);
+            else adoptHost(peerIp);
+        }
+    }
+
+    /**
+     * Remember where the laptop is now, casting or not (a running cast reconnects there). Ignoring this while the cast
+     * was stopped left the old network's address in place for good, and the app asks this helper where the laptop is.
+     */
+    private static void adoptHost(String ip) {
+        synchronized (LIFECYCLE_LOCK) {
+            if (ip.equals(hostIp)) return;
+            hostIp = ip;
+            videoConnectFails = 0;
+            closeQuiet(videoSock);
+            closeQuiet(audioSock);
         }
     }
 
@@ -1188,6 +1198,13 @@ final class ShellCast {
     /** Ask the network for the laptop (same probe as the app's Find button) and switch to it if it moved. */
     private static void rediscoverHost(String oldHost) {
         long now = System.currentTimeMillis();
+        // A different Wi-Fi network is news: look now, however far the searches had backed off.
+        String net = wifiAddresses();
+        if (!net.equals(lastWifi)) {
+            lastWifi = net;
+            lastDiscoverMs = 0;
+            discoverIntervalMs = DISCOVER_MIN_INTERVAL_MS;
+        }
         if (now - lastDiscoverMs < discoverIntervalMs) return;
         lastDiscoverMs = now;
         String found = discoverHost();
@@ -1209,21 +1226,45 @@ final class ShellCast {
         }
     }
 
-    private static volatile String lastFound;
-    private static volatile long lastFoundMs;
+    private static volatile String lastWifi = "";
+
+    /** This phone's Wi-Fi IPv4 addresses, as one string to compare. */
+    private static String wifiAddresses() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            for (NetworkInterface nif : java.util.Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!nif.isUp() || !nif.getName().startsWith("wlan")) continue;
+                for (InterfaceAddress ia : nif.getInterfaceAddresses())
+                    if (ia.getAddress() instanceof Inet4Address) sb.append(ia.getAddress().getHostAddress()).append(' ');
+            }
+        } catch (Throwable ignored) {}
+        return sb.toString();
+    }
+
+    private static final Object FIND_LOCK = new Object();
+    private static String lastFound;
+    private static long lastFoundMs;
+    private static String lastFoundWifi = "";
 
     /**
-     * The laptop's address as far as this helper can vouch for it: the current cast target (set only by token-carrying
-     * connections or signed discovery), else a fresh signed discovery, kept 15 s so a burst of asks probes once. Null
-     * if neither knows.
+     * The laptop's address as far as this helper can vouch for it. While a cast stream is up, that is where it goes.
+     * Otherwise look first (signed discovery, kept 15 s so a burst of asks probes once), because the address held may be
+     * from another network; with no reply, the last one a token-carrying connection or earlier discovery gave. Null if
+     * neither knows.
+     * MEASURED 2026-12-04: back from work, the held work address was handed to the app for minutes.
      */
     static String trustedLaptop() {
         String h = hostIp;
-        if (h != null) return h;
-        synchronized (ShellCast.class) {
-            if (System.currentTimeMillis() - lastFoundMs < 15_000L) return lastFound;
-            lastFound = discoverHost();
-            lastFoundMs = System.currentTimeMillis();
+        if (h != null && (videoActive || audioLinked)) return h;
+        synchronized (FIND_LOCK) {
+            String net = wifiAddresses();
+            if (System.currentTimeMillis() - lastFoundMs >= 15_000L || !net.equals(lastFoundWifi)) {
+                lastFound = discoverHost();
+                lastFoundMs = System.currentTimeMillis();
+                lastFoundWifi = net;
+            }
+            if (lastFound == null) return hostIp;
+            adoptHost(lastFound);
             return lastFound;
         }
     }

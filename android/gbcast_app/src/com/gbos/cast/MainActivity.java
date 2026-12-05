@@ -169,8 +169,8 @@ public class MainActivity extends Activity {
             CastTileService.refreshTiles(this);
             status.setText("Stopping \u2026");
             new Thread(() -> {
-                askLaptop(MainActivity.this, "CAST_STOP", 3000);
-                runOnUiThread(() -> status.setText("Stopped."));
+                final boolean stopped = CastControl.stop(MainActivity.this);
+                runOnUiThread(() -> status.setText(stopped ? "Stopped." : "Could not stop the cast. Try again."));
             }).start();
         });
         LinearLayout.LayoutParams stopLp = new LinearLayout.LayoutParams(
@@ -473,8 +473,8 @@ public class MainActivity extends Activity {
      * every change and after every cast start: the agent starts with privacy on, so a saved "off" must be re-sent.
      */
     static void pushPrivacy(Context c) {
-        final String msg = privacyPref(c) ? "CAST_PRIVACY_ON" : "CAST_PRIVACY_OFF";
-        new Thread(() -> askLaptop(c, msg, 3000)).start();
+        boolean on = privacyPref(c);
+        pushSetting(c, "cast privacy " + (on ? "on" : "off"), on ? "CAST_PRIVACY_ON" : "CAST_PRIVACY_OFF");
     }
 
     static boolean audioToLaptopPref(Context c) {
@@ -492,8 +492,15 @@ public class MainActivity extends Activity {
     }
 
     static void pushAudioRoute(Context c) {
-        final String msg = audioToLaptopPref(c) ? "CAST_AUDIO_LAPTOP" : "CAST_AUDIO_PHONE";
-        new Thread(() -> askLaptop(c, msg, 3000)).start();
+        boolean laptop = audioToLaptopPref(c);
+        pushSetting(c, "cast audio " + (laptop ? "laptop" : "phone"), laptop ? "CAST_AUDIO_LAPTOP" : "CAST_AUDIO_PHONE");
+    }
+
+    /** A cast setting: straight to the helper, or through the laptop if the helper does not answer. */
+    private static void pushSetting(Context c, String local, String viaLaptop) {
+        new Thread(() -> {
+            if (CastControl.helper(c, local) == null) askLaptop(c, viaLaptop, 3000);
+        }).start();
     }
 
     /** One line request/response with the laptop's re-arm server (with explicit timeout). */
@@ -552,6 +559,11 @@ public class MainActivity extends Activity {
         }
         new Thread(() -> {
             String castRep = askLaptop(MainActivity.this, "CAST_STATUS", 2000);
+            final boolean laptopSilent = castRep.startsWith("ERR");
+            if (laptopSilent) {
+                String local = CastControl.helper(MainActivity.this, "cast status");
+                if (local != null) castRep = "SHELL_CAST " + local;
+            }
             final String nowHost = CaptureService.host(MainActivity.this);
             boolean shellOn = castRep.startsWith("SHELL_CAST") && castRep.contains("enabled=true");
             CastTileService.SHELL_ACTIVE = shellOn;
@@ -575,7 +587,9 @@ public class MainActivity extends Activity {
                 if (hostBox != null && !nowHost.isEmpty() && !nowHost.equals(hostBox.getText().toString().trim()))
                     hostBox.setText(nowHost);       // found again on this network
                 if (!autoStarted && !CaptureService.ACTIVE) {
-                    if (shellOn) {
+                    if (shellOn && laptopSilent) {
+                        status.setText("Casting is on, waiting for the laptop to answer.");
+                    } else if (shellOn) {
                         status.setText("Casting via Shell agent (no red pill).\n"
                                 + "Audio routes automatically while a cast window is open.");
                     } else {
@@ -647,36 +661,11 @@ public class MainActivity extends Activity {
                 return;
             }
 
-            if ("NO_SHELL_CAST".equals(castRep)
-                    && checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS)
-                            == PackageManager.PERMISSION_GRANTED) {
-                boolean weEnabled = false;
-                try {
-                    boolean alreadyOn = Settings.Global.getInt(
-                            getContentResolver(), "adb_wifi_enabled", 0) == 1;
-                    if (!alreadyOn) {
-                        Settings.Global.putInt(getContentResolver(), "adb_wifi_enabled", 1);
-                        weEnabled = true;
-                        Thread.sleep(1500);
-                    }
-                    String rearmRep = askRearm(MainActivity.this, targetHost, "REARM", 90000);
-                    if (rearmRep.startsWith("OK") || rearmRep.startsWith("ALREADY_ARMED")) {
-                        String retryCast = askRearm(MainActivity.this, targetHost, "CAST_START", 4000);
-                        if (retryCast.startsWith("SHELL_CAST")) {
-                            runOnUiThread(this::finishShellCastStart);
-                            return;
-                        }
-                        castRep = retryCast;
-                    } else if (weEnabled) {
-                        Settings.Global.putInt(getContentResolver(), "adb_wifi_enabled", 0);
-                        weEnabled = false;
-                    }
-                } catch (Exception ignored) {
-                    if (weEnabled) {
-                        try {
-                            Settings.Global.putInt(getContentResolver(), "adb_wifi_enabled", 0);
-                        } catch (Exception ignored2) { }
-                    }
+            if ("NO_SHELL_CAST".equals(castRep) && CastControl.rearm(MainActivity.this, targetHost)) {
+                castRep = askRearm(MainActivity.this, targetHost, "CAST_START", 4000);
+                if (castRep.startsWith("SHELL_CAST")) {
+                    runOnUiThread(this::finishShellCastStart);
+                    return;
                 }
             }
 

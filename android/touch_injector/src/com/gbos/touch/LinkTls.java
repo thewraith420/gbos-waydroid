@@ -74,13 +74,17 @@ final class LinkTls {
         throw new IOException("no laptop fingerprint in " + PIN_FILE + " (re-arm pushes it)");
     }
 
-    private static String secret() throws Exception {
-        Mac m = Mac.getInstance("HmacSHA256");
-        m.init(new SecretKeySpec(Main.TOKEN.getBytes("UTF-8"), "HmacSHA256"));
-        return hex(m.doFinal("gbos-link-v1".getBytes("US-ASCII")));
+    static String secret() throws Exception {
+        return hmacHex(Main.TOKEN, "gbos-link-v1");
     }
 
-    private static String hex(byte[] b) {
+    static String hmacHex(String key, String message) throws Exception {
+        Mac m = Mac.getInstance("HmacSHA256");
+        m.init(new SecretKeySpec(key.getBytes("UTF-8"), "HmacSHA256"));
+        return hex(m.doFinal(message.getBytes("US-ASCII")));
+    }
+
+    static String hex(byte[] b) {
         StringBuilder sb = new StringBuilder(b.length * 2);
         for (byte x : b) sb.append(Character.forDigit((x >> 4) & 15, 16)).append(Character.forDigit(x & 15, 16));
         return sb.toString();

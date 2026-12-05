@@ -30,7 +30,8 @@ import java.util.List;
  * pressed on GBOS applies in REAL TIME on the phone.
  *
  * The network reaches this only over TLS: PhoneFiles' port takes "<token> control" and hands the connection here
- * (serveControl). The plaintext port below answers loopback only (adb forward, and the GBOS Cast app's "laptop" ask);
+ * (serveControl). The plaintext port below answers loopback only (adb forward, and the GBOS Cast app: "laptop", and
+ * "local" for its tiles);
  * keystrokes and the token used to cross the network on it in clear.
  *
  * Wire format, one line per event, "<token> <verb> [args]":
@@ -247,6 +248,52 @@ public class Main {
 
     /** The control protocol on one connection: a loopback socket, or a TLS one handed over by PhoneFiles (with the
      * stream it has been reading from). */
+    /**
+     * Cast controls for the GBOS Cast app on this phone, so its tiles work with the laptop asleep or out of reach. We
+     * send "nonce <hex>"; the app answers "<command> <HMAC-SHA256(link secret, "gbos-local-v1|nonce|command")>". The
+     * secret came to the app with its pairing and never crosses this socket, so neither another app asking here nor one
+     * squatting the port while the helper is down gets anything it can use.
+     */
+    private static void serveApp(BufferedReader in, OutputStream out, String token) throws Exception {
+        byte[] nb = new byte[16];
+        new java.security.SecureRandom().nextBytes(nb);
+        String nonce = LinkTls.hex(nb);
+        out.write(("nonce " + nonce + "\n").getBytes("US-ASCII"));
+        out.flush();
+        String line = in.readLine();
+        int cut = line == null ? -1 : line.trim().lastIndexOf(' ');
+        if (cut < 0) return;
+        String cmd = line.trim().substring(0, cut);
+        String want = LinkTls.hmacHex(LinkTls.secret(), "gbos-local-v1|" + nonce + "|" + cmd);
+        if (!java.security.MessageDigest.isEqual(want.getBytes("US-ASCII"),
+                line.trim().substring(cut + 1).getBytes("US-ASCII"))) {
+            out.write("denied\n".getBytes("US-ASCII"));
+            out.flush();
+            return;
+        }
+        if ("cast start".equals(cmd)) {
+            String host = ShellCast.trustedLaptop();
+            if (host == null) {
+                out.write("cast nolaptop\n".getBytes("US-ASCII"));
+                out.flush();
+                return;
+            }
+            ShellCast.start(host);
+        } else if ("cast stop".equals(cmd)) {
+            ShellCast.stop();
+        } else if ("cast privacy on".equals(cmd) || "cast privacy off".equals(cmd)) {
+            ShellCast.setPrivacy(cmd.endsWith(" on"));
+        } else if ("cast audio laptop".equals(cmd) || "cast audio phone".equals(cmd)) {
+            ShellCast.setCastAudio(cmd.endsWith(" laptop"));
+        } else if (!"cast status".equals(cmd)) {
+            out.write("denied\n".getBytes("US-ASCII"));
+            out.flush();
+            return;
+        }
+        out.write((ShellCast.statusLine() + "\n").getBytes("US-ASCII"));
+        out.flush();
+    }
+
     static void serve(Socket s, java.io.InputStream raw, String token) {
         try {
             s.setTcpNoDelay(true);
@@ -264,12 +311,16 @@ public class Main {
                     out.flush();
                     continue;
                 }
+                if ("local".equals(line.trim()) && s.getInetAddress().isLoopbackAddress()) {
+                    serveApp(in, out, token);
+                    return;
+                }
                 String[] p = line.trim().split("\\s+");
                 if (p.length < 2 || !token.equals(p[0])) continue;
                 ShellCast.updateHost(s.getInetAddress().getHostAddress());
                 String v = p[1];
                 try {
-                    if (v.equals("ping")) { out.write("pong v42 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol\n".getBytes()); out.flush(); }
+                    if (v.equals("ping")) { out.write("pong v43 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol applocal\n".getBytes()); out.flush(); }
                     else if (v.equals("target") && p.length >= 3) {
                         if ("mirror".equals(p[2])) {
                             CONN_TARGET.set(1);

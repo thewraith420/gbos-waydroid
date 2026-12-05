@@ -27,13 +27,13 @@ final class Discovery {
     /**
      * Ask the phone helper (gb-touch.jar, over this phone's own loopback) where the laptop is. Its answer is an address
      * it can vouch for: one the laptop reached it from with the shared token, or a discovery reply signed with that
-     * token. Null if the helper is not running or does not know. Blocks for at most ~3.5 s.
+     * token. Null if the helper is not running or does not know. Blocks for at most ~5.5 s.
      */
     static String fromHelper() {
         java.net.Socket s = new java.net.Socket();
         try {
             s.connect(new java.net.InetSocketAddress(InetAddress.getLoopbackAddress(), HELPER_PORT), 500);
-            s.setSoTimeout(3500);
+            s.setSoTimeout(5000);      // it searches the network before answering
             s.getOutputStream().write("laptop\n".getBytes(StandardCharsets.US_ASCII));
             String line = new java.io.BufferedReader(new java.io.InputStreamReader(s.getInputStream(),
                     StandardCharsets.US_ASCII)).readLine();
