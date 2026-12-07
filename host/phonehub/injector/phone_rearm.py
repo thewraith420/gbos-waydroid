@@ -425,7 +425,7 @@ def start_agent(serial, token, want_port):
 # session start: "rediscover" (v8) is ShellCast finding the laptop again after a network change; "privacy" (v9) darkens
 # the phone panel while a cast window is open; "keyframe" (v10) keeps a still screen streaming so a new window
 # never waits for the screen to change.
-TOUCH_REQUIRED_CAPS = ("key", "fg", "cast", "rediscover", "privacy", "keyframe", "vwatch", "lockprompt", "vscreen", "osize", "agentport", "waitok", "phonesize", "pocket", "battery", "dnd", "ring", "unlock", "desktop", "tablet", "desktopshade", "desktophome", "audioroute", "mirrorportrait", "offstage2", "offstageaudio", "offstagemulti", "offstagemodes", "offstagephonesize", "offstagephonedpi", "offstageallphonedpi", "files", "tlsunlock", "authdiscover", "tlscontrol", "applocal", "multipc", "appspull", "multipcnotifs", "offstagenotif", "offstagetakeover", "offstagephonetakeover", "netmove")
+TOUCH_REQUIRED_CAPS = ("key", "fg", "cast", "rediscover", "privacy", "keyframe", "vwatch", "lockprompt", "vscreen", "osize", "agentport", "waitok", "phonesize", "pocket", "battery", "dnd", "ring", "unlock", "desktop", "tablet", "desktopshade", "desktophome", "audioroute", "mirrorportrait", "offstage2", "offstageaudio", "offstagemulti", "offstagemodes", "offstagephonesize", "offstagephonedpi", "offstageallphonedpi", "files", "tlsunlock", "authdiscover", "tlscontrol", "applocal", "multipc", "appspull", "multipcnotifs", "offstagenotif", "offstagetakeover", "offstagephonetakeover", "netmove", "peerfind")
 
 
 def touch_outdated(port, caps):
@@ -705,9 +705,41 @@ def pair(serial, replace=False):
     return 3 if how == "joined" else 0
 
 
+def upgrade_helper(serial):
+    """Replace a running phone helper that is older than this PC's (gb-phone-setup.sh, after pairing). Exit status: 0
+    replaced, 4 nothing to do (current, or not running: Re-arm starts it), 1 failed. FOUND 2026-12-07: setup paired the
+    phone but left a day-old helper running, and only Re-arm replaced it."""
+    m = re.fullmatch(r"(\d{1,3}(?:\.\d{1,3}){3}):\d+", serial)
+    token = gbos_env.agent_token()
+    if not m or not token or not TOUCH_JAR.exists():
+        return 4
+    phone_ip = m.group(1)
+    port, caps = probe_touch_caps(phone_ip, token)
+    if port is None:
+        return 4
+    if not touch_outdated(port, caps):
+        log(f"phone helper is current ({caps.split()[1] if len(caps.split()) > 1 else '?'})")
+        return 4
+    log(f"phone helper is older than this PC's ({caps.split()[1] if len(caps.split()) > 1 else '?'}): replacing it")
+    adb("-s", serial, "push", str(TOUCH_JAR), TOUCH_REMOTE, timeout=60)
+    adb("-s", serial, "push", str(APPDIR / "phone_agent.sh"), AGENT, timeout=60)
+    adb("-s", serial, "shell", "chmod", "755", AGENT)
+    r = adb("-s", serial, "shell", "sh", AGENT, "touch", token, _host_lan_ip() or "", timeout=60)
+    for line in (r.stdout or "").strip().splitlines():
+        log(f"agent: {line}")
+    port, caps = probe_touch_caps(phone_ip, token)
+    if port is None or touch_outdated(port, caps):
+        log("the new helper did not answer as expected: press Re-arm in GBOS Cast")
+        return 1
+    log(f"phone helper replaced ({caps.split()[1]})")
+    return 0
+
+
 def main():
     if len(sys.argv) in (3, 4) and sys.argv[1] == "--pair":
         sys.exit(pair(sys.argv[2], replace=(sys.argv[3:] == ["--replace"])))
+    if len(sys.argv) == 3 and sys.argv[1] == "--upgrade-helper":
+        sys.exit(upgrade_helper(sys.argv[2]))
     ap = argparse.ArgumentParser()
     ap.add_argument("--phone", required=True, help="the phone's LAN IP")
     ap.add_argument("--token", required=True, help="token the re-armed agent must accept")

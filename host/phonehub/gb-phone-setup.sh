@@ -198,6 +198,13 @@ if [ "$CHECK" = 0 ]; then
                gb-appcast gb-hub-link 2>/dev/null && ok "restarted this PC's phone services" ;;
         *) bad "pairing failed (see above): without it nothing gets through between the phone and this PC" ;;
     esac
+    # a helper already running from an older version is replaced here, so an update needs no Re-arm for it
+    rc=0; python3 "$HERE/injector/phone_rearm.py" --upgrade-helper "$SERIAL" || rc=$?
+    case $rc in
+        0) ok "phone helper updated to this PC's version" ;;
+        4) : ;;
+        *) warn "the phone helper could not be updated: press Re-arm in GBOS Cast once" ;;
+    esac
 fi
 
 # ---- 6. open the app --------------------------------------------------------------------------------------------
