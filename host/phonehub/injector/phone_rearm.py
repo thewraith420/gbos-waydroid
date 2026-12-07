@@ -697,6 +697,11 @@ def pair(serial, replace=False):
     token = gbos_env.agent_token(create=True, renew_old=(how == "fresh"))
     if not push_files_keystore(serial, token, fresh=(how == "fresh")):
         return 1
+    # Remember where the phone is. A PC usually learns it when the phone connects to it, but with several PCs paired
+    # the phone talks to the one in use, so a newly joined PC would otherwise show the phone as unreachable.
+    m = re.fullmatch(r"(\d{1,3}(?:\.\d{1,3}){3}):\d+", serial)
+    if m:
+        gbos_env.record_phone_ip(m.group(1), verify_helper=False)
     return 3 if how == "joined" else 0
 
 
