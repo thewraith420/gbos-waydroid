@@ -20,6 +20,7 @@ import re
 import shlex
 import shutil
 import sys
+import time
 from pathlib import Path
 
 try:
@@ -125,11 +126,15 @@ class LogView(Gtk.ScrolledWindow):
         self.buf.create_tag("bad", foreground="#c01c28", weight=Pango.Weight.BOLD)
         self.line_start = self.buf.create_mark(None, self.buf.get_end_iter(), True)
         self.pending_cr = False
+        self.last_line = ""                     # the newest output text, for the progress line
+        self.last_out = time.monotonic()
 
     def clear(self):
         self.buf.set_text("")
         self.buf.move_mark(self.line_start, self.buf.get_end_iter())
         self.pending_cr = False
+        self.last_line = ""
+        self.last_out = time.monotonic()
 
     def _insert(self, text, tag=None):
         end = self.buf.get_end_iter()
@@ -147,6 +152,9 @@ class LogView(Gtk.ScrolledWindow):
             elif part == "\r":
                 self.pending_cr = True
             elif part:
+                if part.strip():
+                    self.last_line = part.strip()
+                    self.last_out = time.monotonic()
                 if self.pending_cr:            # a progress update: replace the current line
                     self.buf.delete(self.buf.get_iter_at_mark(self.line_start), self.buf.get_end_iter())
                     self.pending_cr = False
@@ -191,6 +199,16 @@ class Page:
         self.box.append(self.buttons)
         self.results = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.box.append(self.results)
+        # progress of a run: which command of how many, how long, and the latest output line
+        self.progress = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, visible=False)
+        self.bar = Gtk.ProgressBar(show_text=True)
+        self.bar.set_pulse_step(0.08)
+        self.progress.append(self.bar)
+        self.progress_line = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.progress_line.add_css_class("dim-label")
+        self.progress_line.add_css_class("caption")
+        self.progress.append(self.progress_line)
+        self.box.append(self.progress)
         self.log = LogView()
         frame = Gtk.Frame(child=self.log)
         self.expander = Gtk.Expander(label="Output", child=frame)
@@ -420,7 +438,43 @@ class Window(Adw.ApplicationWindow):
         self.mark(page, "running")
         self.queue = list(cmds)
         self.job_page, self.job_then, self.job_mark = page, then, mark
+        self.job_index, self.job_t0, self.cmd_t0, self.cmd_title = 0, time.monotonic(), time.monotonic(), ""
+        page.progress.set_visible(True)
+        page.bar.set_fraction(0)
+        if getattr(self, "progress_timer", 0):
+            GLib.source_remove(self.progress_timer)
+        self.progress_timer = GLib.timeout_add(250, self._tick)
         self._next()
+
+    @staticmethod
+    def _clock(sec):
+        sec = int(sec)
+        return "%d:%02d:%02d" % (sec // 3600, sec // 60 % 60, sec % 60) if sec >= 3600 else "%d:%02d" % (sec // 60, sec % 60)
+
+    def _tick(self):
+        """Refresh the running step's progress: a real fraction when the command prints a percentage (downloads),
+        otherwise a pulse, so a slow step still shows that it is alive."""
+        page = self.job_page
+        if page is None or self.running is None and not self.queue:
+            return True                         # between commands: keep the timer, _finish removes it
+        total = self.job_index + len(self.queue)
+        now = time.monotonic()
+        head = ("Step %d of %d: " % (self.job_index, total) if total > 1 else "") + self.cmd_title
+        text = "%s  ·  %s" % (head, self._clock(now - self.cmd_t0))
+        if total > 1:
+            text += "  (all: %s)" % self._clock(now - self.job_t0)
+        page.bar.set_text(text)
+        m = re.search(r"(\d{1,3}(?:\.\d+)?)\s*%", page.log.last_line)
+        if m and float(m.group(1)) <= 100:
+            page.bar.set_fraction((self.job_index - 1 + float(m.group(1)) / 100) / max(total, 1))
+        else:
+            page.bar.pulse()
+        quiet = now - page.log.last_out
+        line = page.log.last_line
+        if quiet > 30:
+            line = "no output for %s%s" % (self._clock(quiet), ("  ·  last: " + line) if line else "")
+        page.progress_line.set_label(line)
+        return True
 
     def _next(self):
         page = self.job_page
@@ -429,6 +483,11 @@ class Window(Adw.ApplicationWindow):
             return
         cmd = self.queue.pop(0)
         self.job_cmd = cmd
+        self.job_index += 1
+        self.cmd_t0 = time.monotonic()
+        title = cmd.shown()
+        self.cmd_title = title if len(title) <= 70 else title[:67] + "…"
+        page.log.last_line = ""
         page.log.line("$ " + cmd.shown(), "cmd")
         if cmd.root:
             page.log.line("(asking for your password: this part runs as root)", "note")
@@ -496,6 +555,15 @@ class Window(Adw.ApplicationWindow):
 
     def _finish(self, ok):
         page, then = self.job_page, self.job_then
+        if getattr(self, "progress_timer", 0):
+            GLib.source_remove(self.progress_timer)
+            self.progress_timer = 0
+        took = self._clock(time.monotonic() - self.job_t0)
+        page.bar.set_fraction(1 if ok else page.bar.get_fraction())
+        page.bar.set_text(("Finished in %s" % took) if ok else
+                          ("Stopped at step %d of %d after %s" % (self.job_index, self.job_index + len(self.queue), took)
+                           if self.job_index + len(self.queue) > 1 else "Stopped after %s" % took))
+        page.progress_line.set_label("")
         self.queue = []
         self.set_busy(False)
         if ok:
