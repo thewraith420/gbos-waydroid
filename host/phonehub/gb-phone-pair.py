@@ -86,7 +86,8 @@ def main():
     if not (name and password):
         name, password = ap.new_qr_secret()
         say("")
-        say("On the phone: Wireless debugging > Pair device with QR code, and scan this:")
+        say("On the phone: Settings > Developer options > Wireless debugging (tap the words) > Pair device with QR")
+        say("code, and scan this from there (not with the camera app, which reads it as a Wi-Fi network):")
         print_qr(ap.qr_payload(name, password))
     say("== waiting for the phone to scan the QR code (up to %d s)" % a.timeout)
     found = ap.wait_for_pairing(name, a.timeout)

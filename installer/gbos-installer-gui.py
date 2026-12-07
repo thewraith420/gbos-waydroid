@@ -1118,9 +1118,10 @@ class Window(Adw.ApplicationWindow):
             area.set_can_shrink(False)
             area.set_size_request(n, n)
             head = Gtk.Label(xalign=0, wrap=True, use_markup=True,
-                             label="<b>Scan this with the phone</b>: Wireless debugging → <i>Pair device with QR "
-                                   "code</i>. Not needed if this PC is already paired with the phone; the output below "
-                                   "says which.")
+                             label="<b>Scan this from Wireless debugging, not with the camera app</b>: Settings → "
+                                   "Developer options → tap the words <i>Wireless debugging</i> → <i>Pair device with "
+                                   "QR code</i>. (The camera app reads it as a Wi-Fi network and cannot use it.) Not "
+                                   "needed if this PC is already paired with the phone; the output below says which.")
             qr_box.append(head)
             qr_box.append(area)
 
