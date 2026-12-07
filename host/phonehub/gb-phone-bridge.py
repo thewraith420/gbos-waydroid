@@ -488,7 +488,10 @@ def open_offstage(pkg, key):
     try:
         with socket.create_connection(LINK_DAEMON, timeout=5) as s:
             s.sendall(f"OPEN_NOTIF {pkg} {base64.b64encode(key.encode()).decode()}\n".encode())
-            s.recv(256)
+            rep = s.recv(256).decode("utf-8", "replace")
+        if "phone_locked" in rep:
+            _notify_info("Your phone is locked", "Unlock it (or open a phone app from the Phone Hub menu, which asks "
+                                                 "for your PIN), then click the notification again.")
     except OSError as e:
         log(f"open failed: {e}")
 

@@ -324,6 +324,13 @@ def _wake_and_start_ambient(am_args, force_standalone=False):
     return _run_container_shell(cmd)
 
 
+def _ambient_ready():
+    """True when an app can open in a GBOS cast window: GBOS runs AND its own Phone Hub link (CDS) is connected.
+    FOUND 2026-12-07: with GBOS up but CDS not linked, app clicks were handed to GBOS and went nowhere, and a locked
+    phone was never asked for its PIN."""
+    return _waydroid_running(max_age=2.0) and get_status().get("cds") == "connected"
+
+
 def _native_offstage_status(pkg):
     """Return ('ok', ''), ('locked', 'phone_locked'), or ('unavailable', reason) for native Offstage launch."""
     if not re.fullmatch(r"[A-Za-z0-9._]{1,256}", pkg):
@@ -456,7 +463,7 @@ def handle_client(conn, addr):
             if _helper_supports("offstagemodes"):
                 _open_offstage_mode("mirror", 384, 900)
                 conn.sendall(b'{"status":"opened"}\n')
-            elif _waydroid_running(max_age=2.0):
+            elif _ambient_ready():
                 # The widget/extension Open button: a cast window on the phone's home screen. Same intent the Phone Hub
                 # sends for an app tap (CLEAR_TASK so onCreate sees OUR extras); the "app" is the home sentinel
                 # that feed_live.js turns into wake + Home on the phone.
@@ -492,7 +499,7 @@ def handle_client(conn, addr):
                 conn.sendall(b'{"status":"opened"}\n')
             elif mode == "locked":
                 conn.sendall(b'{"error":"phone_locked"}\n')
-            elif _waydroid_running(max_age=2.0):
+            elif _ambient_ready():
                 # Offstage Desktop Mode: decorated virtual display with Pixel's taskbar & launcher.
                 _wake_and_start_ambient(
                     "am start --user 10 -f 0x10008000 -n com.google.ambient.streaming/"
@@ -525,7 +532,7 @@ def handle_client(conn, addr):
                 if mode == "ok":
                     _open_offstage_popout(arg, return_home=False)
                     conn.sendall((json.dumps({"status": "opened", "pkg": arg}) + "\n").encode())
-                elif _waydroid_running(max_age=2.0):
+                elif _ambient_ready():          # GBOS's cast window asks for the unlock itself
                     _open_app_in_cast(arg, force_standalone=force_standalone)
                     conn.sendall((json.dumps({"status": "opened", "pkg": arg}) + "\n").encode())
                 else:
@@ -547,7 +554,7 @@ def handle_client(conn, addr):
                 pkg, key = "", ""
             if not re.fullmatch(r"[A-Za-z0-9._-]{1,256}", pkg) or not key or len(key) > 1024:
                 conn.sendall(b'{"error":"invalid_notification"}\n')
-            elif _waydroid_running(max_age=2.0):
+            elif _ambient_ready():
                 _wake_and_start_ambient(
                     "am start --user 10 -f 0x10008000 -n com.google.ambient.streaming/"
                     ".multidevicesync.appcast.receiver.AppCastActivity"
