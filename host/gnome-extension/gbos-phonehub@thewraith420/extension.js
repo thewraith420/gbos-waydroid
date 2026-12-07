@@ -792,19 +792,27 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                     this._subLabel.text = `AppCast: Ready${phoneSuffix}${battSuffix}`;
                 }
             } else if (cast === 'on') {
+                // GBOS runs but its own Phone Hub link (CDS) is not up, which takes a while after GBOS starts. The
+                // direct link to the phone works all the same: show that, not a link failure.
+                const noHub = ' \u2022 GBOS Phone Hub not linked yet';
                 if (appcast === 'live') {
                     this._setDotClass('gbos-dot-live');
                     this._titleLabel.text = 'Phone \u2022 Cast Live';
-                    this._subLabel.text = `AppCast: Live (CDS reconnecting)${phoneSuffix}${battSuffix}`;
+                    this._subLabel.text = `AppCast: Live${noHub}${phoneSuffix}${battSuffix}`;
+                } else if (offstage > 0) {
+                    this._setDotClass('gbos-dot-live');
+                    this._titleLabel.text = 'Phone \u2022 Direct Live';
+                    this._subLabel.text = `Offstage: ${offstage} ${offstage === 1 ? 'app' : 'apps'}${noHub}${phoneSuffix}${battSuffix}`;
                 } else {
-                    this._setDotClass('gbos-dot-paused');
-                    this._titleLabel.text = 'Phone \u2022 Cast Ready';
-                    this._subLabel.text = `AppCast: Ready (CDS reconnecting)${phoneSuffix}${battSuffix}`;
+                    this._setDotClass('gbos-dot-direct');
+                    this._titleLabel.text = 'Phone \u2022 Direct Mode';
+                    this._subLabel.text = `Offstage Ready${noHub}${phoneSuffix}${battSuffix}`;
                 }
             } else {
+                // (data.phone is the last known address, so it cannot tell an unreachable phone from Cast being off)
                 this._setDotClass('gbos-dot-offline');
-                this._titleLabel.text = 'Phone \u2022 Disconnected';
-                this._subLabel.text = 'CDS offline \u2022 Open GBOS to check';
+                this._titleLabel.text = 'Phone \u2022 Offline';
+                this._subLabel.text = 'Phone unreachable, or GBOS Cast is off on the phone';
             }
         });
     }
