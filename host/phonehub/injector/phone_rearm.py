@@ -367,10 +367,11 @@ def push_files_keystore(serial, token=None, fresh=False):
     adb("-s", serial, "shell", "chmod", "600", gbos_files_tls.PHONE_KEYSTORE)
     adb("-s", serial, "shell", f"umask 077; echo {token} > {gbos_files_tls.PHONE_LINK_TOKEN}")
     pf = gbos_files_tls.PHONE_LAPTOP_PIN
+    # chmod: an earlier version left the list writable by anyone on the phone
     if fresh:
-        adb("-s", serial, "shell", f"echo {pin} > {pf}")
+        adb("-s", serial, "shell", f"umask 022; echo {pin} > {pf}; chmod 644 {pf}")
     else:
-        adb("-s", serial, "shell", f"grep -qx {pin} {pf} 2>/dev/null || echo {pin} >> {pf}")
+        adb("-s", serial, "shell", f"umask 022; grep -qx {pin} {pf} 2>/dev/null || echo {pin} >> {pf}; chmod 644 {pf}")
     return provision_app(serial, token)
 
 
