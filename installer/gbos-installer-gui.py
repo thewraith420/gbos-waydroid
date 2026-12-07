@@ -60,6 +60,9 @@ DEFAULTS = {"downloads": str(HOME / "gbos" / "dl"), "work": str(HOME / "gbos" / 
 
 # The steps a GNOME Integration install goes through (the phone link without GBOS); the others are GBOS's own.
 GNOME_STEPS = {"mode", "check", "download", "prepare", "host", "phonesetup", "phone"}
+# Steps whose work differs between the two: done for one install type, they still have to run for the other (a GNOME
+# Integration prepare builds no GBOS image, its host step installs no App Cast). The phone steps carry over.
+PER_MODE_STEPS = {"check", "download", "prepare", "host"}
 
 
 def load_config():
@@ -300,7 +303,7 @@ class Window(Adw.ApplicationWindow):
 
         self.steps.connect("row-selected", self.on_select)
         self.apply_mode()
-        first = next((i for i, p in enumerate(self.pages) if self.in_mode(p) and not self.cfg["done"].get(p.key)), 0)
+        first = next((i for i, p in enumerate(self.pages) if self.in_mode(p) and not self.done_state(p)), 0)
         self.steps.select_row(self.steps.get_row_at_index(first))
         self.connect("close-request", self.on_close)
 
@@ -320,7 +323,26 @@ class Window(Adw.ApplicationWindow):
         row = Gtk.ListBoxRow(child=box)
         page.row = row
         self.steps.append(row)
-        self.mark(page, self.cfg["done"].get(page.key))
+        self.mark(page, self.done_state(page))
+
+    def done_state(self, page):
+        """The step's saved state, if it still holds for the chosen install type."""
+        state = self.cfg["done"].get(page.key)
+        if not state or page.key not in PER_MODE_STEPS:
+            return state
+        done_in = self.cfg.get("done_in", {}).get(page.key) or self._legacy_mode()
+        return state if done_in == self.cfg.get("mode", "full") else None
+
+    @staticmethod
+    def _legacy_mode():
+        """Install type of a step saved before the installer recorded it: a GNOME Integration host install leaves
+        GB_INTEGRATION_ONLY=1 in gbos.env."""
+        env = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "gbos" / "gbos.env"
+        try:
+            gnome = any(l.strip() == "GB_INTEGRATION_ONLY=1" for l in env.read_text().splitlines())
+        except OSError:
+            gnome = False
+        return "gnome" if gnome else "full"
 
     def mark(self, page, state):
         """state: True/'done' finished, 'failed', 'running', or None."""
@@ -336,6 +358,7 @@ class Window(Adw.ApplicationWindow):
             page.side_icon.clear()
         if state in (True, "done", "skipped"):
             self.cfg["done"][page.key] = state if state != True else "done"
+            self.cfg.setdefault("done_in", {})[page.key] = self.cfg.get("mode", "full")
         elif state == "failed":
             self.cfg["done"].pop(page.key, None)
         save_config(self.cfg)
@@ -377,6 +400,8 @@ class Window(Adw.ApplicationWindow):
                 page.num_label.set_label("%d." % n)
             for hook in page.on_mode:
                 hook(self.gnome)
+            if page.side_icon is not None and self.running is None:
+                self.mark(page, self.done_state(page))
 
     def set_busy(self, busy):
         self.spinner.set_spinning(busy)
@@ -478,13 +503,13 @@ class Window(Adw.ApplicationWindow):
             if self.job_mark:
                 self.mark(page, True)
             elif page.side_icon.has_css_class("accent"):     # still showing "running": back to its saved state
-                self.mark(page, self.cfg["done"].get(page.key))
+                self.mark(page, self.done_state(page))
             if then:
                 then()
         elif self.job_mark:
             self.mark(page, "failed")
         else:                                   # a check-only run must not change the step's state
-            self.mark(page, self.cfg["done"].get(page.key))
+            self.mark(page, self.done_state(page))
 
     def stop(self, _b):
         if self.running is not None and not self.job_cmd.root:
