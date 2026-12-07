@@ -96,8 +96,13 @@ def adopt_keystore(data):
         subprocess.run(["openssl", "pkcs12", "-in", tmp, "-nokeys", "-clcerts", "-passin", "pass:" + KEYSTORE_PASS,
                         "-out", cert_tmp], check=True, capture_output=True, timeout=30)
         with open(cert_tmp) as f:
-            if "BEGIN CERTIFICATE" not in f.read():
-                raise OSError("no certificate in the phone's key store")
+            text = f.read()
+        try:
+            text = _pem_block(text)
+        except ValueError:
+            raise OSError("no certificate in the phone's key store")
+        with open(cert_tmp, "w") as f:
+            f.write(text)
         os.replace(tmp, keystore_path())
         os.replace(cert_tmp, cert_path())
         return True
@@ -153,7 +158,7 @@ def link_pin():
     if not ident:
         return None
     with open(ident[0]) as f:
-        return hashlib.sha256(ssl.PEM_cert_to_DER_cert(f.read())).hexdigest()
+        return hashlib.sha256(ssl.PEM_cert_to_DER_cert(_pem_block(f.read()))).hexdigest()
 
 
 def link_secret(token):
@@ -362,7 +367,17 @@ def phone_proves_identity(ip, token, timeout=2.0):
     return bool(r and r.startswith("OK gbfiles"))
 
 
+def _pem_block(text):
+    """Just the certificate: openssl's pkcs12 export puts "Bag Attributes" lines in front of it, and
+    ssl.PEM_cert_to_DER_cert refuses anything before the BEGIN line."""
+    i = text.find("-----BEGIN CERTIFICATE-----")
+    j = text.find("-----END CERTIFICATE-----", i)
+    if i < 0 or j < 0:
+        raise ValueError("no certificate")
+    return text[i:j + len("-----END CERTIFICATE-----")] + "\n"
+
+
 def pinned_fingerprint():
     with open(cert_path()) as f:
-        der = ssl.PEM_cert_to_DER_cert(f.read())
+        der = ssl.PEM_cert_to_DER_cert(_pem_block(f.read()))
     return hashlib.sha256(der).hexdigest()
