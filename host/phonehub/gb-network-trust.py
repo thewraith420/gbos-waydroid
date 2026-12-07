@@ -80,20 +80,71 @@ def writable():
     return os.path.exists(TRUSTED) and os.access(TRUSTED, os.W_OK)
 
 
+def notify_choice(summary, body, actions):
+    """Show a notification with buttons and wait; the id of the button clicked, or None if it was closed.
+
+    Talks to the notification server over D-Bus itself instead of running notify-send: Ubuntu 26.04's AppArmor
+    profile for notify-send lets it send Notify but not GetCapabilities, and not receive NotificationClosed, so
+    libnotify drops the buttons (the notification shows none) and --wait never returns."""
+    from gi.repository import Gio, GLib
+    ctx = GLib.MainContext.new()            # this runs in a worker thread: its own context, not the default one
+    ctx.push_thread_default()
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        loop = GLib.MainLoop.new(ctx, False)
+        state = {"id": None, "choice": None, "early": []}
+
+        def on_signal(_c, _sender, _path, _iface, member, params):
+            # Only these two end the wait. GNOME sends ActivationToken just before ActionInvoked: stopping on it
+            # loses the click.
+            if member not in ("ActionInvoked", "NotificationClosed"):
+                return
+            args = params.unpack()
+            if state["id"] is None:         # arrived before Notify returned our id
+                state["early"].append((member, args))
+                return
+            handle(member, args)
+
+        def handle(member, args):
+            if args[0] != state["id"]:
+                return
+            if member == "ActionInvoked":
+                state["choice"] = args[1]
+            loop.quit()
+
+        sub = bus.signal_subscribe("org.freedesktop.Notifications", "org.freedesktop.Notifications", None,
+                                   "/org/freedesktop/Notifications", None, Gio.DBusSignalFlags.NONE, on_signal)
+        try:
+            flat = [x for a in actions for x in a]
+            r = bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                              "org.freedesktop.Notifications", "Notify",
+                              GLib.Variant("(susssasa{sv}i)", ("GBOS", 0, "network-wireless-symbolic", summary, body,
+                                                                flat, {"urgency": GLib.Variant("y", 2)}, 0)),
+                              GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, -1, None)
+            state["id"] = r.unpack()[0]
+            for member, args in state["early"]:
+                handle(member, args)
+            if not loop.is_running() and state["choice"] is None and not any(
+                    m == "NotificationClosed" and a[0] == state["id"] for m, a in state["early"]):
+                loop.run()          # urgency critical: it stays up until answered or closed
+        finally:
+            bus.signal_unsubscribe(sub)
+        return state["choice"]
+    finally:
+        ctx.pop_thread_default()
+
+
 def ask(name, typ):
     """Show the question; True if a choice was made (and recorded), False if the notification was just closed."""
     what = "Wi-Fi network" if typ == "802-11-wireless" else "wired network"
     body = (f"Your phone can't reach this laptop on the {what} \u201c{name}\u201d until you trust it. "
             "Trust only your own networks (home, work, your phone's hotspot), not caf\u00e9s, hotels or airports.")
     try:
-        r = subprocess.run(["notify-send", "-a", "GBOS", "-i", "network-wireless-symbolic", "--wait",
-                            "-A", "trust=Trust this network", "-A", "no=Not this one",
-                            "Phone link paused on this network", body],
-                           capture_output=True, text=True)
-    except OSError as e:
-        log(f"notify-send failed: {e}")
+        choice = notify_choice("Phone link paused on this network", body,
+                               [("trust", "Trust this network"), ("no", "Not this one")])
+    except Exception as e:                  # no session bus, no notification server, no PyGObject
+        log(f"could not show the question: {e}")
         return False
-    choice = r.stdout.strip()
     if choice not in ("trust", "no"):
         return False
     try:
