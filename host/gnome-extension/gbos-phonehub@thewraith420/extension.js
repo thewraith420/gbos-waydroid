@@ -41,13 +41,21 @@ function _dndSyncOffFile() {
     return Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), 'gbos', 'dnd-sync-off']));
 }
 
+function _notifSyncOffFile() {
+    return Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), 'gbos', 'notif-sync-off']));
+}
+
 function _setFlagFile(file, on, offMsg, label) {
     try {
-        if (on)
+        if (on) {
             file.delete(null);
-        else
+        } else {
+            const parent = file.get_parent()?.get_path();
+            if (parent)
+                GLib.mkdir_with_parents(parent, 0o700);
             file.replace_contents(new TextEncoder().encode(`${offMsg}\n`),
                 null, false, Gio.FileCreateFlags.NONE, null);
+        }
     } catch (e) {
         if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
             logError(e, `gbos-phonehub: ${label}`);
@@ -56,6 +64,10 @@ function _setFlagFile(file, on, offMsg, label) {
 
 function _setDndSync(on) {
     _setFlagFile(_dndSyncOffFile(), on, 'Do Not Disturb sync turned off from the Phone Hub menu', 'DND sync toggle');
+}
+
+function _setNotifSync(on) {
+    _setFlagFile(_notifSyncOffFile(), on, 'Notification sync turned off from the Phone Hub menu', 'notification sync toggle');
 }
 
 function _readConfigValue(key) {
@@ -273,6 +285,13 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         _keepMenuOpen(this._audioRouteItem);
         this.menu.addMenuItem(this._audioRouteItem);
 
+        // Sync phone notifications to GNOME (gb-phone-bridge watches the flag file, so turning this off clears mirrored
+        // notifications from GNOME immediately without dismissing them on the phone). Off = the flag file exists.
+        this._notifSyncItem = new PopupMenu.PopupSwitchMenuItem('Sync notifications', !_notifSyncOffFile().query_exists(null));
+        this._notifSyncItem.connect('toggled', (_item, on) => _setNotifSync(on));
+        _keepMenuOpen(this._notifSyncItem);
+        this.menu.addMenuItem(this._notifSyncItem);
+
         // Sync Do Not Disturb between the phone and GNOME (gb-phone-bridge reads the flag file on every pass, so this
         // takes effect at once). Off = the flag file exists.
         this._dndSyncItem = new PopupMenu.PopupSwitchMenuItem('Sync Do Not Disturb', !_dndSyncOffFile().query_exists(null));
@@ -424,6 +443,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             if (isOpen) {
                 this._setPocket('status');
                 this._setAudioRoute('status');
+                this._notifSyncItem.setToggleState(!_notifSyncOffFile().query_exists(null));
                 this._dndSyncItem.setToggleState(!_dndSyncOffFile().query_exists(null));
                 this._refreshStatus();
                 this._loadPhoneApps(false);

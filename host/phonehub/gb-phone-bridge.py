@@ -30,6 +30,7 @@ import base64
 import ipaddress
 import json
 import os
+import signal
 import socket
 import subprocess
 import threading
@@ -43,6 +44,8 @@ PORT = int(os.environ.get("GB_PHONE_BRIDGE_PORT", "8093"))
 TOKEN = os.environ.get("GB_PHONE_TOKEN", "gbos-cast-v1")     # = CaptureService.INPUT_TOKEN on the phone
 LINK_DAEMON = ("127.0.0.1", 8092)
 BLOCKLIST = os.path.expanduser("~/.config/gbos/notification-blocklist")
+NOTIF_SYNC_OFF = os.path.expanduser("~/.config/gbos/notif-sync-off")
+ACTIVE_IDS_FILE = gbos_env.run_path("gb-phone-bridge-notifs.json")
 ICON_DIR = os.path.join(gbos_env.STATE, "phone-icons")
 PHONE_SILENT_S = 10          # no heartbeat for this long = phone gone (its notifications stay until it says otherwise)
 
@@ -93,11 +96,13 @@ class Bridge:
         self.send_lock = threading.Lock()
         self.by_key = {}          # phone key -> {"id": GNOME id, "sig": content signature, "pkg": pkg}
         self.by_id = {}           # GNOME id -> phone key
+        self.last_notifs = {}     # phone key -> last notif payload (for instant replay when sync resumes)
         self.closing = set()      # GNOME ids we close ourselves (their NotificationClosed must not echo back)
         # GNOME ids the user clicked: GNOME follows ActionInvoked with NotificationClosed(reason=dismissed), and taking
         # that as "cleared" cancelled the phone's notification before the open arrived, so the app opened at its home
         # screen instead of the notification's own screen (MEASURED 2026-11-29 21:26: cancel 0.84 s ahead of the open).
         self.activated = set()
+        self.notif_enabled = not os.path.exists(NOTIF_SYNC_OFF)
         self.conn = None          # the phone's socket
         self.peer = None          # and its address
         self.media = gb_phone_media.PhoneMedia(
@@ -110,6 +115,8 @@ class Bridge:
                                   Gio.DBusSignalFlags.NONE, self._on_action)
         self.bus.signal_subscribe(NOTIF_BUS, NOTIF_IFACE, "NotificationClosed", NOTIF_PATH, None,
                                   Gio.DBusSignalFlags.NONE, self._on_closed)
+        self._cleanup_persisted_ids()
+        GLib.timeout_add_seconds(1, self._poll_notif_toggle)
 
     # ---- to the phone
     def send(self, obj):
@@ -156,9 +163,54 @@ class Bridge:
         except GLib.Error:
             pass
 
+    def _save_active_ids(self):
+        try:
+            tmp = ACTIVE_IDS_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(sorted(self.by_id.keys()), f)
+            os.replace(tmp, ACTIVE_IDS_FILE)
+        except OSError:
+            pass
+
+    def _cleanup_persisted_ids(self):
+        try:
+            with open(ACTIVE_IDS_FILE) as f:
+                ids = json.load(f)
+        except (OSError, ValueError):
+            return
+        if isinstance(ids, list):
+            for nid in ids:
+                if isinstance(nid, int) and nid > 0:
+                    self._close(nid)
+        self._save_active_ids()
+
+    def close_all(self):
+        nids = list(self.by_id.keys())
+        self.by_key.clear()
+        self.by_id.clear()
+        self.activated.clear()
+        for nid in nids:
+            self._close(nid)
+        self._save_active_ids()
+
+    def _poll_notif_toggle(self):
+        enabled = not os.path.exists(NOTIF_SYNC_OFF)
+        if enabled != self.notif_enabled:
+            self.notif_enabled = enabled
+            if not enabled:
+                log("notification sync paused (flag file)")
+                self.close_all()
+            else:
+                log("notification sync resumed")
+                for n in list(self.last_notifs.values()):
+                    self.show(n)
+        return True
+
     def show(self, n):
         key, pkg = n.get("key"), n.get("pkg", "")
-        if not key or self.block.blocked(pkg):
+        if key:
+            self.last_notifs[key] = n
+        if not self.notif_enabled or not key or self.block.blocked(pkg):
             return
         sig = (n.get("title"), n.get("text"), n.get("reply"), n.get("silent"))
         cur = self.by_key.get(key)
@@ -167,19 +219,26 @@ class Bridge:
         nid = self._notify(n, cur["id"] if cur else 0)
         self.by_key[key] = {"id": nid, "sig": sig, "pkg": pkg}
         self.by_id[nid] = key
+        self._save_active_ids()
         log(f"notif: {pkg} (id={nid})")
 
     def remove(self, key):
+        self.last_notifs.pop(key, None)
         cur = self.by_key.pop(key, None)
         if cur:
             self.activated.discard(cur["id"])
             self.by_id.pop(cur["id"], None)
             self._close(cur["id"])
+            self._save_active_ids()
+            log(f"removed: {cur['pkg']} (id={cur['id']})")
 
     def reconcile(self, keys):
         """After a reconnect: anything we still show that the phone no longer has was cleared while we were apart."""
+        keep = set(keys)
         log(f"snapshot: {len(keys)} active")
-        for k in [k for k in self.by_key if k not in set(keys)]:
+        for k in [k for k in self.last_notifs if k not in keep]:
+            self.last_notifs.pop(k, None)
+        for k in [k for k in self.by_key if k not in keep]:
             self.remove(k)
 
     def _on_action(self, _c, _s, _p, _i, _sig, params):
@@ -225,6 +284,7 @@ class Bridge:
         if key is None:
             return
         self.by_key.pop(key, None)
+        self._save_active_ids()
         if nid in self.activated:      # clicked, not cleared: the phone clears it itself once it's opened
             self.activated.discard(nid)
             return
@@ -451,7 +511,17 @@ def main():
             threading.Thread(target=bridge.serve, args=(c, a), daemon=True).start()
 
     threading.Thread(target=accept_loop, daemon=True).start()
-    GLib.MainLoop().run()
+    loop = GLib.MainLoop()
+
+    def _on_stop():
+        log("stopping: closing active mirrored notifications")
+        bridge.close_all()
+        loop.quit()
+        return GLib.SOURCE_REMOVE
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, _on_stop)
+    loop.run()
 
 
 if __name__ == "__main__":
