@@ -254,26 +254,22 @@ class Bridge:
             threading.Thread(target=self._ask_reply, args=(key,), daemon=True).start()
 
     def _open_or_prompt(self, pkg, key):
-        """A clicked phone notification: open it in App Cast or native Direct Offstage; ask to boot GBOS only if needed."""
-        if gbos_running():
-            open_offstage(pkg, key)
+        """A clicked phone notification: open it in its own window on this PC (Offstage on the phone), never in GBOS's
+        cast window, whether GBOS runs or not. GBOS's own cast is only for what is opened inside GBOS."""
+        rep = open_notification(pkg, key)
+        if rep.get("status") == "opened":
             return
-        if try_open_direct(pkg, key):
-            return
-        if gbos_env.integration_only():
+        err = rep.get("error", "")
+        if err == "phone_locked":
+            _notify_info("Your phone is locked", "Unlock it (or open a phone app from the Phone Hub menu, which asks "
+                                                 "for your PIN), then click the notification again.")
+        elif err == "helper_outdated":
+            _notify_info("Could not open it on this PC", "The phone helper is out of date: press Re-arm in GBOS Cast, "
+                                                         "then click again.")
+        else:
             _notify_info("Could not open it on this PC",
-                         "The phone did not answer. Check that USB debugging is on, press Re-arm in GBOS Cast, then click again.")
-            return
-        if _boot_lock.locked():
-            return                     # already booting for an earlier click
-        try:
-            r = subprocess.run([os.path.join(os.path.dirname(os.path.abspath(__file__)), "gb-boot-prompt")],
-                               capture_output=True, timeout=600)
-        except (OSError, subprocess.SubprocessError) as e:
-            log(f"could not ask about booting GBOS: {e}")
-            return
-        if r.returncode == 0:
-            boot_and_open(pkg, key)
+                         "The phone did not answer. Check that USB debugging is on, press Re-arm in GBOS Cast, then "
+                         "click again.")
 
     def _on_closed(self, _c, _s, _p, _i, _sig, params):
         nid, reason = params.unpack()
@@ -411,89 +407,21 @@ class Bridge:
             pass
 
 
-_boot_lock = threading.Lock()      # one GBOS boot at a time
-
-
-def gbos_running():
-    if gbos_env.integration_only():
-        return False                   # GNOME Integration install: there is no GBOS here
-    return gbos_env.container_running()
-
-
 def _notify_info(summary, body):
     subprocess.run(["notify-send", "-a", "GBOS", "-i", "phone-symbolic", summary, body], capture_output=True)
 
 
-def _wait_for_cast_ready(log_offset, timeout=360):
-    """True once the App Cast supervisor has attached after this boot and the Cross-Device link is up."""
-    sup = gbos_env.run_path("gb-appcast-supervisor.log")
-    cds = gbos_env.run_path("gb-cds-state")
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        time.sleep(3)
-        try:
-            with open(sup, "rb") as f:
-                f.seek(log_offset if os.path.getsize(sup) >= log_offset else 0)
-                attached = b"attached to ambient" in f.read()
-            linked = open(cds).read().startswith("connected")
-        except OSError:
-            continue
-        if attached and linked:
-            return True
-    return False
-
-
-def boot_and_open(pkg, key):
-    """Boot GBOS in the background, then open the clicked notification once App Cast is attached."""
-    if not _boot_lock.acquire(blocking=False):
-        return
-    try:
-        sup = gbos_env.run_path("gb-appcast-supervisor.log")
-        offset = os.path.getsize(sup) if os.path.exists(sup) else 0
-        log("GBOS was off: booting it for a notification click")
-        subprocess.Popen(["setsid", "-f", "waydroid", "session", "start"], stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        _notify_info("Starting GBOS", "The notification will open when GBOS is ready (about a minute).")
-        if _wait_for_cast_ready(offset):
-            time.sleep(3)              # let the session finish wiring its hooks
-            open_offstage(pkg, key)
-        else:
-            log("GBOS did not become ready in time; notification not opened")
-            _notify_info("GBOS is taking a while", "Click the notification again once GBOS is up.")
-    except (OSError, subprocess.SubprocessError) as e:
-        log(f"boot-and-open failed: {e}")
-    finally:
-        _boot_lock.release()
-
-
-def try_open_direct(pkg, key=None):
-    """Open `pkg` (or its notification deep link when `key` is set) directly in native Offstage; True if opened."""
+def open_notification(pkg, key):
+    """Ask the link daemon to open a phone notification in its own window; its JSON reply ({} if it did not answer)."""
     if not pkg:
-        return False
+        return {}
     try:
-        with socket.create_connection(LINK_DAEMON, timeout=5) as s:
-            if key:
-                b64 = base64.b64encode(key.encode("utf-8")).decode("ascii")
-                s.sendall(f"OPEN_NOTIF {pkg} {b64}\n".encode())
-            else:
-                s.sendall(f"OPEN_APP {pkg}\n".encode())
-            rep = s.recv(512).decode("utf-8", "replace").strip()
-            return json.loads(rep).get("status") == "opened"
-    except (OSError, ValueError):
-        return False
-
-
-def open_offstage(pkg, key):
-    """Ask the link daemon to open this notification in a cast window (Offstage on the phone)."""
-    try:
-        with socket.create_connection(LINK_DAEMON, timeout=5) as s:
-            s.sendall(f"OPEN_NOTIF {pkg} {base64.b64encode(key.encode()).decode()}\n".encode())
-            rep = s.recv(256).decode("utf-8", "replace")
-        if "phone_locked" in rep:
-            _notify_info("Your phone is locked", "Unlock it (or open a phone app from the Phone Hub menu, which asks "
-                                                 "for your PIN), then click the notification again.")
-    except OSError as e:
+        with socket.create_connection(LINK_DAEMON, timeout=8) as s:
+            s.sendall(f"OPEN_NOTIF {pkg} {base64.b64encode(key.encode('utf-8')).decode('ascii')}\n".encode())
+            return json.loads(s.recv(512).decode("utf-8", "replace").strip() or "{}")
+    except (OSError, ValueError) as e:
         log(f"open failed: {e}")
+        return {}
 
 
 def main():
