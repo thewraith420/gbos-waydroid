@@ -529,11 +529,10 @@ def handle_client(conn, addr):
                 conn.sendall(b'{"error":"invalid_package"}\n')
             else:
                 mode, err = _native_offstage_status(arg)
+                # Always its own window on this PC, never GBOS's cast window, whether GBOS runs or not. A locked phone
+                # answers phone_locked, and the extension asks for the PIN.
                 if mode == "ok":
                     _open_offstage_popout(arg, return_home=False)
-                    conn.sendall((json.dumps({"status": "opened", "pkg": arg}) + "\n").encode())
-                elif _ambient_ready():          # GBOS's cast window asks for the unlock itself
-                    _open_app_in_cast(arg, force_standalone=force_standalone)
                     conn.sendall((json.dumps({"status": "opened", "pkg": arg}) + "\n").encode())
                 else:
                     conn.sendall((json.dumps({"error": err or "phone_unreachable"}) + "\n").encode())
