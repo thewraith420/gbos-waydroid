@@ -577,6 +577,7 @@ PHONEHUB_LIBS = [
     ("notify-send (notices)", "libnotify-bin", "cmd:notify-send"),
     ("zenity (reply box)", "zenity", "cmd:zenity"),
     ("WebDAV in Files", "gvfs-backends", "file:/usr/share/gvfs/mounts/dav.mount"),
+    ("QR code (phone pairing)", "python3-qrcode", "py:qrcode"),
 ]
 _GI_PROBE = """
 import sys
@@ -618,6 +619,9 @@ def phonehub_libs():
             ok = find_tool(rest) is not None
         elif kind == "file":
             ok = os.path.exists(rest)
+        elif kind == "py":
+            r = _out(["/usr/bin/python3", "-c", "import %s; print('yes')" % rest])
+            ok = (r or "").strip() == "yes"
         else:
             ok = found.get(probe)
         res.append((name, pkg, ok))

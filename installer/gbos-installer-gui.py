@@ -1062,10 +1062,9 @@ class Window(Adw.ApplicationWindow):
                  "up over <b>wireless debugging</b>, in one go.\n\n"
                  "<b>First, on the phone:</b> Settings → About phone → tap <i>Build number</i> seven times to unlock "
                  "Developer options, then Developer options → <b>Wireless debugging</b> on (phone and PC on the same "
-                 "Wi-Fi). Copy its <i>IP address &amp; Port</i> below. <b>The first time</b> this PC talks to the phone, "
-                 "tap <i>Pair device with pairing code</i> on that screen and copy the pairing IP:port and the 6-digit "
-                 "code too (both change every time that dialog opens). A USB cable with USB debugging works as well: "
-                 "leave the fields empty.\n\n"
+                 "Wi-Fi). Leave that screen open.\n\n"
+                 "<b>Then press Set up phone.</b> It finds the phone by itself. The first time, it shows a QR code: on "
+                 "the phone tap <i>Pair device with QR code</i> and scan it. Nothing to type.\n\n"
                  "<b>Set up phone</b> then installs the app (built by Prepare, signed with your own key), grants the "
                  "permissions it needs (changing developer settings for the Re-arm button, recording the phone's "
                  "sound, notifications), allows its notification access so a phone notification tapped on GBOS opens on "
@@ -1075,7 +1074,9 @@ class Window(Adw.ApplicationWindow):
                  "change is read back. Nothing else on the phone is touched; uninstalling GBOS Cast undoes all of it. "
                  "<b>Check phone</b> only reports.",
                  "Set up phone")
-        g = Adw.PreferencesGroup(title="Phone")
+        g = Adw.PreferencesGroup(title="Only if finding the phone does not work",
+                                 description="Type what the phone's Wireless debugging screen shows instead. The "
+                                             "pairing fields: tap Pair device with pairing code there.")
         addr = Adw.EntryRow(title="Wireless debugging IP address &amp; Port (e.g. 192.168.1.20:41234)")
         addr.set_text(self.cfg.get("phone_addr", ""))
         addr.connect("changed", lambda r: (self.cfg.__setitem__("phone_addr", r.get_text().strip()), save_config(self.cfg)))
@@ -1087,7 +1088,52 @@ class Window(Adw.ApplicationWindow):
         p.options.append(g)
         tool = REPO / "host" / "phonehub" / "gb-phone-setup.sh"
 
+        qr_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, halign=Gtk.Align.START)
+        p.results.append(qr_box)
+
+        def show_qr(payload):
+            """The pairing QR code, drawn from the matrix (no image libraries needed), on a white quiet zone."""
+            while (c := qr_box.get_first_child()) is not None:
+                qr_box.remove(c)
+            try:
+                import qrcode
+            except ImportError:
+                qr_box.append(Gtk.Label(xalign=0, wrap=True, label="The QR code needs python3-qrcode (the Check step "
+                                        "lists it). Without it, fill in the fields above instead."))
+                return
+            q = qrcode.QRCode(border=4)
+            q.add_data(payload)
+            q.make(fit=True)
+            m = q.get_matrix()
+            cell = 7
+            area = Gtk.DrawingArea(content_width=len(m) * cell, content_height=len(m) * cell)
+
+            def draw(_a, cr, _w, _h):
+                cr.set_source_rgb(1, 1, 1)
+                cr.paint()
+                cr.set_source_rgb(0, 0, 0)
+                for y, row in enumerate(m):
+                    for x, on in enumerate(row):
+                        if on:
+                            cr.rectangle(x * cell, y * cell, cell, cell)
+                cr.fill()
+            area.set_draw_func(draw)
+            head = Gtk.Label(xalign=0, wrap=True, use_markup=True,
+                             label="<b>Scan this with the phone</b>: Wireless debugging → <i>Pair device with QR "
+                                   "code</i>. Not needed if this PC is already paired with the phone; the output below "
+                                   "says which.")
+            qr_box.append(head)
+            qr_box.append(area)
+
         def argv(check):
+            if not self.cfg.get("phone_addr"):
+                # no address typed: find the phone, pairing by QR code if this PC is not paired with it yet
+                sys.path.insert(0, str(REPO / "host" / "phonehub" / "lib"))
+                import gbos_adb_pair
+                name, password = gbos_adb_pair.new_qr_secret()
+                show_qr(gbos_adb_pair.qr_payload(name, password))
+                a = [str(REPO / "host" / "phonehub" / "gb-phone-pair.py"), "--name", name, "--password", password]
+                return a + (["--check"] if check else ["--work", self.W])
             a = [str(tool)]
             if self.cfg.get("phone_addr"):
                 a += ["--connect", self.cfg["phone_addr"]]

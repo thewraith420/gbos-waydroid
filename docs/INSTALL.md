@@ -54,8 +54,13 @@ installer/gbos-install.py prepare --gnome --downloads "$D" --work "$W"
 host/install-host.sh integration --work "$W"
 host/install-host.sh gnome-extension
 sudo host/install-host.sh system firewall          # optional, recommended
-host/phonehub/gb-phone-setup.sh --connect IP:PORT --work "$W"   # see step 7 for the phone side
+host/phonehub/gb-phone-pair.py --work "$W"     # finds the phone; the first time, shows a QR code to scan
 ```
+
+On the phone, turn on Developer options → **Wireless debugging** first. `gb-phone-pair.py` finds the phone on the
+network by itself. If this PC isn't paired with it yet, it prints a QR code: tap **Pair device with QR code** on the
+phone's Wireless debugging screen and scan it. It then runs `gb-phone-setup.sh` on the phone. That needs
+`python3-qrcode`, which `check` lists.
 
 Then press **Re-arm touch forwarding** once in GBOS Cast on the phone. Keep **USB debugging** on: turning it off stops
 the phone helper.
