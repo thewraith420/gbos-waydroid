@@ -1602,6 +1602,40 @@ class Window(Adw.ApplicationWindow):
                 d.choose(self, None, answered)
 
         def go(_b):
+            # with no record every step runs (downloads, bake, a GBOS restart): ask first, mark-as-current the default
+            try:
+                r = subprocess.run([sys.executable, str(INSTALLER), "update", "plan", "--json"], capture_output=True,
+                                   text=True, timeout=60)
+                everything = json.loads(r.stdout).get("everything")
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                everything = False
+            if not everything:
+                start()
+                return
+            d = Adw.AlertDialog(
+                heading="No record of the installed version",
+                body="This install is from before the updater, so Update would run every step: downloads, Prepare, "
+                     "the root services, baking the overlay (GBOS restarts) and the rest.\n\nIf GBOS itself is "
+                     "current, mark it as up to date first: the phone services, the extension and the phone builds "
+                     "are still checked against this copy, and only what differs is updated.")
+            d.add_response("cancel", "Cancel")
+            d.add_response("all", "Run every step")
+            d.add_response("mark", "Mark as up to date")
+            d.set_response_appearance("mark", Adw.ResponseAppearance.SUGGESTED)
+            d.set_default_response("mark")
+            d.set_close_response("cancel")
+
+            def answered(dlg, res):
+                choice = dlg.choose_finish(res)
+                if choice == "all":
+                    start()
+                elif choice == "mark":
+                    self.run(p, [self.record_installed(),
+                                 Cmd(argv=[sys.executable, str(INSTALLER), "update", "status", "--json"],
+                                     capture=True, on_done=show_status)], mark=False)
+            d.choose(self, None, answered)
+
+        def start():
             state.update(relogin=False, phone=None)
             self.run(p, [Cmd(argv=[sys.executable, str(INSTALLER), "update", "pull"]),
                          Cmd(argv=[sys.executable, str(INSTALLER), "update", "plan", "--json"], capture=True,

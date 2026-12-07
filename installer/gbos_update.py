@@ -228,11 +228,18 @@ def build_plan(base, head):
     me = [sys.executable, os.path.join(HERE, "gbos-install.py")]
     host = os.path.join(ROOT, "host", "install-host.sh")
 
-    # 1. inputs and the work folder
-    if touched("sources.lock"):
+    # 1. inputs and the work folder. An update only refreshes downloads: a folder with none of the earlier inputs means
+    # the installer points somewhere else, and fetching there starts every download over (FOUND 2026-12-07: a 7 GB
+    # image started downloading into an empty default folder while the real inputs sat in another one).
+    have_inputs = os.path.isdir(D) and any(f.endswith(".verified") for f in os.listdir(D))
+    if not have_inputs and (touched("sources.lock") or touched("prebuilt.sha256")):
+        manual.append("The downloads folder %s holds none of the earlier downloads, so nothing was downloaded. If the "
+                      "installer points at the wrong folder, set the right one on the Download step; otherwise run "
+                      "Download." % D)
+    if have_inputs and touched("sources.lock"):
         steps.append({"id": "fetch", "title": "Download new pinned inputs",
                       "argv": me + ["fetch", "--downloads", D] + (["--gnome"] if gnome else [])})
-    if not gnome and cfg["source"] == "prebuilt" and touched("prebuilt.sha256"):
+    if have_inputs and not gnome and cfg["source"] == "prebuilt" and touched("prebuilt.sha256"):
         url = release_url()
         if url:
             steps.append({"id": "prebuilt", "title": "Download the new prebuilt binaries",
