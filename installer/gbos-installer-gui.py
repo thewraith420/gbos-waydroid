@@ -1106,18 +1106,17 @@ class Window(Adw.ApplicationWindow):
             q.make(fit=True)
             m = q.get_matrix()
             cell = 7
-            area = Gtk.DrawingArea(content_width=len(m) * cell, content_height=len(m) * cell)
-
-            def draw(_a, cr, _w, _h):
-                cr.set_source_rgb(1, 1, 1)
-                cr.paint()
-                cr.set_source_rgb(0, 0, 0)
-                for y, row in enumerate(m):
-                    for x, on in enumerate(row):
-                        if on:
-                            cr.rectangle(x * cell, y * cell, cell, cell)
-                cr.fill()
-            area.set_draw_func(draw)
+            # A plain RGB image, shown at its own size: drawing it with cairo would need python3-gi-cairo, which
+            # Ubuntu does not install by default (the QR code then simply did not appear).
+            n = len(m) * cell
+            row_bytes = []
+            for row in m:
+                line = b"".join((b"\x00\x00\x00" if on else b"\xff\xff\xff") * cell for on in row)
+                row_bytes.append(line * cell)
+            tex = Gdk.MemoryTexture.new(n, n, Gdk.MemoryFormat.R8G8B8, GLib.Bytes.new(b"".join(row_bytes)), n * 3)
+            area = Gtk.Picture.new_for_paintable(tex)
+            area.set_can_shrink(False)
+            area.set_size_request(n, n)
             head = Gtk.Label(xalign=0, wrap=True, use_markup=True,
                              label="<b>Scan this with the phone</b>: Wireless debugging → <i>Pair device with QR "
                                    "code</i>. Not needed if this PC is already paired with the phone; the output below "
