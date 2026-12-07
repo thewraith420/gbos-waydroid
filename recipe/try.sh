@@ -195,6 +195,12 @@ install -D -m 755 "$W/gb-firstboot.sh" /var/lib/waydroid/overlay/system/bin/gb-f
 install -D -m 755 "$W/unlock-signin" /var/lib/waydroid/overlay/system/bin/unlock-signin
 install -D -m 755 "$W/eval-js" /var/lib/waydroid/overlay/system/bin/eval-js
 install -D -m 644 "$W/zzz-googlebook-waydroid.rc" /var/lib/waydroid/overlay/system_ext/etc/init/zzz-googlebook-waydroid.rc
+# That rc starts the display services through these wrappers: without them sh exits 127, SurfaceFlinger and the
+# composer never start, and zygote restarts with them forever. bake-apps.sh installs them again with their optional
+# preload libraries; on their own they just exec the stock binaries.
+for f in gb-surfaceflinger.sh gb-hwcomposer.sh; do
+  install -D -m 755 "$W/$f" "/var/lib/waydroid/overlay/system/bin/$f"
+done
 
 # Vendor: Waydroid's image advertises 32-bit x86 (abilist32=x86, ro.zygote=zygote64_32), but the
 # Googlebook system is 64-bit only. Patch a copy (vendor-gb.img) to 64-bit only; original untouched.
