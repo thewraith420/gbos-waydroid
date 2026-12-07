@@ -152,6 +152,7 @@ do_phonehub() {
 
     mkdir -p "$PH"
     cp -a "$HERE/phonehub/." "$PH/"
+    [ -L "$HERE/phonehub/injector/.venv" ] && [ ! -e "$PH/injector/.venv/bin/python" ] && rm -f "$PH/injector/.venv"
     rm -rf "$PH/units"
     find "$PH" -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
     chmod 755 "$PH"/*.sh "$PH"/*.py "$PH"/injector/phone_agent.sh "$PH"/injector/resolve_cds_names.py
@@ -174,6 +175,8 @@ do_phonehub() {
         [ -f "$PH/touch/gb-touch.jar" ] || say "warning: no phone helper (gb-touch.jar): pass --work DIR from 'gbos-install.py prepare --gnome'"
     elif [ -z "$STAGE" ]; then
         if [ ! -x "$PH/injector/.venv/bin/python" ]; then
+            # a link or half-made folder left by an older copy (the repo once carried a developer's .venv link)
+            rm -rf "$PH/injector/.venv"
             say "creating the Python environment"
             python3 -m venv "$PH/injector/.venv"
         fi

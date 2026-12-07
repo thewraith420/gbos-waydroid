@@ -21,3 +21,4 @@ __pycache__/
 *.log
 .verified
 *.orig
+.venv
