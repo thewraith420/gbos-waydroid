@@ -48,7 +48,19 @@ from pathlib import Path
 
 APPDIR = Path(__file__).resolve().parent
 AGENT = "/data/local/tmp/gb-phone-agent.sh"
-TOUCH_JAR = Path(os.environ.get("GB_TOUCH_JAR") or APPDIR.parent / "touch" / "gb-touch.jar")
+def _touch_jar():
+    """The phone helper to push: GB_TOUCH_JAR, else next to these scripts (the installed copy), else the installed copy
+    when run from the repository (the installer runs the repository's gb-phone-setup.sh, which has no build)."""
+    if os.environ.get("GB_TOUCH_JAR"):
+        return Path(os.environ["GB_TOUCH_JAR"])
+    for p in (APPDIR.parent / "touch" / "gb-touch.jar",
+              Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "gbos/phonehub/touch/gb-touch.jar"):
+        if p.exists():
+            return p
+    return APPDIR.parent / "touch" / "gb-touch.jar"
+
+
+TOUCH_JAR = _touch_jar()
 TOUCH_REMOTE = "/data/local/tmp/gb-touch.jar"
 
 
@@ -711,11 +723,19 @@ def upgrade_helper(serial):
     phone but left a day-old helper running, and only Re-arm replaced it."""
     m = re.fullmatch(r"(\d{1,3}(?:\.\d{1,3}){3}):\d+", serial)
     token = gbos_env.agent_token()
-    if not m or not token or not TOUCH_JAR.exists():
+    if not m:
+        log(f"not checking the phone helper: {serial} is not a Wi-Fi connection (IP:PORT)")
+        return 4
+    if not token:
+        log("not checking the phone helper: this PC has no link token yet")
+        return 4
+    if not TOUCH_JAR.exists():
+        log(f"not checking the phone helper: no helper build at {TOUCH_JAR} (run Prepare and Host services first)")
         return 4
     phone_ip = m.group(1)
     port, caps = probe_touch_caps(phone_ip, token)
     if port is None:
+        log("the phone helper is not running: Re-arm in GBOS Cast starts it")
         return 4
     if not touch_outdated(port, caps):
         log(f"phone helper is current ({caps.split()[1] if len(caps.split()) > 1 else '?'})")

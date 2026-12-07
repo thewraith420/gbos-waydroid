@@ -199,7 +199,9 @@ if [ "$CHECK" = 0 ]; then
         *) bad "pairing failed (see above): without it nothing gets through between the phone and this PC" ;;
     esac
     # a helper already running from an older version is replaced here, so an update needs no Re-arm for it
-    rc=0; python3 "$HERE/injector/phone_rearm.py" --upgrade-helper "$SERIAL" || rc=$?
+    # the helper this PC would push: the work folder's fresh build when there is one
+    J=""; [ -n "$WORK" ] && [ -f "$WORK/touch_injector/build/gb-touch.jar" ] && J="$WORK/touch_injector/build/gb-touch.jar"
+    rc=0; GB_TOUCH_JAR="${J:-${GB_TOUCH_JAR:-}}" python3 "$HERE/injector/phone_rearm.py" --upgrade-helper "$SERIAL" || rc=$?
     case $rc in
         0) ok "phone helper updated to this PC's version" ;;
         4) : ;;
