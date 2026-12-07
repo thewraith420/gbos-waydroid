@@ -596,6 +596,12 @@ def handle(args, req):
             and TOUCH_JAR.exists()
             and touch_outdated(touch_port, touch_caps)
         )
+        if (req_upper.startswith("STATUS") and TOUCH_JAR.exists() and touch_outdated(touch_port, touch_caps)):
+            # The Re-arm button asks STATUS first and stops at "armed": say the helper is out of date instead, so it
+            # goes on to REARM (which switches wireless debugging on, so the new helper can be pushed).
+            log(f"agent is alive on {phone_ip}:{alive_port}, but the phone helper is older than this PC's: "
+                f"asking for a re-arm to update it")
+            return f"OUTDATED {alive_port}"
         if not need_touch_upgrade:
             log(f"agent is ALREADY alive on {phone_ip}:{alive_port}"
                 f"{f' (live touch :{touch_port})' if touch_port else ''} — touch forwarding is active")

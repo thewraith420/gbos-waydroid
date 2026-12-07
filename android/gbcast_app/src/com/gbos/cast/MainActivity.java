@@ -365,11 +365,16 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             Integer localPort = probeLocalAgent();
             if (localPort != null) {
-                runOnUiThread(() -> inputStatus.setText(
-                        "Touch forwarding: ALREADY ACTIVE \u2014 agent is armed and running on port "
-                                + localPort + "."));
-                try { ask(host, "STATUS"); } catch (Exception ignored) { }
-                return;
+                String st = "";
+                try { st = ask(host, "STATUS"); } catch (Exception ignored) { }
+                // "OUTDATED": the agent runs, but the PC has a newer helper for it: go on and re-arm.
+                if (!st.startsWith("OUTDATED")) {
+                    runOnUiThread(() -> inputStatus.setText(
+                            "Touch forwarding: ALREADY ACTIVE \u2014 agent is armed and running on port "
+                                    + localPort + "."));
+                    return;
+                }
+                runOnUiThread(() -> inputStatus.setText("Updating the phone helper \u2026"));
             }
 
             runOnUiThread(() -> inputStatus.setText("Re-arming via " + host + ":" + REARM_PORT + " \u2026"));
