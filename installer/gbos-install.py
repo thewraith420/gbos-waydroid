@@ -1277,18 +1277,32 @@ def stage_apps(a, W, D, lock, st, apps=None, framework_res_from=None):
             shutil.copyfile(jar(name), dst)
     # framework-res.apk comes from the user's own image, not from a download
     fr = os.path.join(tools, "framework-res.apk")
+    # Which one the apps were linked against: a GNOME Integration work folder later used for full GBOS must relink
+    # against the image's own resources, so a change of source rebuilds every app.
+    fr_src = os.path.join(tools, "framework-res.source")
+    want = "android-all" if framework_res_from else "image"
+    try:
+        had = open(fr_src).read().strip()
+    except OSError:
+        had = "image" if os.path.exists(fr) else ""
+    relink = os.path.exists(fr) and had != want
+    if relink:
+        say("framework resources change (%s -> %s): rebuilding the apps" % (had, want))
+        os.unlink(fr)
     if not os.path.exists(fr):
         if framework_res_from:
             shutil.copyfile(framework_res_from, fr)
         else:
             cat_erofs(os.path.join(W, "system_a.img"), "/system/framework/framework-res.apk", fr)
+        with open(fr_src, "w") as f:
+            f.write(want + "\n")
     todo = apps if apps is not None else list(APPS) + (APPS_PHONE_HUB if getattr(a, "phone_hub", False) else [])
     for app in todo:
         d = os.path.join(W, app)
         out = APK_OUT.get(app)
         built = os.path.join(d, "build", out) if out else None
         # Skip only a build that is newer than its sources (an update brings newer sources: rebuild those apps).
-        if built and os.path.exists(built) and os.path.getmtime(built) >= newest_source(W, app):
+        if not relink and built and os.path.exists(built) and os.path.getmtime(built) >= newest_source(W, app):
             say("skip   %s (built, up to date)" % app)
             continue
         say("build  %s" % app)
