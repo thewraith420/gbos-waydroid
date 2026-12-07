@@ -440,6 +440,33 @@ def start_agent(serial, token, want_port):
 TOUCH_REQUIRED_CAPS = ("key", "fg", "cast", "rediscover", "privacy", "keyframe", "vwatch", "lockprompt", "vscreen", "osize", "agentport", "waitok", "phonesize", "pocket", "battery", "dnd", "ring", "unlock", "desktop", "tablet", "desktopshade", "desktophome", "audioroute", "mirrorportrait", "offstage2", "offstageaudio", "offstagemulti", "offstagemodes", "offstagephonesize", "offstagephonedpi", "offstageallphonedpi", "files", "tlsunlock", "authdiscover", "tlscontrol", "applocal", "multipc", "appspull", "multipcnotifs", "offstagenotif", "offstagetakeover", "offstagephonetakeover", "netmove", "peerfind")
 
 
+def jar_caps(path):
+    """The capability list a helper build answers ping with (read from its dex), "" if unreadable."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            dex = b"".join(z.read(n) for n in z.namelist() if n.endswith(".dex"))
+    except (OSError, zipfile.BadZipFile):
+        return ""
+    m = re.search(rb"pong (v\d+ [a-z0-9 ]+)", dex)
+    return m.group(1).decode() if m else ""
+
+
+def best_touch_jar():
+    """A helper build on this PC new enough for TOUCH_REQUIRED_CAPS (GB_TOUCH_JAR first, then the installed copies),
+    or None. FOUND 2026-12-07: a stale work-folder build (v41) was chosen over the installed v49."""
+    seen = []
+    for p in (TOUCH_JAR, APPDIR.parent / "touch" / "gb-touch.jar",
+              Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "gbos/phonehub/touch/gb-touch.jar"):
+        if p in seen or not p.exists():
+            continue
+        seen.append(p)
+        caps = jar_caps(p).split()
+        if caps and all(c in caps for c in TOUCH_REQUIRED_CAPS):
+            return p
+    return None
+
+
 def touch_outdated(port, caps):
     return port is None or any(c not in caps.split() for c in TOUCH_REQUIRED_CAPS)
 
@@ -729,8 +756,9 @@ def upgrade_helper(serial):
     if not token:
         log("not checking the phone helper: this PC has no link token yet")
         return 4
-    if not TOUCH_JAR.exists():
-        log(f"not checking the phone helper: no helper build at {TOUCH_JAR} (run Prepare and Host services first)")
+    jar = best_touch_jar()
+    if jar is None:
+        log("not replacing the phone helper: this PC has no helper build new enough (run Prepare, then Host services)")
         return 4
     phone_ip = m.group(1)
     port, caps = probe_touch_caps(phone_ip, token)
@@ -741,7 +769,7 @@ def upgrade_helper(serial):
         log(f"phone helper is current ({caps.split()[1] if len(caps.split()) > 1 else '?'})")
         return 4
     log(f"phone helper is older than this PC's ({caps.split()[1] if len(caps.split()) > 1 else '?'}): replacing it")
-    adb("-s", serial, "push", str(TOUCH_JAR), TOUCH_REMOTE, timeout=60)
+    adb("-s", serial, "push", str(jar), TOUCH_REMOTE, timeout=60)
     adb("-s", serial, "push", str(APPDIR / "phone_agent.sh"), AGENT, timeout=60)
     adb("-s", serial, "shell", "chmod", "755", AGENT)
     r = adb("-s", serial, "shell", "sh", AGENT, "touch", token, _host_lan_ip() or "", timeout=60)

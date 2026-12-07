@@ -152,11 +152,13 @@ if [ "$CHECK" = 0 ]; then
             *Success*) ok "installed $(basename "$APK")"
                 # which build the phone has, so the installer's Update knows when the phone needs a newer one
                 mkdir -p "$GB_CONF" && sha256sum "$APK" | awk '{print $1}' >"$GB_CONF/phone-app.sha256" ;;
+            *INSTALL_FAILED_VERSION_DOWNGRADE*)
+                warn "the phone already has a newer GBOS Cast than this build; it was KEPT (run Prepare for the newer one)" ;;
             *INSTALL_FAILED_UPDATE_INCOMPATIBLE*|*"signatures do not match"*)
                 warn "a GBOS Cast signed with a different key is already installed; it was KEPT (this build was not"
                 say  "        installed). The steps below apply to the installed copy. To use this build instead, uninstall"
                 say  "        GBOS Cast on the phone first and run this again." ;;
-            *) bad "install failed: $(printf '%s' "$out" | tail -1)"; exit 1 ;;
+            *) bad "install failed: $(printf '%s\n' "$out" | grep -E 'Failure|failed|rror' | tail -1)"; exit 1 ;;
         esac
     fi
 fi

@@ -288,9 +288,9 @@ def phone_needs(app_changed):
         if app:
             reasons.append("GBOS Cast on the phone is older than this PC's build")
     helper = False
-    jar = os.path.join(W, "touch_injector", "build", "gb-touch.jar")
-    if os.path.isfile(jar):
-        os.environ.setdefault("GB_TOUCH_JAR", jar)
+    wjar = os.path.join(W, "touch_injector", "build", "gb-touch.jar")
+    if os.path.isfile(wjar):
+        os.environ.setdefault("GB_TOUCH_JAR", wjar)
     sys.path.insert(0, os.path.join(ROOT, "host", "phonehub", "injector"))
     try:
         import phone_rearm
@@ -298,8 +298,15 @@ def phone_needs(app_changed):
         if ip and token:
             port, caps = phone_rearm.probe_touch_caps(ip, token)
             if port is not None and phone_rearm.touch_outdated(port, caps):
-                helper = True
-                reasons.append("the phone helper is older (%s)" % (caps.split()[1] if len(caps.split()) > 1 else "?"))
+                jar = phone_rearm.best_touch_jar()
+                if jar is None:
+                    say("The phone helper is older than this version needs, and this PC has no newer build of it yet: "
+                        "Prepare builds it (run the whole Update, or Prepare and Host services).")
+                else:
+                    helper = True
+                    reasons.append("the phone helper is older (%s; this PC has %s)"
+                                   % (caps.split()[1] if len(caps.split()) > 1 else "?",
+                                      phone_rearm.jar_caps(jar).split()[0]))
             elif port is None:
                 say("The phone helper is not running (or the phone is away): Re-arm starts this PC's version.")
     except Exception as e:                      # the helper check is a convenience: never fail the update on it
@@ -362,6 +369,14 @@ def phone(app_changed):
             "as this PC), then try again. Skipping it is safe: the next Update (or Set up your phone) does it.")
         return NEED_PHONE
     say("found the phone at %s" % serial)
+    if not app:
+        # only the helper: replace it, without reinstalling the app or redoing the setup
+        rc = subprocess.run([sys.executable, os.path.join(ROOT, "host", "phonehub", "injector", "phone_rearm.py"),
+                             "--upgrade-helper", serial]).returncode
+        if rc == 4:
+            say("The helper was not replaced (see above): Re-arm in GBOS Cast starts this PC's version.")
+        _pending(rc not in (0, 4))
+        return 0 if rc in (0, 4) else rc
     rc = subprocess.run([os.path.join(ROOT, "host", "phonehub", "gb-phone-setup.sh"), "--connect", serial,
                          "--work", config()["work"]]).returncode
     _pending(rc != 0)
