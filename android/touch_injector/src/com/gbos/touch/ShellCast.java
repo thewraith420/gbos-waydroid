@@ -165,6 +165,7 @@ final class ShellCast {
                 hostIp = host;
                 hostChanged = true;
             }
+            if (host != null && !host.isEmpty()) hostSeenMs = System.currentTimeMillis();
             enabled = true;
             videoConnectFails = 0;
             discoverIntervalMs = DISCOVER_MIN_INTERVAL_MS;
@@ -827,14 +828,37 @@ final class ShellCast {
         System.out.println("PANEL normal (" + why + ")");
     }
 
-    static void updateHost(String peerIp) {
+    /** When the current PC (hostIp) last sent a command: while it keeps talking, the phone stays with it. */
+    static volatile long hostSeenMs;
+    /** A PC silent this long hands the phone over to the next paired PC that talks to it. */
+    static final long HOST_STICKY_MS = 60_000L;
+
+    static boolean hostFresh() {
+        return hostIp != null && System.currentTimeMillis() - hostSeenMs < HOST_STICKY_MS;
+    }
+
+    /**
+     * A paired PC talked to this helper. Several PCs can be paired, and each checks in every few seconds, so a plain
+     * command (status, battery, ...) only moves the phone to that PC when the current one has gone quiet; switching on
+     * every command would cut the current PC's sound and picture each time. force: the PC opened something (a cast or
+     * a phone window), so it becomes the current PC at once, and the phone's sound goes there.
+     */
+    static void updateHost(String peerIp, boolean force) {
         if (peerIp == null || peerIp.isEmpty()
                 || "127.0.0.1".equals(peerIp) || "::1".equals(peerIp)) {
             return;
         }
         synchronized (LIFECYCLE_LOCK) {
+            if (peerIp.equals(hostIp)) {
+                hostSeenMs = System.currentTimeMillis();
+                return;
+            }
+            if (!force && hostFresh()) return;
+            if (hostIp != null) System.out.println("SHELL_VIDEO current PC: " + hostIp + " -> " + peerIp
+                    + (force ? " (it opened a window)" : " (the previous one went quiet)"));
             if (!explicitStop && !enabled && hostIp == null) start(peerIp);
             else adoptHost(peerIp);
+            hostSeenMs = System.currentTimeMillis();
         }
     }
 
@@ -1255,7 +1279,7 @@ final class ShellCast {
      */
     static String trustedLaptop() {
         String h = hostIp;
-        if (h != null && (videoActive || audioLinked)) return h;
+        if (h != null && (videoActive || audioLinked || hostFresh())) return h;
         synchronized (FIND_LOCK) {
             String net = wifiAddresses();
             if (System.currentTimeMillis() - lastFoundMs >= 15_000L || !net.equals(lastFoundWifi)) {

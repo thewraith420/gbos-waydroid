@@ -286,18 +286,91 @@ def find_adbd(phone_ip, skip, lo, hi, bad_ports):
     return None, False
 
 
-def push_files_keystore(serial, token=None):
+def phone_link_token(serial):
+    """The link token the phone is paired under, "" if none: the one kept on the phone, else (a pairing from before
+    several PCs were possible) the one its running helper was started with."""
+    r = adb("-s", serial, "shell", "cat", gbos_files_tls.PHONE_LINK_TOKEN, "2>/dev/null")
+    tok = (r.stdout or "").strip()
+    if re.fullmatch(r"[0-9a-f]{32,}", tok):
+        return tok
+    r = adb("-s", serial, "shell",
+            "for p in $(pgrep -f com.gbos.touch.Main); do tr '\\0' ' ' < /proc/$p/cmdline; echo; done")
+    for line in (r.stdout or "").splitlines():
+        f = line.split()
+        if "com.gbos.touch.Main" in f:
+            i = f.index("com.gbos.touch.Main")
+            if len(f) > i + 2 and re.fullmatch(r"[0-9a-f]{32,}", f[i + 2]):
+                return f[i + 2]
+    return ""
+
+
+def paired_elsewhere(serial):
+    """True if the phone's helper trusts a PC other than this one (so pushing our own pairing would cut it off)."""
+    pin = gbos_files_tls.link_pin()
+    r = adb("-s", serial, "shell", "cat", gbos_files_tls.PHONE_LAPTOP_PIN, "2>/dev/null")
+    pins = {l.strip() for l in (r.stdout or "").splitlines() if re.fullmatch(r"[0-9a-f]{64}", l.strip())}
+    return bool(pins - {pin})
+
+
+def join_pairing(serial, replace=False):
+    """Pair this PC with the phone without unpairing the others. A phone can be paired with several PCs: they share
+    the phone's link token and the helper's key pair (both read from the phone over adb, which only a PC the phone
+    already trusts can reach), and each adds its own certificate to the phone's list. Returns "joined" (this PC took
+    the phone's pairing: its services must restart), "same" (already sharing it), "fresh" (the phone had none: ours
+    becomes the phone's), or None (the phone is paired with another PC whose pairing cannot be read)."""
+    phone_tok = phone_link_token(serial)
+    ours = gbos_env.agent_token()
+    if replace:
+        return "fresh"
+    if not phone_tok:
+        if paired_elsewhere(serial):
+            log("the phone is paired with another PC, and its pairing cannot be read (its helper is not running). "
+                "Press Re-arm in GBOS Cast while that PC is on, then pair this one again.")
+            return None
+        return "fresh"
+    if phone_tok == ours:
+        return "same"
+    r = subprocess.run(["adb", "-s", serial, "exec-out", "cat", gbos_files_tls.PHONE_KEYSTORE],
+                       capture_output=True, timeout=30)
+    if r.returncode != 0 or not r.stdout or not gbos_files_tls.adopt_keystore(r.stdout):
+        log("could not read the helper's key pair from the phone; nothing changed")
+        return None
+    path = os.path.join(gbos_env.STATE, "agent-token")
+    os.makedirs(gbos_env.STATE, exist_ok=True)
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(phone_tok + "\n")
+    os.replace(path + ".tmp", path)
+    log("joined the phone's existing pairing (the other paired PCs keep working)")
+    return "joined"
+
+
+def push_files_keystore(serial, token=None, fresh=False):
     """Give the phone both halves of the TLS link over adb (made here on first use; see gbos_files_tls): the helper its
-    key pair and our fingerprint, and the GBOS Cast app our fingerprint and link secret. Without them nothing gets
-    through: there is no plaintext fallback."""
+    key pair and the paired PCs' fingerprints (ours added), and the GBOS Cast app our fingerprint and link secret.
+    Without them nothing gets through: there is no plaintext fallback. fresh: this PC's pairing replaces the phone's
+    (the other PCs' fingerprints are dropped). Never overwrites a pairing this PC does not share: that would cut the
+    other PCs off (pairing again, join_pairing, joins it instead)."""
     ks = gbos_files_tls.ensure()
     pin = gbos_files_tls.link_pin()
     if not ks or not pin:
         log("ERROR: could not make the TLS identities (openssl missing?) — the phone link cannot work")
         return False
+    token = token or gbos_env.agent_token()
+    if not fresh:
+        phone_tok = phone_link_token(serial)
+        if phone_tok and phone_tok != token:
+            log("the phone is paired under another PC's pairing; not overwriting it. Run phone setup on this PC to "
+                "join it (both PCs then work).")
+            return False
     adb("-s", serial, "push", ks, gbos_files_tls.PHONE_KEYSTORE, timeout=30)
     adb("-s", serial, "shell", "chmod", "600", gbos_files_tls.PHONE_KEYSTORE)
-    adb("-s", serial, "shell", f"echo {pin} > {gbos_files_tls.PHONE_LAPTOP_PIN}")
+    adb("-s", serial, "shell", f"umask 077; echo {token} > {gbos_files_tls.PHONE_LINK_TOKEN}")
+    pf = gbos_files_tls.PHONE_LAPTOP_PIN
+    if fresh:
+        adb("-s", serial, "shell", f"echo {pin} > {pf}")
+    else:
+        adb("-s", serial, "shell", f"grep -qx {pin} {pf} 2>/dev/null || echo {pin} >> {pf}")
     return provision_app(serial, token)
 
 
@@ -328,8 +401,10 @@ def start_agent(serial, token, want_port):
     adb("-s", serial, "push", str(APPDIR / "phone_agent.sh"), AGENT, timeout=60)
     adb("-s", serial, "shell", "chmod", "755", AGENT)
     if TOUCH_JAR.exists():
+        if not push_files_keystore(serial, token):
+            # the phone is paired under another PC's pairing: starting the helper with our token would cut that PC off
+            return None, None
         adb("-s", serial, "push", str(TOUCH_JAR), TOUCH_REMOTE, timeout=60)
-        push_files_keystore(serial, token)
     else:
         log(f"WARN: {TOUCH_JAR} missing — live touch disabled (gestures use tap/swipe)")
     r = adb("-s", serial, "shell", "sh", AGENT, "start", token, str(want_port),
@@ -349,7 +424,7 @@ def start_agent(serial, token, want_port):
 # session start: "rediscover" (v8) is ShellCast finding the laptop again after a network change; "privacy" (v9) darkens
 # the phone panel while a cast window is open; "keyframe" (v10) keeps a still screen streaming so a new window
 # never waits for the screen to change.
-TOUCH_REQUIRED_CAPS = ("key", "fg", "cast", "rediscover", "privacy", "keyframe", "vwatch", "lockprompt", "vscreen", "osize", "agentport", "waitok", "phonesize", "pocket", "battery", "dnd", "ring", "unlock", "desktop", "tablet", "desktopshade", "desktophome", "audioroute", "mirrorportrait", "offstage2", "offstageaudio", "offstagemulti", "offstagemodes", "offstagephonesize", "offstagephonedpi", "offstageallphonedpi", "files", "tlsunlock", "authdiscover", "tlscontrol", "applocal")
+TOUCH_REQUIRED_CAPS = ("key", "fg", "cast", "rediscover", "privacy", "keyframe", "vwatch", "lockprompt", "vscreen", "osize", "agentport", "waitok", "phonesize", "pocket", "battery", "dnd", "ring", "unlock", "desktop", "tablet", "desktopshade", "desktophome", "audioroute", "mirrorportrait", "offstage2", "offstageaudio", "offstagemulti", "offstagemodes", "offstagephonesize", "offstagephonedpi", "offstageallphonedpi", "files", "tlsunlock", "authdiscover", "tlscontrol", "applocal", "multipc")
 
 
 def touch_outdated(port, caps):
@@ -537,9 +612,11 @@ def handle(args, req):
             if cert_rejected or serial:
                 break
             time.sleep(1.5)
+        if serial and not push_files_keystore(serial, args.token):
+            log("not upgrading the helper: the phone is paired under another PC's pairing (pair this PC to join it)")
+            serial = None
         if serial:
             adb("-s", serial, "push", str(TOUCH_JAR), TOUCH_REMOTE, timeout=60)
-            push_files_keystore(serial, args.token)
             adb("-s", serial, "push", str(APPDIR / "phone_agent.sh"), AGENT, timeout=60)
             adb("-s", serial, "shell", "chmod", "755", AGENT)
             r = adb("-s", serial, "shell", "sh", AGENT, "touch", args.token, _host_lan_ip() or "", timeout=60)
@@ -603,14 +680,22 @@ def handle(args, req):
     return f"OK {port}"
 
 
-def pair(serial):
-    """Pair the phone on adb with this PC (gb-phone-setup.sh): fingerprints and secrets both ways."""
-    return bool(push_files_keystore(serial, gbos_env.agent_token(create=True, renew_old=True)))
+def pair(serial, replace=False):
+    """Pair the phone on adb with this PC (gb-phone-setup.sh): fingerprints and secrets both ways. Joins the phone's
+    existing pairing when it has one, so other paired PCs keep working. Exit status: 0 paired, 3 paired by joining
+    (this PC's token changed: its services must restart), 1 failed."""
+    how = join_pairing(serial, replace)
+    if how is None:
+        return 1
+    token = gbos_env.agent_token(create=True, renew_old=(how == "fresh"))
+    if not push_files_keystore(serial, token, fresh=(how == "fresh")):
+        return 1
+    return 3 if how == "joined" else 0
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--pair":
-        sys.exit(0 if pair(sys.argv[2]) else 1)
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "--pair":
+        sys.exit(pair(sys.argv[2], replace=(sys.argv[3:] == ["--replace"])))
     ap = argparse.ArgumentParser()
     ap.add_argument("--phone", required=True, help="the phone's LAN IP")
     ap.add_argument("--token", required=True, help="token the re-armed agent must accept")

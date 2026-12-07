@@ -19,9 +19,14 @@ public class ProvisionReceiver extends BroadcastReceiver {
             setResultData("rejected");
             return;
         }
-        c.getSharedPreferences(Link.PREFS, Context.MODE_PRIVATE).edit()
-                .putString("pin", pin).putString("secret", secret).commit();
-        Log.i(CaptureService.TAG, "paired with the PC");
+        // A PC is added to the paired ones. A different secret means a fresh pairing (the PCs share one secret, which
+        // a joining PC takes from the phone), so the PCs paired under the old one are dropped.
+        android.content.SharedPreferences prefs = c.getSharedPreferences(Link.PREFS, Context.MODE_PRIVATE);
+        java.util.Set<String> pins = secret.equals(prefs.getString("secret", ""))
+                ? Link.pins(prefs) : new java.util.LinkedHashSet<String>();
+        pins.add(pin);
+        prefs.edit().putString("pins", String.join(",", pins)).remove("pin").putString("secret", secret).commit();
+        Log.i(CaptureService.TAG, "paired with a PC (" + pins.size() + " paired)");
         setResultData("paired");
     }
 }

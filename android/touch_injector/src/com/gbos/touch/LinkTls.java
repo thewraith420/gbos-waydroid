@@ -17,8 +17,9 @@ import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
 /**
- * Every connection the helper opens to the laptop (screen video, sound): TLS to a laptop presenting the certificate
- * whose fingerprint the laptop pushed over adb (PIN_FILE), then "GBLINK1 <link secret>" so the laptop knows it is us.
+ * Every connection the helper opens to the laptop (screen video, sound): TLS to a laptop presenting one of the
+ * certificates whose fingerprints the paired PCs pushed over adb (PIN_FILE, one per line: a phone can be paired with
+ * several PCs, which share the link secret), then "GBLINK1 <link secret>" so the laptop knows it is us.
  * No fingerprint file, a different certificate: no connection, and nothing is ever sent in clear. The laptop's half is
  * gbos_files_tls.accept_link.
  */
@@ -28,7 +29,7 @@ final class LinkTls {
     static final String PIN_FILE = "/data/local/tmp/gb-laptop.pin";
 
     static Socket connect(String host, int port, int timeoutMs) throws IOException {
-        final String pin = readPin();
+        final java.util.Set<String> pins = readPins();
         Socket raw = new Socket();
         try {
             raw.connect(new InetSocketAddress(host, port), timeoutMs);
@@ -40,9 +41,11 @@ final class LinkTls {
                 }
                 public void checkServerTrusted(X509Certificate[] chain, String a) throws CertificateException {
                     try {
-                        byte[] got = MessageDigest.getInstance("SHA-256").digest(chain[0].getEncoded());
-                        if (!MessageDigest.isEqual(hex(got).getBytes("US-ASCII"), pin.getBytes("US-ASCII")))
-                            throw new CertificateException("not the laptop this phone is paired with");
+                        String got = hex(MessageDigest.getInstance("SHA-256").digest(chain[0].getEncoded()));
+                        boolean known = false;
+                        for (String pin : pins)       // every one compared, so the time taken says nothing
+                            known |= MessageDigest.isEqual(got.getBytes("US-ASCII"), pin.getBytes("US-ASCII"));
+                        if (!known) throw new CertificateException("not a PC this phone is paired with");
                     } catch (CertificateException e) {
                         throw e;
                     } catch (Exception e) {
@@ -66,12 +69,15 @@ final class LinkTls {
         }
     }
 
-    private static String readPin() throws IOException {
+    private static java.util.Set<String> readPins() throws IOException {
+        java.util.Set<String> pins = new java.util.LinkedHashSet<>();
         try (BufferedReader r = new BufferedReader(new FileReader(PIN_FILE))) {
-            String l = r.readLine();
-            if (l != null && l.trim().matches("[0-9a-f]{64}")) return l.trim();
+            String l;
+            while ((l = r.readLine()) != null)
+                if (l.trim().matches("[0-9a-f]{64}")) pins.add(l.trim());
         }
-        throw new IOException("no laptop fingerprint in " + PIN_FILE + " (re-arm pushes it)");
+        if (pins.isEmpty()) throw new IOException("no laptop fingerprint in " + PIN_FILE + " (re-arm pushes it)");
+        return pins;
     }
 
     static String secret() throws Exception {

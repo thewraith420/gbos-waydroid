@@ -76,7 +76,40 @@ def client_context():
 
 PHONE_TLS_PORT = 8140
 
-PHONE_LAPTOP_PIN = "/data/local/tmp/gb-laptop.pin"      # the helper reads the laptop's fingerprint here (LinkTls)
+PHONE_LAPTOP_PIN = "/data/local/tmp/gb-laptop.pin"      # the paired PCs' fingerprints, one per line (LinkTls)
+# The link token, kept on the phone so that a second PC can join the pairing (it reads it over adb, like the helper's
+# key pair) instead of replacing it. Readable only by adb's shell user, as the key pair is.
+PHONE_LINK_TOKEN = "/data/local/tmp/gb-link.token"
+
+
+def adopt_keystore(data):
+    """Take the helper's key pair from the phone (a second PC joining the pairing): store it as ours and derive the
+    certificate we pin. True on success."""
+    d = tls_dir()
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    old = os.umask(0o077)
+    try:
+        tmp = keystore_path() + ".new"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        cert_tmp = cert_path() + ".new"
+        subprocess.run(["openssl", "pkcs12", "-in", tmp, "-nokeys", "-clcerts", "-passin", "pass:" + KEYSTORE_PASS,
+                        "-out", cert_tmp], check=True, capture_output=True, timeout=30)
+        with open(cert_tmp) as f:
+            if "BEGIN CERTIFICATE" not in f.read():
+                raise OSError("no certificate in the phone's key store")
+        os.replace(tmp, keystore_path())
+        os.replace(cert_tmp, cert_path())
+        return True
+    except (OSError, subprocess.SubprocessError):
+        for f in (keystore_path() + ".new", cert_path() + ".new"):
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+        return False
+    finally:
+        os.umask(old)
 
 
 def link_dir():

@@ -58,7 +58,12 @@ host/phonehub/gb-phone-setup.sh --connect IP:PORT --work "$W"   # see step 7 for
 ```
 
 Then press **Re-arm touch forwarding** once in GBOS Cast on the phone. Keep **USB debugging** on: turning it off stops
-the phone helper. To move to full GBOS later, follow the steps below. Installing the host services with `phonehub`
+the phone helper.
+
+**One phone, several PCs:** a phone already set up with another PC (full GBOS or GNOME Integration) stays paired with
+it. Setting up the phone on this PC joins that pairing, and both PCs work: each opens phone windows whenever you like,
+and the phone's sound goes to the PC that opened the latest window. The phone keeps a GBOS Cast built by the first PC,
+because Android only takes updates signed with the same key. `--replace-pairing` makes this PC the only one instead. To move to full GBOS later, follow the steps below. Installing the host services with `phonehub`
 replaces the integration ones.
 
 ## 1. Check the machine

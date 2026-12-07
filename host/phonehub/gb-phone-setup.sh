@@ -4,7 +4,7 @@
 #   gb-phone-setup.sh --connect IP:PORT --work W     install W/gbcast_app/build/gbcast.apk and set everything up
 #   gb-phone-setup.sh --connect IP:PORT --check      only report what is set up, change nothing
 #   first time on this PC: add  --pair IP:PORT --code 123456  (see below)
-#   other options: --apk FILE (instead of --work)   --serial S (an adb serial)
+#   other options: --apk FILE (instead of --work)   --serial S (an adb serial)   --replace-pairing (unpair other PCs)
 #
 # Before you run it, on the phone: Settings > About phone > tap Build number 7 times (Developer options), then
 # Developer options > Wireless debugging ON (phone and PC on the same Wi-Fi). The Wireless debugging screen shows the
@@ -21,8 +21,9 @@
 #   3. grants RECORD_AUDIO (the phone's sound is sent along with the picture) and POST_NOTIFICATIONS.
 #   4. allows its notification listener (a notification tapped on GBOS opens on the phone).
 #   5. pairs it with this PC: each end gets the other's certificate fingerprint, and the app a secret. Everything
-#      between them is encrypted and refused from anyone else. Run this again after reinstalling the app. A link token
-#      from before the encryption is replaced here.
+#      between them is encrypted and refused from anyone else. A phone already paired with another PC stays paired
+#      with it: this PC joins that pairing and both work (add --replace-pairing to make this PC the only one). Run
+#      this again after reinstalling the app. A link token from before the encryption is replaced here.
 #   6. opens the app.
 # Wireless debugging can be switched off again afterwards; Re-arm turns it on by itself for a few seconds when needed.
 # It does not touch anything else on the phone. Undo: uninstall GBOS Cast (that drops every grant with it).
@@ -35,11 +36,12 @@ LISTENER=$PKG/$PKG.NotifListener
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MIN_SDK=34
 
-WORK=""; APK=""; SERIAL=""; CHECK=0; CONNECT=""; PAIR=""; CODE=""
+WORK=""; APK=""; SERIAL=""; CHECK=0; CONNECT=""; PAIR=""; CODE=""; REPLACE=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --work) WORK="$2"; shift ;;
         --apk) APK="$2"; shift ;;
+        --replace-pairing) REPLACE=1 ;;
         --serial) SERIAL="$2"; shift ;;
         --connect) CONNECT="$2"; shift ;;
         --pair) PAIR="$2"; shift ;;
@@ -185,8 +187,17 @@ else bad "notification listener could not be allowed: Settings > Notifications >
 # ---- 5. pair with this PC --------------------------------------------------------------------------------------
 if [ "$CHECK" = 0 ]; then
     say "== 5. pairing GBOS Cast with this PC (the encrypted link)"
-    if python3 "$HERE/injector/phone_rearm.py" --pair "$SERIAL"; then ok "paired: both ends know each other's certificate"
-    else bad "pairing failed (see above): without it nothing gets through between the phone and this PC"; fi
+    # A phone paired with another PC keeps that pairing: this PC joins it, and both work (--replace-pairing instead
+    # makes this PC the only one).
+    rc=0; python3 "$HERE/injector/phone_rearm.py" --pair "$SERIAL" ${REPLACE:+--replace} || rc=$?
+    case $rc in
+        0) ok "paired: both ends know each other's certificate" ;;
+        3) ok "paired: joined the phone's existing pairing, so the other PCs paired with it keep working"
+           # this PC now uses the phone's link token: restart the services that hold the old one
+           systemctl --user try-restart gb-link-daemon gb-phone-bridge gb-audio gb-discover gb-phone-files \
+               gb-appcast gb-hub-link 2>/dev/null && ok "restarted this PC's phone services" ;;
+        *) bad "pairing failed (see above): without it nothing gets through between the phone and this PC" ;;
+    esac
 fi
 
 # ---- 6. open the app --------------------------------------------------------------------------------------------

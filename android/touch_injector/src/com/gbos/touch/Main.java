@@ -317,10 +317,10 @@ public class Main {
                 }
                 String[] p = line.trim().split("\\s+");
                 if (p.length < 2 || !token.equals(p[0])) continue;
-                ShellCast.updateHost(s.getInetAddress().getHostAddress());
+                ShellCast.updateHost(s.getInetAddress().getHostAddress(), false);
                 String v = p[1];
                 try {
-                    if (v.equals("ping")) { out.write("pong v43 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol applocal\n".getBytes()); out.flush(); }
+                    if (v.equals("ping")) { out.write("pong v44 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol applocal multipc\n".getBytes()); out.flush(); }
                     else if (v.equals("target") && p.length >= 3) {
                         if ("mirror".equals(p[2])) {
                             CONN_TARGET.set(1);
@@ -383,6 +383,7 @@ public class Main {
                         } else if ("offstage".equals(sub) && p.length >= 4) {
                             String act = p[3];
                             if ("start".equals(act) && p.length >= 9) {
+                                ShellCast.updateHost(s.getInetAddress().getHostAddress(), true);   // its window: its PC
                                 String host = p[4];
                                 int pt = Integer.parseInt(p[5]);
                                 int w = Integer.parseInt(p[6]);

@@ -16,9 +16,10 @@ import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
 /**
- * Every connection this app opens to the PC: TLS to a PC presenting the certificate it was paired with, then
- * "GBLINK1 <link secret>" so the PC knows it is this phone. The pairing arrives over adb (ProvisionReceiver). Not
- * paired, or a different certificate: no connection, and nothing is ever sent in clear.
+ * Every connection this app opens to a PC: TLS to a PC presenting one of the certificates it was paired with, then
+ * "GBLINK1 <link secret>" so the PC knows it is this phone. The pairings arrive over adb (ProvisionReceiver); a phone
+ * can be paired with several PCs, which share the link secret. Not paired, or an unknown certificate: no connection,
+ * and nothing is ever sent in clear.
  */
 final class Link {
     private Link() {}
@@ -27,14 +28,22 @@ final class Link {
 
     static boolean paired(Context c) {
         SharedPreferences p = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        return !p.getString("pin", "").isEmpty() && !p.getString("secret", "").isEmpty();
+        return !pins(p).isEmpty() && !p.getString("secret", "").isEmpty();
+    }
+
+    /** The paired PCs' certificate fingerprints ("pins", comma-separated; "pin" is the single one of app 1.15 and older). */
+    static java.util.Set<String> pins(SharedPreferences p) {
+        java.util.Set<String> out = new java.util.LinkedHashSet<>();
+        for (String s : (p.getString("pins", "") + "," + p.getString("pin", "")).split(","))
+            if (s.matches("[0-9a-f]{64}")) out.add(s);
+        return out;
     }
 
     static Socket connect(Context c, String host, int port, int timeoutMs) throws IOException {
         SharedPreferences p = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        final String pin = p.getString("pin", "");
+        final java.util.Set<String> pins = pins(p);
         String secret = p.getString("secret", "");
-        if (pin.isEmpty() || secret.isEmpty()) throw new IOException("not paired with a PC: run phone setup on the PC");
+        if (pins.isEmpty() || secret.isEmpty()) throw new IOException("not paired with a PC: run phone setup on the PC");
         Socket raw = new Socket();
         try {
             raw.connect(new InetSocketAddress(host, port), timeoutMs);
@@ -49,8 +58,10 @@ final class Link {
                         StringBuilder got = new StringBuilder(64);
                         for (byte b : MessageDigest.getInstance("SHA-256").digest(chain[0].getEncoded()))
                             got.append(Character.forDigit((b >> 4) & 15, 16)).append(Character.forDigit(b & 15, 16));
-                        if (!MessageDigest.isEqual(got.toString().getBytes("US-ASCII"), pin.getBytes("US-ASCII")))
-                            throw new CertificateException("not the PC this phone is paired with");
+                        boolean known = false;
+                        for (String pin : pins)       // every one compared, so the time taken says nothing
+                            known |= MessageDigest.isEqual(got.toString().getBytes("US-ASCII"), pin.getBytes("US-ASCII"));
+                        if (!known) throw new CertificateException("not a PC this phone is paired with");
                     } catch (CertificateException e) {
                         throw e;
                     } catch (Exception e) {
