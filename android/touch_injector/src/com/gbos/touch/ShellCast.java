@@ -1359,13 +1359,20 @@ final class ShellCast {
      * The token itself never travels here; a fresh challenge per probe stops replays.
      */
     static String discoverHost() {
+        List<String> found = discover(false);
+        return found.isEmpty() ? null : found.get(0);
+    }
+
+    /** discoverHost's probe; all: wait the whole window and return every PC that answered with a valid signature. */
+    static List<String> discover(boolean all) {
+        List<String> found = new ArrayList<>();
         DatagramSocket ds = null;
         try {
             ds = new DatagramSocket();
             ds.setBroadcast(true);
             ds.setSoTimeout(300);
             String token = Main.TOKEN;
-            if (token == null || token.isEmpty()) return null;
+            if (token == null || token.isEmpty()) return found;
             byte[] nb = new byte[16];
             new java.security.SecureRandom().nextBytes(nb);
             String nonce = hex(nb);
@@ -1404,7 +1411,10 @@ final class ShellCast {
                 if (!reply.startsWith("GBOSCAST ")) continue;
                 String[] f = reply.split(" ");
                 if (f.length == 4 && discoveryMacOk(token, nonce, f[1], f[2], f[3])) {
-                    return p.getAddress().getHostAddress();
+                    String ip = p.getAddress().getHostAddress();
+                    if (!found.contains(ip)) found.add(ip);
+                    if (!all) return found;
+                    continue;
                 }
                 System.out.println("SHELL_VIDEO ignored an unsigned/forged discovery reply from "
                         + p.getAddress().getHostAddress());
@@ -1414,8 +1424,58 @@ final class ShellCast {
         } finally {
             if (ds != null) ds.close();
         }
-        return null;
+        return found;
     }
+
+    private static volatile boolean peerFinderStarted;
+
+    /**
+     * Look for every paired PC on the network now and then, so each one can find the phone. A PC only learns where the
+     * phone is when the phone contacts it, and the phone used to look only when it had no working PC at all.
+     * FOUND 2026-12-07: at work, the phone kept serving the laptop that was already there and never looked again, so
+     * the other PC on the same Wi-Fi showed the phone as unreachable all day. Each PC that answers the signed probe
+     * records the phone's address (and checks it over TLS) and becomes a recent peer, so notifications reach it too.
+     * Looks right after joining another Wi-Fi network, then every five minutes.
+     */
+    static void startPeerFinder() {
+        if (peerFinderStarted) return;
+        peerFinderStarted = true;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String lastNet = "";
+                long lastLook = 0;
+                while (true) {
+                    try {
+                        String net = wifiAddresses();
+                        long now = System.currentTimeMillis();
+                        boolean moved = !net.equals(lastNet);
+                        if (!net.isEmpty() && (moved || now - lastLook >= PEER_LOOK_MS)) {
+                            if (moved) Thread.sleep(3000);      // let the new network settle (DHCP, routes)
+                            lastNet = wifiAddresses();
+                            lastLook = System.currentTimeMillis();
+                            for (String ip : discover(true)) {
+                                if (!PEER_SEEN_MS.containsKey(ip) && !ip.equals(hostIp))
+                                    System.out.println("SHELL_VIDEO found a paired PC on this network: " + ip);
+                                notePeer(ip);
+                            }
+                        } else if (net.isEmpty()) {
+                            lastNet = "";
+                        }
+                        Thread.sleep(15_000);
+                    } catch (InterruptedException e) {
+                        return;
+                    } catch (Throwable t) {
+                        System.out.println("SHELL_VIDEO peer search failed: " + t);
+                    }
+                }
+            }
+        }, "gb-peer-finder");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static final long PEER_LOOK_MS = 300_000L;
 
     private static boolean discoveryMacOk(String token, String nonce, String video, String input, String macHex) {
         try {
