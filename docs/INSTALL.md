@@ -317,7 +317,10 @@ update phone`, or **Set up your phone**) does it. When the GNOME extension chang
 **Later** at the end, since GNOME on Wayland loads an extension only at login; it never logs you out by itself.
 
 It remembers the installed version in `~/.config/gbos/installed.json`. An install made before the updater existed has
-no record yet, so its first update runs every step once.
+no record yet, so its first update runs every step once; if GBOS itself is current, **Mark as up to date** (or
+`gbos-install.py update record`) skips that. Some parts are checked directly, record or not: the phone services and
+the GNOME extension are reinstalled only when the installed files differ from this copy, and the phone apps are
+rebuilt when the work folder's build is older than their source.
 
 What it does, if you would rather do it by hand:
 

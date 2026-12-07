@@ -149,6 +149,60 @@ def phonehub_installed():
     return os.path.isdir(os.path.expanduser("~/.local/share/gbos/phonehub"))
 
 
+PHONE_BUILDS = (("gbcast_app", "gbcast_app/build/gbcast.apk"), ("touch_injector", "touch_injector/build/gb-touch.jar"))
+PH_DIR = os.path.expanduser("~/.local/share/gbos/phonehub")
+EXT_DIR = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+                       "gnome-shell", "extensions", EXT_UUID)
+
+
+def differs(src, dst, skip_top=()):
+    """Files of `src` whose copy under `dst` is missing or different (what an install would change)."""
+    import filecmp
+    out = []
+    for d, dirs, files in os.walk(src):
+        dirs[:] = [x for x in dirs if x not in ("__pycache__", ".venv") and not (d == src and x in skip_top)]
+        for f in files:
+            s = os.path.join(d, f)
+            if f.endswith(".pyc") or os.path.islink(s):
+                continue
+            rel = os.path.relpath(s, src)
+            try:
+                if not filecmp.cmp(s, os.path.join(dst, rel), shallow=False):
+                    out.append(rel)
+            except OSError:
+                out.append(rel)
+    return out
+
+
+def differs_file(a, b):
+    import filecmp
+    try:
+        return not filecmp.cmp(a, b, shallow=False)
+    except OSError:
+        return True
+
+
+def _newest(path):
+    newest = 0
+    for d, dirs, files in os.walk(path):
+        dirs[:] = [x for x in dirs if x != "build"]
+        for f in files:
+            try:
+                newest = max(newest, os.path.getmtime(os.path.join(d, f)))
+            except OSError:
+                pass
+    return newest
+
+
+def stale_phone_builds(W):
+    """Phone apps whose build in the work folder is missing or older than their source here. FOUND 2026-12-07: a
+    work folder last prepared days before held helper v41 while the source was v51, and git history (the installed
+    record) could not tell, so the phone update had nothing new to push."""
+    return [app for app, built in PHONE_BUILDS
+            if not os.path.isfile(os.path.join(W, built))
+            or os.path.getmtime(os.path.join(W, built)) < _newest(os.path.join(ROOT, "android", app))]
+
+
 def build_plan(base, head):
     """{"steps": [...], "manual": [...], "notes": [...]} for updating an install made from `base` to `head`."""
     cfg = config()
@@ -186,7 +240,9 @@ def build_plan(base, head):
         else:
             manual.append("The prebuilt binaries changed, and this clone has no GitHub origin to fetch them from: run "
                           "the Download step.")
-    if touched("android/", "recipe/", "assets/", "sources.lock", "prebuilt.sha256", "installer/gbos-install.py"):
+    phone_side = gnome or cfg["phone_hub"]
+    stale = stale_phone_builds(W) if phone_side else []
+    if stale or touched("android/", "recipe/", "assets/", "sources.lock", "prebuilt.sha256", "installer/gbos-install.py"):
         argv = me + ["prepare", "--downloads", D, "--work", W]
         if gnome:
             argv.append("--gnome")
@@ -195,6 +251,9 @@ def build_plan(base, head):
             if cfg["phone_hub"]:
                 argv.append("--phone-hub")
         steps.append({"id": "prepare", "title": "Prepare: rebuild what changed", "argv": argv})
+        if stale:
+            notes.append("The work folder's build of %s is older than its source here: Prepare rebuilds it."
+                         % " and ".join(stale))
 
     # 2. root services
     parts = system_parts()
@@ -228,11 +287,17 @@ def build_plan(base, head):
                       "which moves Android's data aside (it is not deleted). Nothing is lost by waiting."
                       % ", ".join(sorted(set(image_changed))))
 
-    # 4. the user services, the extension
-    if (phonehub_installed() or gnome) and touched("host/phonehub/", "host/install-host.sh", "android/touch_injector/"):
-        steps.append({"id": "phonehub", "title": "Reinstall the phone-link services",
-                      "argv": [host, "integration" if gnome else "phonehub", "--work", W]})
-    if ext_installed() and touched("host/gnome-extension/"):
+    # 4. the user services, the extension: what is installed is compared with this copy itself, so this works without
+    # a record and skips a reinstall that would change nothing
+    if phonehub_installed() or gnome:
+        jar = os.path.join(W, "touch_injector", "build", "gb-touch.jar")
+        changed = differs(os.path.join(ROOT, "host", "phonehub"), PH_DIR, skip_top=("units",))
+        if "touch_injector" in stale or (os.path.isfile(jar) and differs_file(jar, os.path.join(PH_DIR, "touch", "gb-touch.jar"))):
+            changed.append("touch/gb-touch.jar")
+        if changed or touched("host/install-host.sh"):
+            steps.append({"id": "phonehub", "title": "Reinstall the phone-link services",
+                          "argv": [host, "integration" if gnome else "phonehub", "--work", W]})
+    if ext_installed() and differs(os.path.join(ROOT, "host", "gnome-extension", EXT_UUID), EXT_DIR):
         steps.append({"id": "extension", "title": "Reinstall the GNOME extension", "argv": [host, "gnome-extension"]})
         notes.append("The GNOME extension changed: log out and back in to load the new version (GNOME on Wayland "
                      "cannot reload an extension in place).")
@@ -241,8 +306,8 @@ def build_plan(base, head):
                       "argv": ["setsid", "-f", "waydroid", "session", "start"]})
 
     # 5. the phone (after Prepare built the app and the services installed the new helper)
-    app_changed = touched("android/gbcast_app/")
-    if app_changed or touched("android/touch_injector/") or os.path.exists(PHONE_PENDING):
+    app_changed = touched("android/gbcast_app/") or "gbcast_app" in stale
+    if app_changed or touched("android/touch_injector/") or stale or os.path.exists(PHONE_PENDING):
         steps.append({"id": "phone", "kind": "phone", "title": "Update the phone (only what is older)",
                       "argv": me + ["update", "phone"] + (["--app-changed"] if app_changed else [])})
     if touched("installer/"):

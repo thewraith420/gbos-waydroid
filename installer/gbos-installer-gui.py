@@ -1501,6 +1501,17 @@ class Window(Adw.ApplicationWindow):
                 if plan["everything"]:
                     g3.add(status_row("Run every step once", "No record of the installed version yet (installed "
                                       "before the updater existed)", "info"))
+                    mark_row = Adw.ActionRow(
+                        title="Or mark this install as up to date",
+                        subtitle="If GBOS itself (the overlay and the root services) is current. The phone services, "
+                                 "the extension and the phone builds are still checked against this copy directly.")
+                    mark_btn = Gtk.Button(label="Mark as up to date", valign=Gtk.Align.CENTER)
+                    mark_btn.connect("clicked", lambda _b: self.run(
+                        p, [self.record_installed(),
+                            Cmd(argv=[sys.executable, str(INSTALLER), "update", "status", "--json"], capture=True,
+                                on_done=show_status)], mark=False))
+                    mark_row.add_suffix(mark_btn)
+                    g3.add(mark_row)
                 for step in plan["steps"]:
                     g3.add(status_row(step["title"], "asks for your password" if step.get("root") else "", "info"))
                 for m in plan["manual"]:
