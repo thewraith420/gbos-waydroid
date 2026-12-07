@@ -241,8 +241,19 @@ do_gnome_extension() {
     if [ -z "$STAGE" ] && [ "$START" = 1 ] && command -v gnome-extensions >/dev/null; then
         if gnome-extensions enable "$uuid" 2>/dev/null; then
             say "enabled GNOME extension $uuid"
+        elif command -v gsettings >/dev/null; then
+            # On Wayland the running shell only learns about a new extension at the next login, so "enable" fails;
+            # putting it on the list GNOME loads at login has the same effect, one login later.
+            local cur
+            cur=$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || echo "@as []")
+            case "$cur" in
+                *"'$uuid'"*) ;;
+                "@as []"|"[]") gsettings set org.gnome.shell enabled-extensions "['$uuid']" ;;
+                *) gsettings set org.gnome.shell enabled-extensions "${cur%]}, '$uuid']" ;;
+            esac
+            say "GNOME extension $uuid will load at your next login: log out and back in"
         else
-            say "note: could not enable $uuid automatically (if running on Wayland, log out/in then run: gnome-extensions enable $uuid)"
+            say "note: could not enable $uuid automatically (log out/in, then run: gnome-extensions enable $uuid)"
         fi
     fi
 }
