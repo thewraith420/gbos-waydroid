@@ -59,7 +59,7 @@ DEFAULTS = {"downloads": str(HOME / "gbos" / "dl"), "work": str(HOME / "gbos" / 
             "kernel_tree": "", "mode": "full", "done": {}}
 
 # The steps a GNOME Integration install goes through (the phone link without GBOS); the others are GBOS's own.
-GNOME_STEPS = {"mode", "check", "download", "prepare", "host", "phonesetup", "phone"}
+GNOME_STEPS = {"mode", "check", "download", "prepare", "host", "phonesetup", "phone", "update"}
 # Steps whose work differs between the two: done for one install type, they still have to run for the other (a GNOME
 # Integration prepare builds no GBOS image, its host step installs no App Cast). The phone steps carry over.
 PER_MODE_STEPS = {"check", "download", "prepare", "host"}
@@ -298,7 +298,7 @@ class Window(Adw.ApplicationWindow):
 
         for build in (self.page_mode, self.page_check, self.page_download, self.page_prepare, self.page_backup, self.page_build,
                       self.page_bake, self.page_host, self.page_mainuser, self.page_signin, self.page_phonesetup, self.page_phone,
-                      self.page_window_mode, self.page_doctor):
+                      self.page_window_mode, self.page_doctor, self.page_update):
             self.add_page(build())
 
         self.steps.connect("row-selected", self.on_select)
@@ -551,6 +551,10 @@ class Window(Adw.ApplicationWindow):
         return Cmd(script='mkdir -p "$(dirname "$1")"; setsid -f waydroid session start >"$1" 2>&1 </dev/null; '
                           'echo "Waydroid is starting (its log: $1). The first boot after a change is slow."',
                    args=[str(SESSION_LOG)], title="waydroid session start")
+
+    def record_installed(self):
+        """Remember which version of this copy is installed, so Update knows what changed since (installed.json)."""
+        return Cmd(argv=[sys.executable, str(INSTALLER), "update", "record"])
 
     def need_work(self, page, *files):
         missing = [f for f in files if not (Path(self.W) / f).exists()]
@@ -996,6 +1000,7 @@ class Window(Adw.ApplicationWindow):
             cmds.append(Cmd(argv=[str(REPO / "host" / "install-host.sh"), "integration", "--work", self.W]))
             if gnome and self.cfg["gnome_extension"]:
                 cmds.append(Cmd(argv=[str(REPO / "host" / "install-host.sh"), "gnome-extension"]))
+            cmds.append(self.record_installed())
             self.run(p, cmds, then=lambda: self.next_step(p))
 
         def go(_b):
@@ -1013,6 +1018,7 @@ class Window(Adw.ApplicationWindow):
                 if gnome and self.cfg["gnome_extension"]:
                     cmds.append(Cmd(argv=[str(REPO / "host" / "install-host.sh"), "gnome-extension"]))
             cmds.append(self.session_start())
+            cmds.append(self.record_installed())
             self.run(p, cmds, then=lambda: self.next_step(p))
         p.run_button.connect("clicked", go)
         return p
@@ -1372,6 +1378,89 @@ class Window(Adw.ApplicationWindow):
                 then=after,
             )
 
+        p.run_button.connect("clicked", go)
+        return p
+
+    def page_update(self):
+        p = Page(self, "update", "Update",
+                 "Brings this install up to date with a newer copy of GBOS. It pulls the new version with git (as you, "
+                 "never as root), then re-runs only the steps the changed files feed: Prepare rebuilds what changed, "
+                 "the services and the GNOME extension are reinstalled, and on a full install the overlay is baked "
+                 "again. Your Android data, your phone pairing and your settings stay.\n\n"
+                 "Two things are never done by themselves: <b>Build and reset</b> (it moves Android's data aside) and "
+                 "anything that needs you at the phone. If an update needs one of them, it says so at the end.",
+                 "Update")
+        check = Gtk.Button(label="Check for updates")
+        check.add_css_class("pill")
+        p.buttons.append(check)
+
+        def show_status(out, rc):
+            p.clear_results()
+            try:
+                st = json.loads(out)
+            except ValueError:
+                p.log.line("the update check printed no result (exit status %d)" % rc, "bad")
+                return
+            g = Adw.PreferencesGroup()
+            if not st.get("git"):
+                g.add(status_row("Cannot update this copy", st.get("message", ""), "warn"))
+                p.results.append(g)
+                return
+            plan = st["plan"]
+            if st["behind"]:
+                head = "%d new change(s)" % st["behind"]
+                sub = "on %s%s" % (st["upstream"], "" if st["fetched"] else " (offline: as last fetched)")
+            elif st["pending"]:
+                head, sub = "This copy is newer than what is installed", "Update installs it"
+            else:
+                head, sub = "Up to date", "Nothing to install"
+            g.add(status_row(head, sub, "warn" if (st["behind"] or st["pending"]) else "ok"))
+            p.results.append(g)
+            if st["commits"]:
+                ex = Adw.ExpanderRow(title="What's new", subtitle="%d change(s)" % len(st["commits"]))
+                for c in st["commits"][:40]:
+                    ex.add_row(Adw.ActionRow(title=GLib.markup_escape_text(c)))
+                g2 = Adw.PreferencesGroup()
+                g2.add(ex)
+                p.results.append(g2)
+            if st["behind"] or st["pending"]:
+                g3 = Adw.PreferencesGroup(title="Updating will")
+                if plan["everything"]:
+                    g3.add(status_row("Run every step once", "No record of the installed version yet (installed "
+                                      "before the updater existed)", "info"))
+                for step in plan["steps"]:
+                    g3.add(status_row(step["title"], "asks for your password" if step.get("root") else "", "info"))
+                for m in plan["manual"]:
+                    g3.add(status_row("By hand afterwards", m, "warn"))
+                p.results.append(g3)
+            p.expander.set_expanded(False)
+
+        check.connect("clicked", lambda _b: self.run(p, [Cmd(argv=[sys.executable, str(INSTALLER), "update", "status",
+                                                                    "--json"], capture=True, on_done=show_status)],
+                                                     mark=False))
+
+        def steps_from_plan(out, rc):
+            plan = json.loads(out)
+            cmds = []
+            for step in plan["steps"]:
+                if step.get("kind") == "session_stop":
+                    cmds.append(self.session_stop())
+                elif step.get("kind") == "session_start":
+                    cmds.append(self.session_start())
+                else:
+                    cmds.append(Cmd(argv=step["argv"], root=bool(step.get("root")), title=step["title"]))
+            cmds.append(self.record_installed())
+            tail = ["To do by hand: " + m for m in plan["manual"]] + ["Note: " + n for n in plan["notes"]]
+            if not plan["steps"]:
+                tail.insert(0, "Nothing to rebuild or reinstall.")
+            if tail:
+                cmds.append(Cmd(script='printf "%s\n" "$@"', args=tail, title="what is left"))
+            self.queue.extend(cmds)
+
+        def go(_b):
+            self.run(p, [Cmd(argv=[sys.executable, str(INSTALLER), "update", "pull"]),
+                         Cmd(argv=[sys.executable, str(INSTALLER), "update", "plan", "--json"], capture=True,
+                             on_done=steps_from_plan)], mark=False)
         p.run_button.connect("clicked", go)
         return p
 

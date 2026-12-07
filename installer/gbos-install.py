@@ -1528,8 +1528,14 @@ def cmd_gpu_prepare(a):
 
 # ---------------------------------------------------------------- main
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "update":       # its own small command set: see installer/gbos_update.py
+        sys.path.insert(0, HERE)
+        import gbos_update
+        return gbos_update.main(sys.argv[2:])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("update", help="update an installed GBOS from a newer copy of this repository "
+                                  "(update [status|pull|plan|apply|record]; see installer/gbos_update.py)")
     c = sub.add_parser("check", help="preflight")
     c.add_argument("--downloads")
     c.add_argument("--gnome", action="store_true", help="GNOME Integration: only the phone link, without GBOS (see host/install-host.sh integration)")

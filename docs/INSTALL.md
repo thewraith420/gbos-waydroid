@@ -304,6 +304,18 @@ Only for Intel + NVIDIA machines: [gpu/README.md](../gpu/README.md). Run `gpu/gb
 
 ## Updating
 
+The installer can do this for you, for a full GBOS install and for GNOME Integration alike: its **Update** step (or
+`installer/gbos-install.py update` in a terminal, as your normal user, never with sudo) pulls the new version with
+git and re-runs only the steps the changed files feed. `update status` shows what is new and what it would run,
+without changing anything. It never runs `try.sh` (Build and reset) and cannot update the phone without you: when an
+update needs either, it says so at the end. It needs a copy cloned with git; with a downloaded release, unpack the
+new one and run its installer.
+
+It remembers the installed version in `~/.config/gbos/installed.json`. An install made before the updater existed has
+no record yet, so its first update runs every step once.
+
+What it does, if you would rather do it by hand:
+
 * Newer scripts or apps from this repository: `git pull`, re-run `fetch` (new releases can need new tools), then
   `prepare` (it skips finished stages and rebuilds any app
   whose sources changed), stop Waydroid, `sudo ./bake-apps.sh`, start Waydroid. **Do not** re-run `try.sh` for this.
