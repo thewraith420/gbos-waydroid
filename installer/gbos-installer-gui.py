@@ -56,7 +56,10 @@ STATUS_ICON = {"ok": ("object-select-symbolic", "success"), "warn": ("dialog-war
 DEFAULTS = {"downloads": str(HOME / "gbos" / "dl"), "work": str(HOME / "gbos" / "work"),
             "backups": str(HOME / "gbos" / "backups"), "source": "prebuilt", "phone_hub": True, "bluetooth": False,
             "multi_windows": False, "gnome_extension": True, "firewall": True, "phone_addr": "", "addons": str(HOME / "gbos" / "addons"),
-            "kernel_tree": "", "done": {}}
+            "kernel_tree": "", "mode": "full", "done": {}}
+
+# The steps a GNOME Integration install goes through (the phone link without GBOS); the others are GBOS's own.
+GNOME_STEPS = {"mode", "check", "download", "prepare", "host", "phonesetup", "phone"}
 
 
 def load_config():
@@ -163,6 +166,7 @@ class Page:
 
     def __init__(self, win, key, title, blurb, run_label=None, destructive=False):
         self.win, self.key, self.title = win, key, title
+        self.on_mode = []            # callables run when the install type changes (GNOME Integration or full GBOS)
         self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, margin_top=24, margin_bottom=24,
                            margin_start=16, margin_end=16)
         head = Gtk.Label(label=title, xalign=0, wrap=True)
@@ -289,13 +293,14 @@ class Window(Adw.ApplicationWindow):
         add = getattr(Gtk, "style_context_add_provider_for_display", None) or Gtk.StyleContext.add_provider_for_display
         add(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
-        for build in (self.page_check, self.page_download, self.page_prepare, self.page_backup, self.page_build,
+        for build in (self.page_mode, self.page_check, self.page_download, self.page_prepare, self.page_backup, self.page_build,
                       self.page_bake, self.page_host, self.page_mainuser, self.page_signin, self.page_phonesetup, self.page_phone,
                       self.page_window_mode, self.page_doctor):
             self.add_page(build())
 
         self.steps.connect("row-selected", self.on_select)
-        first = next((i for i, p in enumerate(self.pages) if not self.cfg["done"].get(p.key)), 0)
+        self.apply_mode()
+        first = next((i for i, p in enumerate(self.pages) if self.in_mode(p) and not self.cfg["done"].get(p.key)), 0)
         self.steps.select_row(self.steps.get_row_at_index(first))
         self.connect("close-request", self.on_close)
 
@@ -308,7 +313,8 @@ class Window(Adw.ApplicationWindow):
         box = Gtk.Box(spacing=10, margin_top=6, margin_bottom=6)
         page.side_icon = Gtk.Image()
         page.side_icon.set_size_request(16, 16)
-        box.append(Gtk.Label(label="%d." % n, width_chars=3, xalign=1))
+        page.num_label = Gtk.Label(label="%d." % n, width_chars=3, xalign=1)
+        box.append(page.num_label)
         box.append(Gtk.Label(label=page.title, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
         box.append(page.side_icon)
         row = Gtk.ListBoxRow(child=box)
@@ -347,8 +353,30 @@ class Window(Adw.ApplicationWindow):
 
     def next_step(self, page):
         i = self.pages.index(page)
-        if i + 1 < len(self.pages):
-            self.steps.select_row(self.steps.get_row_at_index(i + 1))
+        for j in range(i + 1, len(self.pages)):
+            if self.in_mode(self.pages[j]):
+                self.steps.select_row(self.steps.get_row_at_index(j))
+                return
+
+    @property
+    def gnome(self):
+        """True for a GNOME Integration install: the phone link and its windows, without GBOS."""
+        return self.cfg.get("mode") == "gnome"
+
+    def in_mode(self, page):
+        return not self.gnome or page.key in GNOME_STEPS
+
+    def apply_mode(self):
+        """Show the steps of the chosen install type, renumber them, and let each page adjust its text."""
+        n = 0
+        for page in self.pages:
+            shown = self.in_mode(page)
+            page.row.set_visible(shown)
+            if shown:
+                n += 1
+                page.num_label.set_label("%d." % n)
+            for hook in page.on_mode:
+                hook(self.gnome)
 
     def set_busy(self, busy):
         self.spinner.set_spinning(busy)
@@ -516,6 +544,38 @@ class Window(Adw.ApplicationWindow):
 
     # ---- the steps -----------------------------------------------------------------------------------------------
 
+    def page_mode(self):
+        p = Page(self, "mode", "What to install",
+                 "<b>Full GBOS</b> runs the GBOS desktop (Android) in Waydroid, linked to your phone. It needs a recent "
+                 "CPU, about 8 GB of RAM, kernel support and a 10 GB download.\n\n"
+                 "<b>GNOME Integration</b> is for machines that cannot run full GBOS. It installs only the phone link "
+                 "and the GNOME top-bar extension: phone apps, Mirror and the phone's Desktop in their own windows, "
+                 "phone notifications with reply, the phone's files in Files, its sound on the PC, battery and Do Not "
+                 "Disturb. Android runs only on the phone, so there is no Waydroid, no Googlebook image and no kernel "
+                 "add-on: a 200 MB download builds the phone app and helper. What it leaves out needs GBOS itself: App "
+                 "Cast through Google's Cross-Device services, Continue On and the GBOS desktop. You can switch to Full "
+                 "GBOS later.",
+                 "Continue")
+        g = Adw.PreferencesGroup(title="Install type")
+        full = Adw.ActionRow(title="Full GBOS", subtitle="the GBOS desktop, linked to your phone")
+        gnome = Adw.ActionRow(title="GNOME Integration", subtitle="only the phone link, for less powerful machines")
+        r1 = Gtk.CheckButton(active=not self.gnome)
+        r2 = Gtk.CheckButton(group=r1, active=self.gnome)
+
+        def choose(b, v):
+            if b.get_active() and self.cfg.get("mode") != v:
+                self.cfg["mode"] = v
+                save_config(self.cfg)
+                self.apply_mode()
+        for row, radio, val in ((full, r1, "full"), (gnome, r2, "gnome")):
+            row.add_prefix(radio)
+            row.set_activatable_widget(radio)
+            radio.connect("toggled", choose, val)
+            g.add(row)
+        p.options.append(g)
+        p.run_button.connect("clicked", lambda _b: (self.mark(p, True), self.next_step(p)))
+        return p
+
     def page_check(self):
         p = Page(self, "check", "Check this machine",
                  "Looks for the tools, kernel options, CPU features, disk space and session type GBOS needs, and "
@@ -527,6 +587,11 @@ class Window(Adw.ApplicationWindow):
         g.add(folder_row(self, "Download folder", "downloads"))
         g.add(folder_row(self, "Work folder", "work"))
         p.options.append(g)
+        full_blurb = p.blurb.get_label()
+        p.on_mode.append(lambda gn: p.blurb.set_markup(
+            "Looks for the tools and libraries the phone link and its windows need, and tells you exactly what to "
+            "install. It changes nothing. GNOME Integration needs no Waydroid and no kernel add-ons. The two folders "
+            "below need about 1 GB between them." if gn else full_blurb))
 
         def show(out, rc):
             p.clear_results()
@@ -581,7 +646,8 @@ class Window(Adw.ApplicationWindow):
 
         def go(_b):
             self.run(p, [Cmd(argv=[sys.executable, str(INSTALLER), "check", "--json", "--downloads", self.D,
-                                   "--work", self.W], capture=True, ok=(0, 1, 2), on_done=show)],
+                                   "--work", self.W] + (["--gnome"] if self.gnome else []),
+                             capture=True, ok=(0, 1, 2), on_done=show)],
                      mark=False)
         p.run_button.connect("clicked", go)
         return p
@@ -715,8 +781,20 @@ class Window(Adw.ApplicationWindow):
             radio.connect("toggled", lambda b, v=val: b.get_active() and (self.cfg.__setitem__("source", v), save_config(self.cfg)))
             g.add(row)
         p.options.append(g)
+        full_blurb = p.blurb.get_label()
+
+        def on_mode(gn):
+            g.set_visible(not gn)
+            p.blurb.set_markup("Downloads about 200 MB: the Android build tools that build the GBOS Cast phone app and "
+                               "the phone helper. Every file is checked against <tt>sources.lock</tt>. No Googlebook "
+                               "image is needed." if gn else full_blurb)
+        p.on_mode.append(on_mode)
 
         def go(_b):
+            if self.gnome:
+                self.run(p, [Cmd(argv=[sys.executable, str(INSTALLER), "fetch", "--gnome", "--downloads", self.D])],
+                         then=lambda: self.next_step(p))
+                return
             cmds = [Cmd(argv=[sys.executable, str(INSTALLER), "fetch", "--downloads", self.D] +
                     (["--with-ndk"] if self.cfg["source"] == "ndk" else []))]
             if self.cfg["source"] == "prebuilt":
@@ -738,8 +816,21 @@ class Window(Adw.ApplicationWindow):
         g.add(switch_row(self, "Phone Hub", "Link GBOS to your Android phone: notifications, App Cast, files, and the "
                                             "desktop widget", "phone_hub"))
         p.options.append(g)
+        full_blurb = p.blurb.get_label()
+
+        def on_mode(gn):
+            g.set_visible(not gn)
+            p.blurb.set_markup("Builds the GBOS Cast phone app and the phone helper into the work folder (a few "
+                               "seconds). It changes nothing outside the two folders.\n\nIt creates the signing key "
+                               "<tt>svc_stub_apk/stub.p12</tt> in the work folder: <b>keep it</b>, the phone only "
+                               "accepts updates of GBOS Cast signed with the same key." if gn else full_blurb)
+        p.on_mode.append(on_mode)
 
         def go(_b):
+            if self.gnome:
+                self.run(p, [Cmd(argv=[sys.executable, str(INSTALLER), "prepare", "--gnome", "--downloads", self.D,
+                                       "--work", self.W])], then=lambda: self.next_step(p))
+                return
             argv = [sys.executable, str(INSTALLER), "prepare", "--downloads", self.D, "--work", self.W]
             argv += ["--prebuilt", str(Path(self.D) / "prebuilt")] if self.cfg["source"] == "prebuilt" else ["--ndk", "auto"]
             if self.cfg["phone_hub"]:
@@ -842,8 +933,9 @@ class Window(Adw.ApplicationWindow):
                  "afterwards. Details, ports and the trust model: <tt>host/README.md</tt>.",
                  "Install host services")
         g = Adw.PreferencesGroup()
-        g.add(switch_row(self, "Share the Bluetooth adapter", "Gives Android the host's Bluetooth (real devices, "
-                                                               "and Phone Hub's nearby discovery)", "bluetooth"))
+        bt = switch_row(self, "Share the Bluetooth adapter", "Gives Android the host's Bluetooth (real devices, "
+                                                             "and Phone Hub's nearby discovery)", "bluetooth")
+        g.add(bt)
         gnome = "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
         ext = switch_row(self, "Phone Hub in the GNOME top bar",
                          "A GNOME Shell extension: shows whether your phone is linked, opens the phone's Mirror or "
@@ -859,10 +951,31 @@ class Window(Adw.ApplicationWindow):
                         "Needs NetworkManager, which this system does not have.", "firewall")
         g.add(fw)
         p.options.append(g)
-        p.widget.connect("map", lambda *_a: fw.set_sensitive(nm and bool(self.cfg["phone_hub"])))
-        p.widget.connect("map", lambda *_a: ext.set_sensitive(gnome and bool(self.cfg["phone_hub"])))
+        p.widget.connect("map", lambda *_a: fw.set_sensitive(nm and (self.gnome or bool(self.cfg["phone_hub"]))))
+        p.widget.connect("map", lambda *_a: ext.set_sensitive(gnome and (self.gnome or bool(self.cfg["phone_hub"]))))
+        full_blurb = p.blurb.get_label()
+
+        def on_mode(gn):
+            bt.set_visible(not gn)
+            p.blurb.set_markup("Installs the phone-link services for your user from the work folder: phone windows, "
+                               "notifications, files, sound, and the re-arm server the phone app talks to. Nothing "
+                               "for Waydroid. Details, ports and the trust model: <tt>host/README.md</tt>."
+                               if gn else full_blurb)
+        p.on_mode.append(on_mode)
+
+        def go_gnome():
+            cmds = []
+            if self.cfg["firewall"] and shutil.which("nmcli"):
+                cmds.append(Cmd(root=True, args=[str(REPO / "host" / "install-host.sh"), "system", "firewall"],
+                                script='"$1" "${@:2}"', title="sudo host/install-host.sh system firewall"))
+            cmds.append(Cmd(argv=[str(REPO / "host" / "install-host.sh"), "integration", "--work", self.W]))
+            if gnome and self.cfg["gnome_extension"]:
+                cmds.append(Cmd(argv=[str(REPO / "host" / "install-host.sh"), "gnome-extension"]))
+            self.run(p, cmds, then=lambda: self.next_step(p))
 
         def go(_b):
+            if self.gnome:
+                return go_gnome()
             parts = ["system", "lan", "wifi"] + (["bt"] if self.cfg["bluetooth"] else [])
             if self.cfg["phone_hub"] and self.cfg["firewall"] and shutil.which("nmcli"):
                 parts.append("firewall")
@@ -1019,8 +1132,24 @@ class Window(Adw.ApplicationWindow):
         done.add_css_class("pill")
         done.connect("clicked", lambda _b: (self.mark(p, True), self.next_step(p)))
         p.buttons.append(done)
+        full_blurb = p.blurb.get_label()
+        p.on_mode.append(lambda gn: p.blurb.set_markup(
+            "With the phone set up (previous step), finish at the phone:\n\n"
+            "1. In <b>GBOS Cast</b> on the phone, press <b>Re-arm touch forwarding</b> once. It starts the agent "
+            "that sends the picture, sound and touch, and is needed again only after the phone reboots. Leave "
+            "<b>USB debugging</b> on: turning it off stops the agent. Wireless debugging can be switched off; Re-arm "
+            "turns it on by itself for a few seconds when it needs it.\n"
+            "2. Open the phone's Mirror, its Desktop or a phone app from the GNOME top bar. Phone notifications "
+            "show up on this PC, and clicking one opens it in a window. The phone's sound plays on the PC while a "
+            "phone window is open.\n\n"
+            "The button below shows the state of the phone-link services." if gn else full_blurb))
 
         def go(_b):
+            if self.gnome:
+                units = ["gb-link-daemon", "gb-phone-bridge", "gb-audio", "gb-discover", "gb-phone-files"]
+                self.run(p, [Cmd(argv=["systemctl", "--user", "--no-pager", "status"] + units,
+                                 ok=tuple(range(256)))], mark=False)
+                return
             tool = PHONEHUB / "appcast_up.sh"
             if not tool.exists():
                 p.log.clear()

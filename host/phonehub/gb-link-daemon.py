@@ -56,6 +56,8 @@ _wd_cache = {"t": 0.0, "v": False}
 
 def _waydroid_running(max_age=5.0):
     """True when the Waydroid session is RUNNING (cached briefly to keep 5 s status polling cheap)."""
+    if gbos_env.integration_only():
+        return False                   # GNOME Integration install: no Waydroid to ask
     now = time.monotonic()
     if now - _wd_cache["t"] < max_age:
         return _wd_cache["v"]
@@ -93,14 +95,16 @@ def _live_offstage_count():
 
 
 def get_status():
-    wd_up = _waydroid_running()
+    absent = gbos_env.integration_only()
+    wd_up = False if absent else _waydroid_running()
     off_n = _live_offstage_count()
     status = {
         "cds": "disconnected" if wd_up else "stopped",
         "phone": "none",
         "appcast": "inactive",
         "cast": "off",
-        "waydroid": "running" if wd_up else "stopped",
+        # "absent": a GNOME Integration install, where there is no GBOS to start (the extension hides its items)
+        "waydroid": "absent" if absent else ("running" if wd_up else "stopped"),
         "offstage": off_n,
     }
     batt = _phone_battery()

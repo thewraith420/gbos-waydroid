@@ -35,6 +35,12 @@ def _load_config():
 _load_config()
 
 
+def integration_only():
+    """True on a GNOME Integration install: the phone link and its windows without GBOS itself (no Waydroid image).
+    Set by host/install-host.sh integration as GB_INTEGRATION_ONLY=1 in gbos.env."""
+    return os.environ.get("GB_INTEGRATION_ONLY", "") in ("1", "yes", "true")
+
+
 def _run_dir():
     d = os.environ.get("GB_RUN")
     if not d:

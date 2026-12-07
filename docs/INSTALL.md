@@ -37,6 +37,30 @@ command-line steps below need neither.
 to root have been tested. Its root steps run the same scripts as below, but nobody has yet clicked through a whole clean
 install with it. If a step fails, its output pane shows the command, so you can run it in a terminal instead.
 
+### GNOME Integration: the phone link without GBOS
+
+For a machine that cannot run full GBOS (an older CPU, little RAM, no binder kernel support). It installs only the
+phone link and the GNOME top-bar extension. You get phone apps, Mirror and the phone's Desktop in their own windows,
+phone notifications with reply, the phone's files in Files, its sound on the PC, battery, and Do Not Disturb sync.
+Android runs only on the phone, so this needs no Waydroid, no Googlebook image and no kernel add-on: about 200 MB of
+build tools makes the GBOS Cast phone app and the phone helper. App Cast through Google's Cross-Device services,
+Continue On and the GBOS desktop need GBOS itself and are left out. In the graphical installer, choose **GNOME
+Integration** on the first page. On the command line:
+
+```sh
+installer/gbos-install.py check   --gnome
+installer/gbos-install.py fetch   --gnome --downloads "$D"
+installer/gbos-install.py prepare --gnome --downloads "$D" --work "$W"
+host/install-host.sh integration --work "$W"
+host/install-host.sh gnome-extension
+sudo host/install-host.sh system firewall          # optional, recommended
+host/phonehub/gb-phone-setup.sh --connect IP:PORT --work "$W"   # see step 7 for the phone side
+```
+
+Then press **Re-arm touch forwarding** once in GBOS Cast on the phone. Keep **USB debugging** on: turning it off stops
+the phone helper. To move to full GBOS later, follow the steps below. Installing the host services with `phonehub`
+replaces the integration ones.
+
 ## 1. Check the machine
 
 ```sh

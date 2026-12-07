@@ -369,9 +369,9 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         // 3) Footer actions
-        const desktopItem = new PopupMenu.PopupImageMenuItem('Open Full GBOS Desktop', 'computer-symbolic');
-        desktopItem.connect('activate', () => this._openFullDesktop());
-        this.menu.addMenuItem(desktopItem);
+        this._desktopItem = new PopupMenu.PopupImageMenuItem('Open Full GBOS Desktop', 'computer-symbolic');
+        this._desktopItem.connect('activate', () => this._openFullDesktop());
+        this.menu.addMenuItem(this._desktopItem);
 
         this._closeDesktopItem = new PopupMenu.PopupImageMenuItem('Close Desktop UI', 'window-close-symbolic');
         this._closeDesktopItem.connect('activate', () => this._closeDesktopUi());
@@ -699,23 +699,32 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             const [battLevel, battState] = String(data.battery ?? '').split(' ');
             const battSuffix = battLevel ? ` \u2022 ${battLevel}%${battState === 'charging' ? ' \u26A1' : ''}` : '';
             const phoneSuffix = rawPhone && rawPhone !== 'none' ? ` (${rawPhone})` : '';
-            const gbosRunning = waydroid !== 'stopped';
+            // 'absent': a GNOME Integration install (phone link only, no GBOS): its GBOS items are hidden.
+            const gbosAbsent = waydroid === 'absent';
+            const gbosRunning = waydroid === 'running';
+            if (this._desktopItem)
+                this._desktopItem.visible = !gbosAbsent;
             this._closeDesktopItem?.setSensitive(gbosRunning);
             this._shutdownGbosItem?.setSensitive(gbosRunning);
+            if (this._closeDesktopItem)
+                this._closeDesktopItem.visible = !gbosAbsent;
+            if (this._shutdownGbosItem)
+                this._shutdownGbosItem.visible = !gbosAbsent;
+            const gbosOff = gbosAbsent ? '' : ' \u2022 GBOS Off';
 
-            if (waydroid === 'stopped') {
+            if (waydroid === 'stopped' || gbosAbsent) {
                 if (cast === 'on' && offstage > 0) {
                     this._setDotClass('gbos-dot-live');
                     this._titleLabel.text = 'Phone \u2022 Direct Live';
-                    this._subLabel.text = `Offstage: ${offstage} ${offstage === 1 ? 'app' : 'apps'} \u2022 GBOS Off${phoneSuffix}${battSuffix}`;
+                    this._subLabel.text = `Offstage: ${offstage} ${offstage === 1 ? 'app' : 'apps'}${gbosOff}${phoneSuffix}${battSuffix}`;
                 } else if (cast === 'on') {
                     this._setDotClass('gbos-dot-direct');
                     this._titleLabel.text = 'Phone \u2022 Direct Mode';
-                    this._subLabel.text = `Offstage Ready \u2022 GBOS Off${phoneSuffix}${battSuffix}`;
+                    this._subLabel.text = `Offstage Ready${gbosOff}${phoneSuffix}${battSuffix}`;
                 } else {
                     this._setDotClass('gbos-dot-offline');
                     this._titleLabel.text = 'Phone \u2022 Offline';
-                    this._subLabel.text = 'Phone unreachable \u2022 GBOS Off';
+                    this._subLabel.text = `Phone unreachable${gbosOff}`;
                 }
             } else if (cds === 'connected') {
                 if (cast === 'off' || appcast === 'off') {

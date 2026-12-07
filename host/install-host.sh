@@ -2,6 +2,7 @@
 # Install (or remove) the host-side GBOS services.
 #
 #   host/install-host.sh phonehub [--no-start] [--work DIR] [--touch-jar FILE] [--prefix DIR]   as your normal user
+#   host/install-host.sh integration [--no-start] [--work DIR] [--touch-jar FILE] [--prefix DIR]  as your normal user
 #   host/install-host.sh gnome-extension [--no-start]                                        as your normal user
 #   sudo host/install-host.sh system [lan] [wifi] [bt]                                        as root
 #   host/install-host.sh <phonehub|gnome-extension|system ...> --remove
@@ -13,6 +14,11 @@
 #           widget link daemon, auto-stop. Needs adb on this host (see docs/TUTORIAL-adb.md) and a JDK (jdb).
 #           Copies the scripts to ~/.local/share/gbos/phonehub, builds a Python venv with the pinned frida,
 #           fetches the pinned frida-server (sha256-verified) and enables the user services.
+# integration  GNOME Integration: the phone link without GBOS (for machines that cannot run the full GBOS desktop).
+#           Phone apps in their own windows, Mirror, notifications, phone files, sound, battery, Do Not Disturb and
+#           the re-arm server. Leaves out everything that needs GBOS running: the Cross-Device link keeper, the App
+#           Cast session (and its frida), auto-stop, and the container's LAN / Wi-Fi services. Needs adb, no Waydroid.
+#           Writes GB_INTEGRATION_ONLY=1 to gbos.env, so the services and the GNOME extension do not offer GBOS.
 # system    Root services, each opt-in:
 #             lan   ipvlan NIC so phones on your LAN can see the container       (Phone Hub needs this)
 #             wifi  virtual Wi-Fi radio (mac80211_hwsim) for the container        (Phone Hub needs this)
@@ -34,7 +40,7 @@ while [ $# -gt 0 ]; do
         --touch-jar) TOUCH_JAR="$2"; shift ;;
         --work) WORK="$2"; shift ;;
         lan|wifi|bt|firewall) COMPONENTS+=("$1") ;;
-        -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
     shift
@@ -85,6 +91,9 @@ do_system() {
 
 # ---------------------------------------------------------------- phonehub (user)
 USER_UNITS=(gb-hub-link gb-appcast gb-audio gb-discover gb-link-daemon gb-autostop gb-phone-bridge gb-phone-files gb-network-trust)
+# GNOME Integration: the same minus the units that only work with GBOS running
+GBOS_ONLY_UNITS=(gb-hub-link gb-appcast gb-autostop)
+INTEGRATION=0
 
 lock_field() {   # lock_field NAME COLUMN  (1-based, '|' separated)
     awk -F'|' -v n="$1" -v c="$2" '{gsub(/^ +| +$/, "", $1)} $1 == n {gsub(/^ +| +$/, "", $c); print $c; exit}' "$LOCK"
@@ -115,6 +124,15 @@ do_phonehub() {
     if [ -n "$STAGE" ]; then PH="$STAGE/phonehub"; udir="$STAGE/units-user"; fi
     [ "$(id -u)" != 0 ] || [ -n "$STAGE" ] || die "run the phonehub part as your normal user, not root"
 
+    if [ "$INTEGRATION" = 1 ]; then
+        local keep=() g skip
+        for u in "${USER_UNITS[@]}"; do
+            skip=0; for g in "${GBOS_ONLY_UNITS[@]}"; do [ "$u" = "$g" ] && skip=1; done
+            [ "$skip" = 1 ] || keep+=("$u")
+        done
+        USER_UNITS=("${keep[@]}")
+    fi
+
     if [ "$REMOVE" = 1 ]; then
         for u in "${USER_UNITS[@]}"; do
             ctl --user disable --now "$u.service" 2>/dev/null || true
@@ -126,8 +144,8 @@ do_phonehub() {
     fi
 
     command -v adb >/dev/null || say "warning: adb not found. Install the adb package (docs/TUTORIAL-adb.md); the services need it."
-    command -v jdb >/dev/null || say "note: jdb not found (optional fallback for older images without native waydroid_lid; install default-jdk-headless if needed)."
-    if [ -z "$STAGE" ]; then
+    [ "$INTEGRATION" = 1 ] || command -v jdb >/dev/null || say "note: jdb not found (optional fallback for older images without native waydroid_lid; install default-jdk-headless if needed)."
+    if [ -z "$STAGE" ] && [ "$INTEGRATION" = 0 ]; then
         python3 -c "import venv, ensurepip" 2>/dev/null || die "python3-venv is missing (Debian/Ubuntu: sudo apt install python3-venv)"
         command -v curl >/dev/null && command -v xz >/dev/null || die "curl and xz-utils are needed"
     fi
@@ -140,7 +158,7 @@ do_phonehub() {
     if [ -n "$WORK" ]; then                       # the folder `gbos-install.py prepare` built
         [ -d "$WORK" ] || die "no such folder: $WORK"
         [ -z "$TOUCH_JAR" ] && [ -f "$WORK/touch_injector/build/gb-touch.jar" ] && TOUCH_JAR="$WORK/touch_injector/build/gb-touch.jar"
-        for h in dbexec userrestrict wallset; do
+        [ "$INTEGRATION" = 1 ] || for h in dbexec userrestrict wallset; do
             [ -f "$WORK/${h}_app/build/$h.apk" ] || die "$WORK/${h}_app/build/$h.apk is missing: run gbos-install.py prepare first"
             install -D -m 644 "$WORK/${h}_app/build/$h.apk" "$PH/helpers/$h.apk"
         done
@@ -151,7 +169,10 @@ do_phonehub() {
     fi
     say "installed scripts to $PH"
 
-    if [ -z "$STAGE" ]; then
+    if [ "$INTEGRATION" = 1 ]; then
+        say "GNOME Integration: no Python environment or frida-server needed (they are for the App Cast session in GBOS)"
+        [ -f "$PH/touch/gb-touch.jar" ] || say "warning: no phone helper (gb-touch.jar): pass --work DIR from 'gbos-install.py prepare --gnome'"
+    elif [ -z "$STAGE" ]; then
         if [ ! -x "$PH/injector/.venv/bin/python" ]; then
             say "creating the Python environment"
             python3 -m venv "$PH/injector/.venv"
@@ -172,6 +193,12 @@ do_phonehub() {
     local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/gbos/gbos.env"
     [ -n "$STAGE" ] && cfg="$STAGE/gbos.env"
     if [ ! -e "$cfg" ]; then install -D -m 600 "$HERE/config/gbos.env.example" "$cfg"; say "wrote $cfg (all defaults commented out)"; fi
+    # The mode is recorded in gbos.env; a later full phonehub install turns it off again.
+    sed -i '/^GB_INTEGRATION_ONLY=/d' "$cfg"
+    if [ "$INTEGRATION" = 1 ]; then
+        echo "GB_INTEGRATION_ONLY=1" >> "$cfg"
+        say "recorded GNOME Integration mode in $cfg"
+    fi
 
     ctl --user daemon-reload
     if [ "$START" = 1 ]; then
@@ -179,7 +206,8 @@ do_phonehub() {
             ctl --user enable "$u.service"
             ctl --user restart "$u.service"
         done
-        say "started. Status:  $PH/appcast_up.sh status"
+        if [ "$INTEGRATION" = 1 ]; then say "started. Status:  systemctl --user status gb-link-daemon gb-phone-bridge"
+        else say "started. Status:  $PH/appcast_up.sh status"; fi
     else
         for u in "${USER_UNITS[@]}"; do ctl --user enable "$u.service"; done
         say "enabled but not started (--no-start). Start with:  systemctl --user start ${USER_UNITS[*]/%/.service}"
@@ -222,6 +250,7 @@ do_gnome_extension() {
 case "$MODE" in
     system)          do_system ;;
     phonehub)        do_phonehub ;;
+    integration)     INTEGRATION=1; do_phonehub ;;
     gnome-extension) do_gnome_extension ;;
-    *) sed -n '2,23p' "$0"; exit 2 ;;
+    *) sed -n '2,27p' "$0"; exit 2 ;;
 esac

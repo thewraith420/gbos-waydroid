@@ -199,6 +199,10 @@ class Bridge:
             return
         if try_open_direct(pkg):
             return
+        if gbos_env.integration_only():
+            _notify_info("Could not open it on this PC",
+                         "The phone did not answer. Check that USB debugging is on, press Re-arm in GBOS Cast, then click again.")
+            return
         if _boot_lock.locked():
             return                     # already booting for an earlier click
         try:
@@ -349,6 +353,8 @@ _boot_lock = threading.Lock()      # one GBOS boot at a time
 
 
 def gbos_running():
+    if gbos_env.integration_only():
+        return False                   # GNOME Integration install: there is no GBOS here
     try:
         r = subprocess.run(["waydroid", "status"], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):

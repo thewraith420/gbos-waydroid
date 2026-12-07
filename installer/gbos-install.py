@@ -36,6 +36,8 @@ LOCK = os.path.join(ROOT, "sources.lock")
 CORE = ["googlebook_recovery", "waydroid_atv_system", "waydroid_atv_vendor", "chromium_webview"]
 TOOLS = ["tool_aapt2", "tool_apksig", "tool_r8", "tool_android_all", "tool_smali", "tool_baksmali"]
 NVIDIA = ["waydroid_nvidia_host", "waydroid_nvidia_guest"]
+# GNOME Integration (phone link without GBOS): only what builds GBOS Cast and the phone helper. No Googlebook image.
+GNOME_TOOLS = ["tool_aapt2", "tool_apksig", "tool_r8", "tool_android_all"]
 
 # Rough scratch need in GiB (downloads ~9.6, extracted partitions ~8, donor tree ~3, headroom).
 NEED_DOWNLOAD_GIB, NEED_WORK_GIB = 10, 25
@@ -656,6 +658,8 @@ def cmd_check(a):
     global _QUIET
     if a.json:
         _QUIET = True
+    if getattr(a, "gnome", False):
+        return check_gnome(a)
     rep = Report()
     bad = 0
     pm = package_manager()
@@ -907,6 +911,70 @@ def cmd_check(a):
     return 1 if bad else 0
 
 
+def check_gnome(a):
+    """`check --gnome`: what a GNOME Integration install needs. No Waydroid, kernel add-ons or CPU instruction sets:
+    Android runs only on the phone."""
+    global _QUIET
+    rep = Report()
+    bad = 0
+    pm = package_manager()
+    missing_pkgs = {}
+    say("GNOME Integration (the phone link without GBOS):")
+    desk = os.environ.get("XDG_CURRENT_DESKTOP", "")
+    if "GNOME" in desk.upper():
+        say("  %-24s ok (%s)" % ("desktop", desk))
+        rep.add("machine", "desktop", "ok", desk)
+    else:
+        say("  %-24s %s: the top-bar extension is GNOME only; phone windows and notifications still work"
+            % ("desktop", desk or "unknown"))
+        rep.add("machine", "desktop", "warn", "%s: the top-bar extension needs GNOME" % (desk or "unknown"))
+    say("tools:")
+    for t, logical, use in [("javac", "jdk", "build"), ("keytool", "jdk", "build"), ("java", "jdk", "build"),
+                            ("adb", "adb", "build"), ("curl", "curl", "build")]:
+        p = find_tool(t)
+        pkg = pkg_name(pm, logical)
+        if p:
+            say("  %-24s %s" % (t, p))
+            rep.add("tools", t, "ok", p)
+            continue
+        say("  %-24s MISSING  (package: %s)" % (t, pkg))
+        rep.add("tools", t, "fail", "missing", package=pkg, needed_for="gnome")
+        missing_pkgs.setdefault(pkg, "gnome")
+        bad += 1
+    say("phone windows and services:")
+    for name, deb, ok in phonehub_libs():
+        if ok:
+            say("  %-24s ok" % name)
+            rep.add("tools", name, "ok", "present")
+            continue
+        state = "MISSING" if ok is False else "unknown"
+        say("  %-24s %s  (Debian/Ubuntu package: %s)" % (name, state, deb))
+        rep.add("tools", name, "fail" if ok is False else "warn", state.lower(), package=deb, needed_for="gnome")
+        if ok is False:
+            bad += 1
+            if pm in ("apt", None):
+                for one in deb.split():
+                    missing_pkgs.setdefault(one, "gnome")
+    nm = find_tool("nmcli")
+    say("  %-24s %s" % ("NetworkManager", "ok" if nm else "absent (the trusted-networks firewall needs it; optional)"))
+    rep.add("tools", "NetworkManager", "ok" if nm else "info", "present" if nm else "absent: firewall option unavailable")
+    install = None
+    if missing_pkgs:
+        install = "%s %s" % (PKG_INSTALL.get(pm, "sudo apt install"), " ".join(sorted(missing_pkgs)))
+        say("")
+        say("install the missing packages:")
+        say("    " + install)
+    say("")
+    say("RESULT: %s" % ("ready" if not bad else "%d problem(s) above" % bad))
+    if a.json:
+        _QUIET = False
+        print(json.dumps({"schema": 1, "mode": "gnome", "kernel": os.uname().release, "result": "ready" if not bad else "problems", "problems": bad,
+                          "package_manager": pm, "missing_packages": {"build": [], "phonehub": sorted(missing_pkgs)},
+                          "install_command": install, "addons_needed": [], "kernel_build": None,
+                          "checks": rep.items}, indent=2))
+    return 1 if bad else 0
+
+
 # ---------------------------------------------------------------- fetch
 def download(entry, dest_dir):
     os.makedirs(dest_dir, exist_ok=True)
@@ -966,7 +1034,10 @@ def download(entry, dest_dir):
 
 def cmd_fetch(a):
     lock = parse_lock()
-    names = CORE + TOOLS + (NVIDIA if a.with_nvidia else []) + (["android_ndk_r27c"] if a.with_ndk else [])
+    if getattr(a, "gnome", False):
+        names = list(GNOME_TOOLS)
+    else:
+        names = CORE + TOOLS + (NVIDIA if a.with_nvidia else []) + (["android_ndk_r27c"] if a.with_ndk else [])
     for n in names:
         if n not in lock:
             die("sources.lock has no entry %r" % n)
@@ -1142,6 +1213,8 @@ def stage_native(a, W):
 APPS = ["svc_stub_apk", "audioctl_app", "bthal_app", "ethcfg_app", "fakewifi_app", "lan_wifi_overlay",
         "dbexec_app", "userrestrict_app", "wallset_app", "waydroid_platform", "continuity_bridge", "gb_helpers"]
 APPS_PHONE_HUB = ["gbcast_app", "gbhub_widget", "touch_injector"]
+# GNOME Integration: svc_stub_apk first, only for the signing key and signer it makes (its own APK is not used)
+GNOME_APPS = ["svc_stub_apk", "gbcast_app", "touch_injector"]
 APK_OUT = {"svc_stub_apk": "serviceability-stub.apk", "audioctl_app": "audioctl.apk", "bthal_app": "bthal.apk",
            "ethcfg_app": "ethcfg.apk", "fakewifi_app": "fakewifi.apk", "lan_wifi_overlay": "lan-wifi-overlay.apk",
            "dbexec_app": "dbexec.apk", "userrestrict_app": "userrestrict.apk", "wallset_app": "wallset.apk",
@@ -1176,8 +1249,10 @@ def stage_smali(W, D, lock):
     return tools
 
 
-def stage_apps(a, W, D, lock, st):
-    """Lay out the toolchain where the apps' build.sh expect it and build + sign the system apps."""
+def stage_apps(a, W, D, lock, st, apps=None, framework_res_from=None):
+    """Lay out the toolchain where the apps' build.sh expect it and build + sign the system apps.
+    apps: the list to build (default: the GBOS set, plus Phone Hub's with --phone-hub). framework_res_from: a file to
+    link the apps' resources against instead of the user's own image's framework-res.apk."""
     if not shutil.which("javac") or not shutil.which("keytool"):
         die("a JDK (javac, keytool) is needed to build the apps: install default-jdk-headless")
     tools = os.path.join(W, "svc_analysis", "tools")
@@ -1199,8 +1274,11 @@ def stage_apps(a, W, D, lock, st):
     # framework-res.apk comes from the user's own image, not from a download
     fr = os.path.join(tools, "framework-res.apk")
     if not os.path.exists(fr):
-        cat_erofs(os.path.join(W, "system_a.img"), "/system/framework/framework-res.apk", fr)
-    todo = list(APPS) + (APPS_PHONE_HUB if getattr(a, "phone_hub", False) else [])
+        if framework_res_from:
+            shutil.copyfile(framework_res_from, fr)
+        else:
+            cat_erofs(os.path.join(W, "system_a.img"), "/system/framework/framework-res.apk", fr)
+    todo = apps if apps is not None else list(APPS) + (APPS_PHONE_HUB if getattr(a, "phone_hub", False) else [])
     for app in todo:
         d = os.path.join(W, app)
         out = APK_OUT.get(app)
@@ -1218,6 +1296,8 @@ def stage_apps(a, W, D, lock, st):
 
 
 def cmd_prepare(a):
+    if getattr(a, "gnome", False):
+        return prepare_gnome(a)
     for t in ("fsck.erofs", "dump.erofs", "unzip", "patchelf"):
         if not find_tool(t):
             die("%s not found; run: gbos-install.py check" % t)
@@ -1320,6 +1400,31 @@ def cmd_prepare(a):
     return 0
 
 
+def prepare_gnome(a):
+    """`prepare --gnome`: build only GBOS Cast (the phone app) and the phone helper, for a GNOME Integration install.
+    Needs no Googlebook image: the apps' resources link against the framework resources inside the pinned
+    android-all jar (also used to compile them). The signing key is made here, in the work folder; keep it."""
+    lock = parse_lock()
+    W = os.path.abspath(a.work)
+    D = os.path.abspath(a.downloads)
+    os.makedirs(W, exist_ok=True)
+    st = Stamps(W)
+    for n in GNOME_TOOLS:
+        have_file(D, lock, n)
+    say("inputs verified")
+    for app in GNOME_APPS:
+        copy_tree(os.path.join(ROOT, "android", app), os.path.join(W, app))
+    copy_tree(os.path.join(ROOT, "assets", "lock_prompt"), os.path.join(W, "assets", "lock_prompt"))
+    stage_apps(a, W, D, lock, st, apps=GNOME_APPS, framework_res_from=have_file(D, lock, "tool_android_all"))
+    say("")
+    say("work folder ready: %s" % W)
+    say("next:  host/install-host.sh integration --work %s" % W)
+    say("       host/install-host.sh gnome-extension")
+    say("       sudo host/install-host.sh system firewall      (optional, recommended)")
+    say("then set up the phone:  host/phonehub/gb-phone-setup.sh --connect IP:PORT --work %s" % W)
+    return 0
+
+
 # ---------------------------------------------------------------- optional: hybrid GPU stage directory
 # sha256 of the patched waydroid-init that results from patch-waydroid-init-vulkan.py on the pinned vendor image
 WAYDROID_INIT_PATCHED_SHA256 = "5aeda6b29fe44eaebde001a32b1e2a05aa56011dc24fb8fcd9e4ce6bb96c5efe"
@@ -1409,16 +1514,19 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check", help="preflight")
     c.add_argument("--downloads")
+    c.add_argument("--gnome", action="store_true", help="GNOME Integration: only the phone link, without GBOS (see host/install-host.sh integration)")
     c.add_argument("--work")
     c.add_argument("--ignore-cpu", action="store_true", help="only warn about missing CPU instruction sets (you are emulating them)")
     c.add_argument("--json", action="store_true", help="print the result as JSON (for scripts and front-ends) instead of text")
     f = sub.add_parser("fetch", help="download and verify the pinned inputs")
     f.add_argument("--downloads", required=True)
+    f.add_argument("--gnome", action="store_true", help="GNOME Integration: only the phone link, without GBOS (see host/install-host.sh integration)")
     f.add_argument("--with-nvidia", action="store_true", help="also fetch the inputs of the OPTIONAL hybrid-GPU module (host + guest archives)")
     f.add_argument("--with-ndk", action="store_true", help="also fetch the Android NDK (to build the native helpers; see prepare --ndk auto)")
     p = sub.add_parser("prepare", help="extract, patch and assemble the build folder")
     p.add_argument("--downloads", required=True)
     p.add_argument("--work", required=True)
+    p.add_argument("--gnome", action="store_true", help="GNOME Integration: only the phone link, without GBOS (see host/install-host.sh integration)")
     p.add_argument("--phone-hub", action="store_true", help="also build the Phone Hub apps")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--prebuilt", help="directory with the prebuilt Android binaries (input-bridge, vpd-stub, multi-window shims) from `fetch-prebuilt`")
