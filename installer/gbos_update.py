@@ -6,12 +6,15 @@
     gbos-install.py update plan [--json]   the steps for what changed since the last install or update
     gbos-install.py update apply           run those steps, then record this version as installed
     gbos-install.py update record          record this version as installed (the installer does this after Host services)
+    gbos-install.py update phone [--app-changed]   bring GBOS Cast and the phone helper up to this PC's build, if older
 
 The work happens in the same steps a fresh install runs, so an update is a re-run of only the steps the changed files
 feed: Prepare rebuilds what changed (it skips what is up to date), Host services reinstalls the scripts and restarts the
 services, the GNOME extension is copied again, the root services are reinstalled, and on a full GBOS install the
-overlay is baked again. Two things it never does by itself: Build and reset (it moves Android's data aside), and
-anything on the phone that needs you there. Both are listed as things to do by hand.
+overlay is baked again. When the phone app (GBOS Cast) or the phone helper changed, the phone step installs them
+over Wireless debugging, but only if the phone really has an older copy; with Wireless debugging off it asks for it
+(the GUI offers Try again) instead of failing the update, and a skipped phone update stays pending for the next one.
+Build and reset is never run by itself (it moves Android's data aside): it is listed as a thing to do by hand.
 
 The installed version is kept in ~/.config/gbos/installed.json. An install from before the updater has no record: its
 first update runs every step that applies to the install type.
@@ -20,6 +23,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -29,6 +33,9 @@ ROOT = os.path.dirname(HERE)
 CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "gbos")
 INSTALLER_CFG = os.path.join(CONF_DIR, "installer.json")       # the installer GUI's choices (work folder, mode, ...)
 INSTALLED = os.path.join(CONF_DIR, "installed.json")
+PHONE_APP_SHA = os.path.join(CONF_DIR, "phone-app.sha256")     # the GBOS Cast build last installed on the phone
+PHONE_PENDING = os.path.join(CONF_DIR, "phone-pending")         # a phone update that could not reach the phone yet
+NEED_PHONE = 5                                                  # `update phone`: Wireless debugging is off
 EXT_UUID = "gbos-phonehub@thewraith420"
 SYSTEM_UNITS = {"lan": "gb-lan.service", "wifi": "gb-wifi-host.service", "bt": "gb-bt-bridge.service",
                 "firewall": "gb-firewall.service"}
@@ -233,17 +240,132 @@ def build_plan(base, head):
         steps.append({"id": "session_start", "title": "Start GBOS again", "kind": "session_start",
                       "argv": ["setsid", "-f", "waydroid", "session", "start"]})
 
-    # 5. the phone
-    if touched("android/gbcast_app/"):
-        manual.append("GBOS Cast (the phone app) changed: run \"Set up your phone\" again, with Wireless debugging on, "
-                      "to install the new version. Pairing and settings are kept.")
-    if touched("android/touch_injector/"):
-        notes.append("The phone helper changed: press Re-arm in GBOS Cast (or in the GNOME extension) once; Re-arm "
-                     "notices the old helper and replaces it.")
+    # 5. the phone (after Prepare built the app and the services installed the new helper)
+    app_changed = touched("android/gbcast_app/")
+    if app_changed or touched("android/touch_injector/") or os.path.exists(PHONE_PENDING):
+        steps.append({"id": "phone", "kind": "phone", "title": "Update the phone (only what is older)",
+                      "argv": me + ["update", "phone"] + (["--app-changed"] if app_changed else [])})
     if touched("installer/"):
         notes.append("The installer itself changed: close and reopen the installer window to use the new version.")
     return {"steps": steps, "manual": manual, "notes": notes, "everything": everything, "files": len(files),
             "mode": cfg["mode"]}
+
+
+def _sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _known_phone_ip():
+    state = os.environ.get("GB_STATE") or os.path.join(os.environ.get("XDG_CACHE_HOME") or
+                                                       os.path.expanduser("~/.cache"), "gbos")
+    try:
+        with open(os.path.join(state, "phone-ip")) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def phone_needs(app_changed):
+    """(app, helper, reasons): whether the phone's GBOS Cast and its running helper are older than this PC's build.
+    Neither check needs adb: the app by the build last installed (gb-phone-setup.sh records it), the helper by asking it
+    over the encrypted link."""
+    W = config()["work"]
+    reasons = []
+    apk = os.path.join(W, "gbcast_app", "build", "gbcast.apk")
+    app = False
+    if os.path.isfile(apk):
+        try:
+            with open(PHONE_APP_SHA) as f:
+                last = f.read().split()[0]
+        except (OSError, IndexError):
+            last = ""
+        app = (last != _sha256(apk)) if last else app_changed
+        if app:
+            reasons.append("GBOS Cast on the phone is older than this PC's build")
+    helper = False
+    jar = os.path.join(W, "touch_injector", "build", "gb-touch.jar")
+    if os.path.isfile(jar):
+        os.environ.setdefault("GB_TOUCH_JAR", jar)
+    sys.path.insert(0, os.path.join(ROOT, "host", "phonehub", "injector"))
+    try:
+        import phone_rearm
+        ip, token = _known_phone_ip(), phone_rearm.gbos_env.agent_token()
+        if ip and token:
+            port, caps = phone_rearm.probe_touch_caps(ip, token)
+            if port is not None and phone_rearm.touch_outdated(port, caps):
+                helper = True
+                reasons.append("the phone helper is older (%s)" % (caps.split()[1] if len(caps.split()) > 1 else "?"))
+            elif port is None:
+                say("The phone helper is not running (or the phone is away): Re-arm starts this PC's version.")
+    except Exception as e:                      # the helper check is a convenience: never fail the update on it
+        say("Could not ask the phone helper for its version: %s" % e)
+    return app, helper, reasons
+
+
+def find_phone():
+    """An adb serial for the phone: one already connected, else a paired phone announcing Wireless debugging."""
+    out = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=20).stdout
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device" and not parts[0].startswith("192.168.240."):
+            return parts[0]
+    sys.path.insert(0, os.path.join(ROOT, "host", "phonehub", "lib"))
+    import gbos_adb_pair
+    phones = gbos_adb_pair.phones_announcing()
+    prefer = _known_phone_ip()
+    phones.sort(key=lambda p: p[0] != prefer)
+    for ip, port in phones:
+        serial = "%s:%d" % (ip, port)
+        r = subprocess.run(["adb", "connect", serial], capture_output=True, text=True, timeout=15)
+        if not (r.stdout + r.stderr).strip().startswith(("connected", "already connected")):
+            continue
+        st = subprocess.run(["adb", "-s", serial, "get-state"], capture_output=True, text=True, timeout=10).stdout
+        if st.strip() == "device":
+            return serial
+        subprocess.run(["adb", "disconnect", serial], capture_output=True, timeout=10)
+    return None
+
+
+def _pending(on):
+    if on:
+        os.makedirs(CONF_DIR, exist_ok=True)
+        with open(PHONE_PENDING, "w") as f:
+            f.write(time.strftime("%Y-%m-%dT%H:%M:%S%z") + "\n")
+    elif os.path.exists(PHONE_PENDING):
+        os.remove(PHONE_PENDING)
+
+
+def phone(app_changed):
+    """Install what is older on the phone through gb-phone-setup.sh (the Set up your phone step: pairing and settings
+    are kept). Exit 0 done or nothing to do, NEED_PHONE when the phone cannot be reached over adb, else setup's status."""
+    app, helper, reasons = phone_needs(app_changed)
+    if not (app or helper):
+        say("The phone already has this PC's GBOS Cast and helper: nothing to do there.")
+        _pending(False)
+        return 0
+    for r in reasons:
+        say("- " + r)
+    if not shutil.which("adb"):
+        say("adb is not installed (sudo apt install adb), so the phone cannot be updated from here.")
+        _pending(True)
+        return NEED_PHONE
+    say("== looking for the phone over Wireless debugging")
+    serial = find_phone()
+    if not serial:
+        _pending(True)
+        say("The phone was not found. On the phone: Settings > Developer options > Wireless debugging ON (same Wi-Fi "
+            "as this PC), then try again. Skipping it is safe: the next Update (or Set up your phone) does it.")
+        return NEED_PHONE
+    say("found the phone at %s" % serial)
+    rc = subprocess.run([os.path.join(ROOT, "host", "phonehub", "gb-phone-setup.sh"), "--connect", serial,
+                         "--work", config()["work"]]).returncode
+    _pending(rc != 0)
+    return rc
 
 
 def upstream():
@@ -348,6 +470,10 @@ def apply():
         say("")
         say("== " + s["title"])
         rc = run_step(s)
+        if rc == NEED_PHONE and s.get("kind") == "phone":
+            say("The phone part waits: turn on Wireless debugging and run  gbos-install.py update phone  (or the next "
+                "Update does it).")
+            continue
         if rc and s.get("kind") != "session_stop":
             say("failed (exit status %d): the update stopped here. Fix the cause and run it again; finished steps "
                 "are quick the second time." % rc)
@@ -379,6 +505,8 @@ def main(argv):
             return 0
         if action == "apply":
             return apply()
+        if action == "phone":
+            return phone("--app-changed" in argv)
         if action == "record":
             say("recorded %s as installed" % record()[:12])
             return 0
@@ -388,7 +516,7 @@ def main(argv):
                 return rc
             # the pull may have brought a new updater: let the new code plan and apply
             os.execv(sys.executable, [sys.executable, os.path.join(HERE, "gbos-install.py"), "update", "apply"])
-        say("unknown update action %r (status, pull, plan, apply, record)" % action)
+        say("unknown update action %r (status, pull, plan, apply, record, phone)" % action)
         return 2
     except RuntimeError as e:
         say(str(e))

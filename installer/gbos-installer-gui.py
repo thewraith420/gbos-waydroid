@@ -19,6 +19,7 @@ import pwd
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -38,6 +39,7 @@ if (Adw.get_major_version(), Adw.get_minor_version()) < (1, 5):
 
 REPO = Path(__file__).resolve().parent.parent
 INSTALLER = REPO / "installer" / "gbos-install.py"
+NEED_PHONE = 5                  # gbos_update.NEED_PHONE: the phone step could not reach the phone
 DOCTOR = REPO / "installer" / "gbos-doctor.py"
 VERSION = (REPO / "VERSION").read_text().strip() if (REPO / "VERSION").exists() else "unknown"
 RELEASE_URL = "https://github.com/thewraith420/gbos-waydroid/releases/download/v%s" % VERSION
@@ -1455,8 +1457,11 @@ class Window(Adw.ApplicationWindow):
                  "never as root), then re-runs only the steps the changed files feed: Prepare rebuilds what changed, "
                  "the services and the GNOME extension are reinstalled, and on a full install the overlay is baked "
                  "again. Your Android data, your phone pairing and your settings stay.\n\n"
-                 "Two things are never done by themselves: <b>Build and reset</b> (it moves Android's data aside) and "
-                 "anything that needs you at the phone. If an update needs one of them, it says so at the end.",
+                 "When the phone app or the phone helper changed, the phone gets the new one too (only if it has an "
+                 "older copy): keep <b>Wireless debugging</b> on, or turn it on when asked. When the GNOME extension "
+                 "changed, it offers to log you out at the end, since GNOME loads extensions only at login.\n\n"
+                 "<b>Build and reset</b> is never run by itself (it moves Android's data aside): if an update needs "
+                 "it, it says so at the end.",
                  "Update")
         check = Gtk.Button(label="Check for updates")
         check.add_css_class("pill")
@@ -1515,8 +1520,12 @@ class Window(Adw.ApplicationWindow):
                     cmds.append(self.session_stop())
                 elif step.get("kind") == "session_start":
                     cmds.append(self.session_start())
+                elif step.get("kind") == "phone":
+                    cmds.append(phone_cmd(step["argv"], step["title"]))
                 else:
                     cmds.append(Cmd(argv=step["argv"], root=bool(step.get("root")), title=step["title"]))
+            if any(step["id"] == "extension" for step in plan["steps"]):
+                state["relogin"] = True
             cmds.append(self.record_installed())
             tail = ["To do by hand: " + m for m in plan["manual"]] + ["Note: " + n for n in plan["notes"]]
             if not plan["steps"]:
@@ -1525,10 +1534,67 @@ class Window(Adw.ApplicationWindow):
                 cmds.append(Cmd(script='printf "%s\n" "$@"', args=tail, title="what is left"))
             self.queue.extend(cmds)
 
+        state = {"relogin": False, "phone": None}     # what to ask once the update finished
+
+        def phone_cmd(argv, title):
+            def done(_out, rc):
+                state["phone"] = argv if rc == NEED_PHONE else None
+            return Cmd(argv=argv, title=title, ok=(0, NEED_PHONE), on_done=done)
+
+        def after_update():
+            if state["phone"]:
+                d = Adw.AlertDialog(
+                    heading="Turn on Wireless debugging on the phone",
+                    body="This update has a newer GBOS Cast or phone helper for the phone, and the phone was not "
+                         "found. On the phone: Settings → Developer options → Wireless debugging on (same Wi-Fi as "
+                         "this PC), then Try again.\n\nSkipping is safe: everything else is updated, and the next "
+                         "Update (or Set up your phone) does the phone part.")
+                d.add_response("skip", "Skip for now")
+                d.add_response("retry", "Try again")
+                d.set_response_appearance("retry", Adw.ResponseAppearance.SUGGESTED)
+                d.set_default_response("retry")
+                argv = state["phone"]
+
+                def answered(dlg, res):
+                    if dlg.choose_finish(res) == "retry":
+                        self.run(p, [phone_cmd(argv, "Update the phone (only what is older)")], then=after_update,
+                                 mark=False)
+                    else:
+                        state["phone"] = None
+                        p.log.line("phone part skipped: the next Update does it", "note")
+                        after_update()
+                d.choose(self, None, answered)
+                return
+            if state["relogin"]:
+                state["relogin"] = False
+                d = Adw.AlertDialog(
+                    heading="Log out to load the new GNOME extension",
+                    body="GNOME on Wayland loads an extension only when you log in, so the phone panel keeps the old "
+                         "version until then. Logging out closes your open apps (and GBOS, if it runs): save your "
+                         "work first.")
+                d.add_response("later", "Later")
+                d.add_response("logout", "Log out now")
+                d.set_response_appearance("logout", Adw.ResponseAppearance.SUGGESTED)
+                d.set_default_response("later")
+                d.set_close_response("later")
+
+                def answered(dlg, res):
+                    if dlg.choose_finish(res) != "logout":
+                        p.log.line("log out and back in when convenient to load the new extension", "note")
+                        return
+                    try:
+                        subprocess.Popen(["gnome-session-quit", "--logout", "--no-prompt"])
+                    except OSError:
+                        Gio.bus_get_sync(Gio.BusType.SESSION, None).call_sync(
+                            "org.gnome.SessionManager", "/org/gnome/SessionManager", "org.gnome.SessionManager",
+                            "Logout", GLib.Variant("(u)", (1,)), None, Gio.DBusCallFlags.NONE, -1, None)
+                d.choose(self, None, answered)
+
         def go(_b):
+            state.update(relogin=False, phone=None)
             self.run(p, [Cmd(argv=[sys.executable, str(INSTALLER), "update", "pull"]),
                          Cmd(argv=[sys.executable, str(INSTALLER), "update", "plan", "--json"], capture=True,
-                             on_done=steps_from_plan)], mark=False)
+                             on_done=steps_from_plan)], then=after_update, mark=False)
         p.run_button.connect("clicked", go)
         return p
 

@@ -35,6 +35,7 @@ PKG=com.gbos.cast
 LISTENER=$PKG/$PKG.NotifListener
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MIN_SDK=34
+GB_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/gbos"
 
 WORK=""; APK=""; SERIAL=""; CHECK=0; CONNECT=""; PAIR=""; CODE=""; REPLACE=""
 while [ $# -gt 0 ]; do
@@ -148,7 +149,9 @@ if [ "$CHECK" = 0 ]; then
     else
         out=$(A install -r "$APK" 2>&1 | tr -d '\r')
         case "$out" in
-            *Success*) ok "installed $(basename "$APK")" ;;
+            *Success*) ok "installed $(basename "$APK")"
+                # which build the phone has, so the installer's Update knows when the phone needs a newer one
+                mkdir -p "$GB_CONF" && sha256sum "$APK" | awk '{print $1}' >"$GB_CONF/phone-app.sha256" ;;
             *INSTALL_FAILED_UPDATE_INCOMPATIBLE*|*"signatures do not match"*)
                 warn "a GBOS Cast signed with a different key is already installed; it was KEPT (this build was not"
                 say  "        installed). The steps below apply to the installed copy. To use this build instead, uninstall"
@@ -218,6 +221,7 @@ fi
 say ""
 if [ "$FAILED" = 1 ]; then say "RESULT: something did not take; see FAIL above."; exit 2; fi
 if [ "$WARNED" = 1 ]; then say "RESULT: phone ready, with warnings above."; else say "RESULT: phone ready."; fi
+[ "$CHECK" = 1 ] || rm -f "$GB_CONF/phone-pending"     # an update that was waiting for the phone is done
 say "Left to do at the phone:"
 say "  7. in GBOS Cast press \"Re-arm touch forwarding\" once, while App Cast runs on the PC (needed again only after"
 say "     the phone reboots)."

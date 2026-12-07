@@ -307,9 +307,14 @@ Only for Intel + NVIDIA machines: [gpu/README.md](../gpu/README.md). Run `gpu/gb
 The installer can do this for you, for a full GBOS install and for GNOME Integration alike: its **Update** step (or
 `installer/gbos-install.py update` in a terminal, as your normal user, never with sudo) pulls the new version with
 git and re-runs only the steps the changed files feed. `update status` shows what is new and what it would run,
-without changing anything. It never runs `try.sh` (Build and reset) and cannot update the phone without you: when an
-update needs either, it says so at the end. It needs a copy cloned with git; with a downloaded release, unpack the
-new one and run its installer.
+without changing anything. It never runs `try.sh` (Build and reset): when an update needs it, it says so at the end.
+It needs a copy cloned with git; with a downloaded release, unpack the new one and run its installer.
+
+When GBOS Cast or the phone helper changed, Update also puts the new one on the phone, but only if the phone has an
+older copy (it checks first, without adb). That needs **Wireless debugging** on: if the phone is not found, the
+installer asks you to turn it on and offers **Try again**; skipping is safe, and the next Update (or `gbos-install.py
+update phone`, or **Set up your phone**) does it. When the GNOME extension changed, it offers **Log out now** or
+**Later** at the end, since GNOME on Wayland loads an extension only at login; it never logs you out by itself.
 
 It remembers the installed version in `~/.config/gbos/installed.json`. An install made before the updater existed has
 no record yet, so its first update runs every step once.
