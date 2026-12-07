@@ -62,15 +62,9 @@ def _waydroid_running(max_age=5.0):
     now = time.monotonic()
     if now - _wd_cache["t"] < max_age:
         return _wd_cache["v"]
-    up = False
-    try:
-        r = subprocess.run(["waydroid", "status"], capture_output=True, text=True, timeout=5)
-        field = lambda name: r.stdout.split(name + ":", 1)[-1].split("\n", 1)[0] if name + ":" in r.stdout else ""
-        # Both must run. FOUND 2026-12-07: after a logout the session still read RUNNING with the container STOPPED,
-        # and the phone link showed GBOS's state for an hour after GBOS was gone.
-        up = "RUNNING" in field("Session") and "RUNNING" in field("Container")
-    except Exception:
-        up = False
+    # the container's process, not `waydroid status`: see gbos_env.container_running (and a session reading RUNNING
+    # with its container gone is not GBOS running either)
+    up = gbos_env.container_running()
     _wd_cache["v"] = up
     _wd_cache["t"] = now
     return up

@@ -67,6 +67,26 @@ def run_path(name):
 _container_memo = (0.0, None)
 
 
+def container_running():
+    """True while GBOS's container (Waydroid's lxc-start) runs. Read from the process list, never from `waydroid
+    status`: each of those asks the root container service, which runs lxc-info for it, and with this polled every few
+    seconds the service ran out of file descriptors (FOUND 2026-12-07: "Too many open files" on every stop attempt,
+    its status reading STOPPED while Android kept running)."""
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return False
+    for pid in pids:
+        try:
+            with open("/proc/%s/cmdline" % pid, "rb") as f:
+                argv = f.read().split(b"\0")
+        except OSError:
+            continue
+        if argv and os.path.basename(argv[0]) == b"lxc-start" and b"/var/lib/waydroid/lxc" in argv:
+            return True
+    return False
+
+
 def container():
     """adb address of the container, re-asked at most every 20 s so a long-running daemon follows Waydroid
     restarts (the address is handed out by DHCP) without running `waydroid status` on every call."""
@@ -74,9 +94,12 @@ def container():
     if os.environ.get("GB_CONTAINER"):
         return os.environ["GB_CONTAINER"]
     now = time.monotonic()
-    if _container_memo[1] and now - _container_memo[0] < 20:
+    if _container_memo[1] and now - _container_memo[0] < (20 if _container_memo[1] == FALLBACK_CONTAINER else 120):
         return _container_memo[1]
     found = FALLBACK_CONTAINER
+    if not container_running():         # nothing to ask about (and no question for the root service)
+        _container_memo = (now, found)
+        return found
     try:
         out = subprocess.run(["waydroid", "status"], capture_output=True, text=True, timeout=10).stdout
         m = re.search(r"^IP address:\s*(\d+\.\d+\.\d+\.\d+)", out, re.M)

@@ -417,11 +417,7 @@ _boot_lock = threading.Lock()      # one GBOS boot at a time
 def gbos_running():
     if gbos_env.integration_only():
         return False                   # GNOME Integration install: there is no GBOS here
-    try:
-        r = subprocess.run(["waydroid", "status"], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return True                    # can't tell: try the normal open rather than prompting wrongly
-    return "RUNNING" in r.stdout.split("Session:", 1)[-1].split("\n", 1)[0]
+    return gbos_env.container_running()
 
 
 def _notify_info(summary, body):
