@@ -194,6 +194,20 @@ def _newest(path):
     return newest
 
 
+def prebuilt_missing(folder):
+    """Names in prebuilt.sha256 that `folder` lacks or holds a different build of. FOUND 2026-12-07: an install whose
+    prebuilt binaries were never fetched into the downloads folder failed in Prepare (lacks input-bridge)."""
+    out = []
+    for line in _read("prebuilt.sha256").splitlines():
+        f = line.split()
+        if len(f) < 3 or line.startswith("#"):
+            continue
+        path = os.path.join(folder, f[2])
+        if not os.path.isfile(path) or _sha256(path) != f[0]:
+            out.append(f[2])
+    return out
+
+
 def stale_phone_builds(W):
     """Phone apps whose build in the work folder is missing or older than their source here. FOUND 2026-12-07: a
     work folder last prepared days before held helper v41 while the source was v51, and git history (the installed
@@ -239,7 +253,8 @@ def build_plan(base, head):
     if have_inputs and touched("sources.lock"):
         steps.append({"id": "fetch", "title": "Download new pinned inputs",
                       "argv": me + ["fetch", "--downloads", D] + (["--gnome"] if gnome else [])})
-    if have_inputs and not gnome and cfg["source"] == "prebuilt" and touched("prebuilt.sha256"):
+    if have_inputs and not gnome and cfg["source"] == "prebuilt" and (touched("prebuilt.sha256") or
+                                                                       prebuilt_missing(os.path.join(D, "prebuilt"))):
         url = release_url()
         if url:
             steps.append({"id": "prebuilt", "title": "Download the new prebuilt binaries",
