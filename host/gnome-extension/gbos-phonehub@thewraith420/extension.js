@@ -340,11 +340,42 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         this._recentSection.add_child(this._recentRows);
         appsSection.add_child(this._recentSection);
 
+        const appsHeaderRow = new St.BoxLayout({
+            style_class: 'gbos-apps-header-row',
+            x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
         this._appsHeader = new St.Label({
             text: 'PHONE APPS',
             style_class: 'gbos-section-label',
+            x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
         });
-        appsSection.add_child(this._appsHeader);
+        appsHeaderRow.add_child(this._appsHeader);
+
+        const syncBtnBox = new St.BoxLayout({
+            style_class: 'gbos-sync-btn-box',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        syncBtnBox.add_child(new St.Icon({
+            icon_name: 'view-refresh-symbolic',
+            icon_size: 12,
+        }));
+        this._syncAppsLabel = new St.Label({
+            text: 'Sync',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        syncBtnBox.add_child(this._syncAppsLabel);
+        this._syncAppsBtn = new St.Button({
+            style_class: 'gbos-sync-btn',
+            can_focus: true,
+            y_align: Clutter.ActorAlign.CENTER,
+            child: syncBtnBox,
+        });
+        this._syncingApps = false;
+        this._syncAppsBtn.connect('clicked', () => this._syncPhoneApps());
+        appsHeaderRow.add_child(this._syncAppsBtn);
+        appsSection.add_child(appsHeaderRow);
 
         this._appsScroll = new St.ScrollView({
             style_class: 'gbos-apps-scroll',
@@ -566,7 +597,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             this._appsHeader.text = 'PHONE APPS';
             this._appsRows.destroy_all_children();
             const msg = new St.Label({
-                text: 'No synced phone apps yet.\nOpen GBOS Cast on your phone to sync.',
+                text: 'No synced phone apps yet.\nClick Sync above to pull apps from your phone.',
                 style_class: 'gbos-empty-label',
             });
             msg.clutter_text.line_wrap = true;
@@ -1119,6 +1150,51 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             if (!this._destroyed)
                 this._schedulePostOpenRefresh();
         });
+    }
+
+    _syncPhoneApps() {
+        if (this._destroyed || this._syncingApps)
+            return;
+        this._syncingApps = true;
+        this._syncAppsBtn.reactive = false;
+        this._syncAppsBtn.can_focus = false;
+        this._syncAppsBtn.add_style_class_name('gbos-sync-btn-busy');
+        this._syncAppsLabel.text = 'Syncing\u2026';
+
+        this._sendDaemonCommand('SYNC_APPS', reply => {
+            if (this._destroyed)
+                return;
+            this._syncingApps = false;
+            this._syncAppsBtn.reactive = true;
+            this._syncAppsBtn.can_focus = true;
+            this._syncAppsBtn.remove_style_class_name('gbos-sync-btn-busy');
+            this._syncAppsLabel.text = 'Sync';
+
+            if (!reply) {
+                this._subLabel.text = 'Link daemon unreachable';
+                return;
+            }
+            try {
+                const parsed = JSON.parse(reply);
+                if (parsed.status === 'ok') {
+                    this._loadPhoneApps(true);
+                    this._subLabel.text = `Synced ${parsed.apps ?? 0} phone apps`;
+                    this._schedulePostOpenRefresh();
+                    return;
+                }
+                if (parsed.error === 'unsupported') {
+                    this._subLabel.text = 'Update phone helper (Re-arm) for fast app sync';
+                    return;
+                }
+                if (parsed.error) {
+                    this._subLabel.text = parsed.error === 'phone_unreachable'
+                        ? 'Phone unreachable'
+                        : `App sync failed: ${parsed.error}`;
+                }
+            } catch (_e) {
+                this._subLabel.text = 'Unexpected response from link daemon';
+            }
+        }, 30);
     }
 
     destroy() {

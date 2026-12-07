@@ -46,6 +46,14 @@ final class OffstageStream {
         return false;
     }
 
+    static boolean hasSessionForHost(String host) {
+        if (host == null || host.isEmpty()) return false;
+        for (Session s : SESSIONS.values()) {
+            if (s.active && host.equals(s.targetHost)) return true;
+        }
+        return false;
+    }
+
     static boolean isMirrorActive() {
         for (Session s : SESSIONS.values()) {
             if (s.active && "mirror".equals(s.mode)) return true;
@@ -131,6 +139,10 @@ final class OffstageStream {
     }
 
     static synchronized void start(String sid, String host, int port, int w, int h, int dpi, String pkg) {
+        start(sid, host, port, w, h, dpi, pkg, null);
+    }
+
+    static synchronized void start(String sid, String host, int port, int w, int h, int dpi, String pkg, String notifKeyHex) {
         if (host == null || host.isEmpty() || port <= 0 || port > 65535) return;
         String id = sanitizeSid(sid);
         String mode = modeForPkg(pkg);
@@ -140,26 +152,100 @@ final class OffstageStream {
         }
         Session prev = SESSIONS.remove(id);
         if (prev != null) prev.stop();
+        if ("app".equals(mode) && pkg != null) {
+            for (java.util.Iterator<java.util.Map.Entry<String, Session>> it = SESSIONS.entrySet().iterator(); it.hasNext(); ) {
+                java.util.Map.Entry<String, Session> e = it.next();
+                Session other = e.getValue();
+                if ("app".equals(other.mode) && pkg.equals(other.curPkg)) {
+                    it.remove();
+                    other.stop();
+                }
+            }
+        }
         Session sess = new Session(id, mode);
         SESSIONS.put(id, sess);
         ShellCast.ensurePanelLoop();
-        sess.start(host, port, w, h, dpi, "app".equals(mode) ? pkg : null);
+        sess.start(host, port, w, h, dpi, "app".equals(mode) ? pkg : null, "app".equals(mode) ? notifKeyHex : null);
+    }
+
+    static String ownerOf(String sid) {
+        Session s = SESSIONS.get(sanitizeSid(sid));
+        if (s != null && s.active && s.targetHost != null && s.targetPort > 0) {
+            return "owner " + s.targetHost + ":" + s.targetPort;
+        }
+        return "owner none";
+    }
+
+    static boolean isOwnedBy(String sid, String peerIp) {
+        if (peerIp == null || peerIp.isEmpty() || "127.0.0.1".equals(peerIp) || "::1".equals(peerIp)) {
+            return true;
+        }
+        Session s = (sid != null && !sid.isEmpty()) ? SESSIONS.get(sanitizeSid(sid)) : SESSIONS.get(DEFAULT_SID);
+        return s != null && s.active && peerIp.equals(s.targetHost);
+    }
+
+    private static boolean ownsSession(Session s, String peerIp) {
+        return peerIp == null || peerIp.isEmpty() || "127.0.0.1".equals(peerIp) || "::1".equals(peerIp)
+                || peerIp.equals(s.targetHost);
     }
 
     static void resize(String sid, int w, int h, int dpi) {
+        resizeIfOwner(sid, null, w, h, dpi);
+    }
+
+    static void resizeIfOwner(String sid, String peerIp, int w, int h, int dpi) {
         Session s = SESSIONS.get(sanitizeSid(sid));
-        if (s != null) s.resize(w, h, dpi);
+        if (s != null && ownsSession(s, peerIp)) s.resize(w, h, dpi);
     }
 
     static void launchApp(String sid, String pkg) {
+        launchAppIfOwner(sid, null, pkg);
+    }
+
+    static synchronized void launchAppIfOwner(String sid, String peerIp, String pkg) {
+        String id = sanitizeSid(sid);
+        Session s = SESSIONS.get(id);
+        if (s == null || !ownsSession(s, peerIp)) return;
+        if (pkg != null) {
+            for (java.util.Iterator<java.util.Map.Entry<String, Session>> it = SESSIONS.entrySet().iterator(); it.hasNext(); ) {
+                java.util.Map.Entry<String, Session> e = it.next();
+                Session other = e.getValue();
+                if (other != s && "app".equals(other.mode) && pkg.equals(other.curPkg)) {
+                    it.remove();
+                    other.stop();
+                }
+            }
+        }
+        s.launchApp(pkg);
+    }
+
+    static void openNotif(String sid, String keyHex) {
+        openNotifIfOwner(sid, null, keyHex);
+    }
+
+    static void openNotifIfOwner(String sid, String peerIp, String keyHex) {
         Session s = SESSIONS.get(sanitizeSid(sid));
-        if (s != null) s.launchApp(pkg);
+        if (s != null && ownsSession(s, peerIp)) s.openNotif(keyHex);
+    }
+
+    static void toggleShadeIfOwner(String sid, String peerIp) {
+        Session s = (sid != null && !sid.isEmpty()) ? SESSIONS.get(sanitizeSid(sid)) : null;
+        if (s != null && !ownsSession(s, peerIp)) return;
+        int d = (s != null && s.active && s.displayId >= 0) ? s.displayId : desktopDisplayId();
+        if (d >= 0) DesktopSupport.openShadeAsync(d, true);
     }
 
     static synchronized void stop(String sid) {
+        stopIfOwner(sid, null);
+    }
+
+    static synchronized void stopIfOwner(String sid, String peerIp) {
         String id = sanitizeSid(sid);
-        Session s = SESSIONS.remove(id);
-        if (s != null) s.stop();
+        Session s = SESSIONS.get(id);
+        if (s != null && ownsSession(s, peerIp)) {
+            SESSIONS.remove(id, s);
+            s.stop();
+        }
     }
 
     // Legacy single-session overloads delegating to "default".
@@ -194,7 +280,9 @@ final class OffstageStream {
         volatile int targetPort;
         volatile int reqW = 1150, reqH = 820, reqDpi = 180;
         volatile long reqAt;
+        volatile long lastLaunchMs;
         volatile String curPkg;
+        volatile String pendingNotifHex;
         volatile String activeSize = "none";
         volatile boolean align16;
         volatile Socket activeSock;
@@ -206,14 +294,16 @@ final class OffstageStream {
             this.mode = mode;
         }
 
-        synchronized void start(String host, int port, int w, int h, int dpi, String pkg) {
+        synchronized void start(String host, int port, int w, int h, int dpi, String pkg, String notifKeyHex) {
             targetHost = host;
             targetPort = port;
             reqW = clamp(w, 200, 4096);
             reqH = clamp(h, 200, 4096);
             reqDpi = clamp(dpi, 80, 640);
             curPkg = (pkg != null && pkg.matches("[A-Za-z0-9._]{1,256}")) ? pkg : null;
+            pendingNotifHex = (notifKeyHex != null && notifKeyHex.matches("[0-9a-fA-F]{2,2048}")) ? notifKeyHex : null;
             reqAt = System.currentTimeMillis();
+            lastLaunchMs = reqAt;
             align16 = false;
             active = true;
             final int gen = ++generation;
@@ -245,6 +335,7 @@ final class OffstageStream {
             if (!"app".equals(mode) || pkg == null || !pkg.matches("[A-Za-z0-9._]{1,256}")) return;
             curPkg = pkg;
             reqAt = 0;
+            lastLaunchMs = System.currentTimeMillis();
             Thread t = new Thread(new Runnable() {
                 public void run() {
                     for (int i = 0; i < 40 && displayId < 0 && active; i++) ShellCast.sleepMs(100);
@@ -256,10 +347,25 @@ final class OffstageStream {
             t.start();
         }
 
+        void openNotif(final String keyHex) {
+            if (!"app".equals(mode) || keyHex == null || !keyHex.matches("[0-9a-fA-F]{2,2048}")) return;
+            reqAt = 0;
+            lastLaunchMs = System.currentTimeMillis();
+            Thread t = new Thread(new Runnable() {
+                public void run() {
+                    for (int i = 0; i < 40 && displayId < 0 && active; i++) ShellCast.sleepMs(100);
+                    int d = displayId;
+                    if (active && d >= 0) VirtualScreen.openNotifOnDisplay(d, keyHex);
+                }
+            }, "gb-offstage-notif-" + sid);
+            t.setDaemon(true);
+            t.start();
+        }
+
         private synchronized void stopIfGen(int gen) {
             if (generation == gen) {
-                stop();
                 SESSIONS.remove(sid, this);
+                stop();
             }
         }
 
@@ -272,6 +378,7 @@ final class OffstageStream {
             activeSock = null;
             resizeSock = null;
             curPkg = null;
+            pendingNotifHex = null;
             activeSize = "none";
             if (mirrorVd != null) {
                 try { mirrorVd.release(); } catch (Throwable ignored) {}
@@ -279,6 +386,7 @@ final class OffstageStream {
             }
             if (vd != null) {
                 int oldId = displayId;
+                if (oldId >= 0) Main.cancelFingersOnDisplay(oldId);
                 try { vd.release(); } catch (Throwable ignored) {}
                 vd = null;
                 displayId = -1;
@@ -286,6 +394,7 @@ final class OffstageStream {
                 if (oldId >= 0) System.out.println("VSCREEN [" + sid + "] display " + oldId + " released");
             }
             if (was) System.out.println("OFFSTAGE2 [" + sid + "] stopped");
+            if (!OffstageStream.isActive()) ShellCast.onOffstageEmpty();
         }
 
         private synchronized boolean attachDisplay(Surface surface, int w, int h, int dpi, boolean decorated) throws Exception {
@@ -361,6 +470,7 @@ final class OffstageStream {
 
         private void streamLoop(int gen) {
             boolean launchedInitial = false;
+            long lastFgCheckMs = 0;
             if ("mirror".equals(mode) && !PanelPower.isInteractive()) {
                 Main.wakePhone("native mirror opened");
             }
@@ -418,8 +528,11 @@ final class OffstageStream {
                         if (!attachDisplay(inputSurface, capW, capH, dpi, isDesktop)) break;
                         if (!launchedInitial) {
                             launchedInitial = true;
+                            String nhex = pendingNotifHex;
+                            pendingNotifHex = null;
                             String pkg = curPkg;
-                            if ("app".equals(mode) && pkg != null) launchApp(pkg);
+                            if ("app".equals(mode) && nhex != null) openNotif(nhex);
+                            else if ("app".equals(mode) && pkg != null) launchApp(pkg);
                         }
                     }
                     System.out.println("OFFSTAGE2 [" + sid + "] up " + capW + "x" + capH + (dpi > 0 ? "@" + dpi : "")
@@ -458,6 +571,19 @@ final class OffstageStream {
                                     System.out.println("OFFSTAGE2 [" + sid + "] resize -> " + want[0] + "x" + want[1] + "@" + want[2]);
                                     keepSocket = true;
                                     break;
+                                }
+                                if ("app".equals(mode) && displayId >= 0 && nowMs - lastFgCheckMs >= 500) {
+                                    lastFgCheckMs = nowMs;
+                                    if (nowMs - lastLaunchMs >= 2500 && PanelPower.isInteractive()) {
+                                        String pkg = curPkg;
+                                        if (pkg != null && Main.topPackageOnDisplay(displayId) == null
+                                                && pkg.equals(Main.topPackageOnDisplay(0))) {
+                                            System.out.println("OFFSTAGE2 [" + sid + "] " + pkg + " opened on phone screen; stopping session");
+                                            keepSocket = false;
+                                            peerClosed = true;
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }

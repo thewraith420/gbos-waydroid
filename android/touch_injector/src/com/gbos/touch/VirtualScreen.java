@@ -309,4 +309,21 @@ final class VirtualScreen {
             System.out.println("VSCREEN launch " + pkg + " failed: " + t);
         }
     }
+
+    /** Open a phone notification via OpenNotifActivity directly on an Offstage VirtualDisplay. */
+    static void openNotifOnDisplay(int displayId, String keyHex) {
+        if (displayId < 0 || keyHex == null || !keyHex.matches("[0-9a-fA-F]{2,2048}")) return;
+        try {
+            java.lang.Process p = Runtime.getRuntime().exec(new String[]{
+                    "am", "start", "--display", String.valueOf(displayId),
+                    "-f", "0x10800000",
+                    "-n", "com.gbos.cast/.OpenNotifActivity",
+                    "--es", "keyhex", keyHex
+            });
+            p.waitFor();
+            System.out.println("VSCREEN opened notification on display " + displayId);
+        } catch (Throwable t) {
+            System.out.println("VSCREEN openNotif on display " + displayId + " failed: " + t);
+        }
+    }
 }

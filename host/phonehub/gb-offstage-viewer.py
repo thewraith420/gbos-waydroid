@@ -460,13 +460,14 @@ def build_gst_pipeline():
 
 
 class OffstageViewerApp(Adw.Application):
-    def __init__(self, pkg, width, height, dpi, return_home, session_id="", app_id=None, mode="app"):
+    def __init__(self, pkg, width, height, dpi, return_home, session_id="", app_id=None, mode="app", notif_key_hex=""):
         super().__init__(application_id=app_id, flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.mode = mode
         if app_id:
             GLib.set_prgname(app_id)
             GLib.set_application_name(app_label(pkg, mode))
         self.pkg = pkg
+        self.notif_key_hex = notif_key_hex or ""
         self.sid = session_id_for(session_id or pkg or "default")
         self.ctrl_sock_path = os.path.join(OFFSTAGE_DIR, f"{self.sid}.sock")
         self.pid_file_path = os.path.join(OFFSTAGE_DIR, f"{self.sid}.pid")
@@ -517,6 +518,7 @@ class OffstageViewerApp(Adw.Application):
         self.last_sent_size = (width, height)
         self.first_frame_seen = False
         self.closing = False
+        self.taken_over = False
         self.desktop_preset = (width, height)
         self.is_desktop_size = width >= height
         self.auto_fit_done = False
@@ -1055,6 +1057,8 @@ class OffstageViewerApp(Adw.Application):
         cmd = f"cast offstage2 start {self.sid} {self.host_ip} {self.listen_port} {self.req_w} {self.req_h} {self.dpi}"
         if target_pkg and re.fullmatch(r"[A-Za-z0-9._]{1,256}", target_pkg):
             cmd += f" {target_pkg}"
+            if self.mode == "app" and re.fullmatch(r"[0-9a-fA-F]{2,2048}", self.notif_key_hex):
+                cmd += f" {self.notif_key_hex}"
         self.ctl_conn.send(cmd, expect_reply=True)
 
     def _start_video_server(self):
@@ -1104,6 +1108,20 @@ class OffstageViewerApp(Adw.Application):
                 pass
             if self.peer_sock is conn:
                 self.peer_sock = None
+            if not self.closing and self.first_frame_seen:
+                rep = self.ctl_conn.send(f"cast offstage2 owner {self.sid}", expect_reply=True)
+                mine = f"owner {self.host_ip}:{self.listen_port}"
+                if isinstance(rep, str) and rep.startswith("owner ") and rep.strip() != mine:
+                    self.taken_over = True
+                    print(f"[gb-offstage-viewer] session {self.sid} taken over ({rep.strip()}); closing window",
+                          flush=True)
+                    GLib.idle_add(self._close_taken_over)
+                    break
+
+    def _close_taken_over(self):
+        self.shutdown()
+        self.quit()
+        return False
 
     def _delayed_mirror_home(self):
         time.sleep(0.35)
@@ -1135,7 +1153,7 @@ class OffstageViewerApp(Adw.Application):
             except OSError:
                 break
             try:
-                raw = conn.recv(512).decode("utf-8", "replace").strip()
+                raw = conn.recv(4096).decode("utf-8", "replace").strip()
                 conn.sendall(b"OK\n")
             except OSError:
                 raw = ""
@@ -1169,6 +1187,13 @@ class OffstageViewerApp(Adw.Application):
             elif verb == "PRESENT":
                 if self.win is not None:
                     self.win.present()
+            elif verb == "NOTIF" and re.fullmatch(r"[0-9a-fA-F]{2,2048}", arg):
+                if self.win is not None:
+                    self.win.present()
+                threading.Thread(
+                    target=lambda h=arg: self.ctl_conn.send(f"cast offstage2 notif {self.sid} {h}", expect_reply=True),
+                    daemon=True,
+                ).start()
             elif verb == "HOME":
                 threading.Thread(target=self._delayed_mirror_home, daemon=True).start()
         return False
@@ -1206,16 +1231,17 @@ class OffstageViewerApp(Adw.Application):
                 self.pipeline.set_state(Gst.State.NULL)
             except Exception:
                 pass
-        try:
-            # App windows: no force-stop on close (it killed background work: downloads, syncs). The app's screens go
-            # with its display (DESTROY_CONTENT_ON_REMOVAL), its process and services keep running.
-            if self.mode == "mirror":
-                # Closing the mirror leaves the phone on its home screen, as the GBOS cast window did. Home only (no
-                # force-stop): whatever was open stays in Recents, and music keeps playing.
-                self._send_home()
-            self.ctl_conn.send(f"cast offstage2 stop {self.sid}", expect_reply=True)
-        except Exception:
-            pass
+        if not self.taken_over:
+            try:
+                # App windows: no force-stop on close (it killed background work: downloads, syncs). The app's screens go
+                # with its display (DESTROY_CONTENT_ON_REMOVAL), its process and services keep running.
+                if self.mode == "mirror":
+                    # Closing the mirror leaves the phone on its home screen, as the GBOS cast window did. Home only (no
+                    # force-stop): whatever was open stays in Recents, and music keeps playing.
+                    self._send_home()
+                self.ctl_conn.send(f"cast offstage2 stop {self.sid}", expect_reply=True)
+            except Exception:
+                pass
         self.offstage_conn.close()
         self.mirror_conn.close()
         self.ctl_conn.close()
@@ -1286,6 +1312,7 @@ def main():
     ap.add_argument("--height", type=int, default=820)
     ap.add_argument("--dpi", type=int, default=180)
     ap.add_argument("--return-home", action="store_true")
+    ap.add_argument("--notif-key", default="")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
 
@@ -1298,6 +1325,7 @@ def main():
     if changed:
         time.sleep(0.15)
 
+    notif_key_hex = args.notif_key if re.fullmatch(r"[0-9a-fA-F]{2,2048}", args.notif_key or "") else ""
     app = OffstageViewerApp(
         args.pkg,
         args.width,
@@ -1307,6 +1335,7 @@ def main():
         session_id=sid,
         app_id=app_id,
         mode=args.mode,
+        notif_key_hex=notif_key_hex,
     )
     signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(lambda: (app.quit(), False)[1]))
     try:

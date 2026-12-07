@@ -304,6 +304,29 @@ def phone_call(ip, token, line, timeout=2.0):
             pass
 
 
+def files_connect(ip, timeout=5.0):
+    """A pinned TLS connection to the helper's :8140 protocol (files, appslist, appicons). Raises OSError if unreachable
+    or the certificate does not match our pinned cert."""
+    import socket
+    if not ip or not os.path.exists(cert_path()):
+        raise OSError("no phone address or pinned certificate")
+    raw = socket.create_connection((ip, PHONE_TLS_PORT), timeout=min(timeout, 3.0))
+    try:
+        raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        s = client_context().wrap_socket(raw)
+    except (OSError, ValueError) as e:
+        raw.close()
+        raise OSError(f"TLS with {ip}: {e}") from e
+    try:
+        s.settimeout(timeout)
+        if hashlib.sha256(s.getpeercert(binary_form=True)).hexdigest() != pinned_fingerprint():
+            raise OSError(f"{ip} presents a different certificate")
+        return s
+    except BaseException:
+        s.close()
+        raise
+
+
 def control_connect(ip, token, timeout=2.0):
     """A connection to the helper's control protocol (touch, keys, cast commands) over TLS, ready for
     "<token> <verb>" lines. Raises OSError (ssl errors are OSError) if the phone can't be reached, doesn't present the

@@ -151,3 +151,34 @@
     text-align: center;
     padding: 14px 8px;
 }
+
+.gbos-apps-header-row {
+    spacing: 8px;
+}
+
+.gbos-sync-btn {
+    border-radius: 99px;
+    padding: 2px 8px;
+    background-color: rgba(255, 255, 255, 0.10);
+    color: rgba(255, 255, 255, 0.85);
+    font-size: 0.76em;
+    font-weight: bold;
+}
+
+.gbos-sync-btn:hover,
+.gbos-sync-btn:focus {
+    background-color: rgba(255, 255, 255, 0.20);
+    color: #ffffff;
+}
+
+.gbos-sync-btn:active {
+    background-color: rgba(255, 255, 255, 0.14);
+}
+
+.gbos-sync-btn-busy {
+    opacity: 0.6;
+}
+
+.gbos-sync-btn-box {
+    spacing: 4px;
+}

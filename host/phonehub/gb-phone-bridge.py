@@ -167,6 +167,7 @@ class Bridge:
         nid = self._notify(n, cur["id"] if cur else 0)
         self.by_key[key] = {"id": nid, "sig": sig, "pkg": pkg}
         self.by_id[nid] = key
+        log(f"notif: {pkg} (id={nid})")
 
     def remove(self, key):
         cur = self.by_key.pop(key, None)
@@ -177,6 +178,7 @@ class Bridge:
 
     def reconcile(self, keys):
         """After a reconnect: anything we still show that the phone no longer has was cleared while we were apart."""
+        log(f"snapshot: {len(keys)} active")
         for k in [k for k in self.by_key if k not in set(keys)]:
             self.remove(k)
 
@@ -197,7 +199,7 @@ class Bridge:
         if gbos_running():
             open_offstage(pkg, key)
             return
-        if try_open_direct(pkg):
+        if try_open_direct(pkg, key):
             return
         if gbos_env.integration_only():
             _notify_info("Could not open it on this PC",
@@ -408,13 +410,17 @@ def boot_and_open(pkg, key):
         _boot_lock.release()
 
 
-def try_open_direct(pkg):
-    """Open `pkg` directly in a native Offstage window via loopback link daemon; returns True if opened."""
+def try_open_direct(pkg, key=None):
+    """Open `pkg` (or its notification deep link when `key` is set) directly in native Offstage; True if opened."""
     if not pkg:
         return False
     try:
         with socket.create_connection(LINK_DAEMON, timeout=5) as s:
-            s.sendall(f"OPEN_APP {pkg}\n".encode())
+            if key:
+                b64 = base64.b64encode(key.encode("utf-8")).decode("ascii")
+                s.sendall(f"OPEN_NOTIF {pkg} {b64}\n".encode())
+            else:
+                s.sendall(f"OPEN_APP {pkg}\n".encode())
             rep = s.recv(512).decode("utf-8", "replace").strip()
             return json.loads(rep).get("status") == "opened"
     except (OSError, ValueError):

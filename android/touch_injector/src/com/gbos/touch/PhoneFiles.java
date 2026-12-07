@@ -132,6 +132,7 @@ final class PhoneFiles {
                     reply(out, "ERR auth");
                     return;
                 }
+                ShellCast.notePeer(s.getInetAddress().getHostAddress());
                 if ("control".equals(p[1])) {
                     s.setSoTimeout(0);                          // a cast window may sit idle for hours
                     reply(out, "OK control");
@@ -279,6 +280,15 @@ final class PhoneFiles {
                 reply(out, "OK " + r.getUsableSpace() + " " + r.getTotalSpace());
                 return;
             }
+            case "appslist": {
+                PhoneApps.list(out);
+                return;
+            }
+            case "appicons": {
+                int n = p.length > 2 ? Integer.parseInt(p[2]) : 0;
+                PhoneApps.icons(n, in, out);
+                return;
+            }
             default:
                 reply(out, "ERR unknown");
         }
@@ -365,7 +375,7 @@ final class PhoneFiles {
     }
 
     /** One '\n'-terminated line as UTF-8 (byte-wise, so the raw bytes after it stay in the stream). */
-    private static String readLine(InputStream in) throws IOException {
+    static String readLine(InputStream in) throws IOException {
         ByteArrayOutputStream b = new ByteArrayOutputStream(128);
         while (true) {
             int c = in.read();

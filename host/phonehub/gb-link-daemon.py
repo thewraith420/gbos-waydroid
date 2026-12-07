@@ -8,6 +8,7 @@ import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "lib"))
 import gbos_env  # noqa: E402  shared runtime config: private run dir, container/LAN discovery
 import gbos_files_tls  # noqa: E402  the phone helper's TLS port (control channel, PIN unlock)
+import gb_apps_sync  # noqa: E402  incremental launcher apps + icons pull over TLS
 import gb_continuity  # noqa: E402  Android 17 Task Continuity ("Continue on") bridge
 import gb_continue_dock  # noqa: E402  Continue On as a launcher in the Linux taskbar
 import base64
@@ -390,16 +391,19 @@ def _open_offstage_mode(mode, width, height):
     subprocess.Popen(args, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def _open_offstage_popout(pkg, return_home=False):
+def _open_offstage_popout(pkg, return_home=False, notif_key=None):
     """Open (or raise if already open) the native libadwaita Offstage window for `pkg`."""
     sid = _offstage_sid(pkg)
+    key_hex = notif_key.encode("utf-8").hex() if notif_key else ""
+    if not 2 <= len(key_hex) <= 2048:
+        key_hex = ""
     ctrl_sock = os.path.join(gbos_env.run_path("offstage"), f"{sid}.sock")
     if os.path.exists(ctrl_sock):
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                 s.settimeout(1.5)
                 s.connect(ctrl_sock)
-                cmd = "PRESENT\n" + ("HOME\n" if return_home else "")
+                cmd = "PRESENT\n" + (f"NOTIF {key_hex}\n" if key_hex else "") + ("HOME\n" if return_home else "")
                 s.sendall(cmd.encode())
                 if s.recv(64).startswith(b"OK"):
                     return
@@ -409,6 +413,8 @@ def _open_offstage_popout(pkg, return_home=False):
     args = [_sys.executable, viewer, "--session", sid, "--pkg", pkg]
     if return_home:
         args.append("--return-home")
+    if key_hex:
+        args.extend(["--notif-key", key_hex])
     subprocess.Popen(args, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -556,7 +562,7 @@ def handle_client(conn, addr):
             else:
                 mode, err = _native_offstage_status(pkg)
                 if mode == "ok":
-                    _open_offstage_popout(pkg, return_home=False)
+                    _open_offstage_popout(pkg, return_home=False, notif_key=key)
                     conn.sendall((json.dumps({"status": "opened", "pkg": pkg}) + "\n").encode())
                 else:
                     conn.sendall((json.dumps({"error": err or "phone_unreachable"}) + "\n").encode())
@@ -629,6 +635,11 @@ def handle_client(conn, addr):
                 else:
                     st = "unsupported"          # helper older than v39: Re-arm in GBOS Cast updates it
                 conn.sendall((json.dumps({"unlock": st}) + "\n").encode())
+        elif verb == "SYNC_APPS":
+            conn.settimeout(35)
+            force = arg.lower() == "force"
+            res = gb_apps_sync.sync(force=force)
+            conn.sendall((json.dumps(res) + "\n").encode())
         elif verb == "CONTINUITY_STATUS":
             st = _continuity.status() if _continuity else {"transport": "disabled"}
             conn.sendall((json.dumps(st) + "\n").encode())
@@ -764,6 +775,46 @@ def _rearm_server_loop():
         time.sleep(5)
 
 
+def _apps_sync_loop():
+    """Keep phone apps + icons synced over TLS whenever the list is missing, stale, or the phone appears/moves."""
+    time.sleep(5)
+    last_ok_ip = None
+    last_err = None
+    apps_json = _os.path.join(gb_apps_sync.APPS_DIR, "apps.json")
+    while True:
+        try:
+            ip = gb_apps_sync.phone_ip()
+            if ip:
+                need = False
+                try:
+                    st = _os.stat(apps_json)
+                    if st.st_size < 5 or (time.time() - st.st_mtime) > 21600:
+                        need = True
+                except OSError:
+                    need = True
+                if ip != last_ok_ip:
+                    need = True
+                if need:
+                    res = gb_apps_sync.sync(ip=ip, force=False)
+                    if res.get("status") == "ok":
+                        last_ok_ip = ip
+                        last_err = None
+                        print(
+                            f"[gb-link-daemon] synced {res.get('apps', 0)} phone apps "
+                            f"({res.get('icons_fetched', 0)} icons fetched, "
+                            f"{res.get('icons_cached', 0)} cached, {res.get('ms', 0)} ms)",
+                            flush=True,
+                        )
+                    else:
+                        err = res.get("error")
+                        if err and err != last_err:
+                            last_err = err
+                            print(f"[gb-link-daemon] app sync skipped: {err}", flush=True)
+        except Exception as e:
+            print(f"[gb-link-daemon] app sync watch: {e}", flush=True)
+        time.sleep(60)
+
+
 def main():
     global _continuity
     dock = gb_continue_dock.ContinueDock(
@@ -777,6 +828,7 @@ def main():
     threading.Thread(target=_watch_heads_up_loop, daemon=True, name="gb-heads-up-watch").start()
     threading.Thread(target=_serve_bridge, daemon=True, name="gb-link-daemon-bridge").start()
     threading.Thread(target=_rearm_server_loop, daemon=True, name="gb-rearm-watch").start()
+    threading.Thread(target=_apps_sync_loop, daemon=True, name="gb-apps-sync-watch").start()
 
     local_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     local_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

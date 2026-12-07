@@ -122,6 +122,7 @@ final class ShellCast {
     private static final long IDLE_AFTER_MS = 20_000;
 
     private static boolean videoIdle() {
+        if (audioOnly) return true;
         long since = noWindowSince;
         return since > 0 && System.currentTimeMillis() - since > IDLE_AFTER_MS;
     }
@@ -832,9 +833,39 @@ final class ShellCast {
     static volatile long hostSeenMs;
     /** A PC silent this long hands the phone over to the next paired PC that talks to it. */
     static final long HOST_STICKY_MS = 60_000L;
+    /** Every paired PC that talked to the helper recently, so notifications can fan out to all of them. */
+    private static final java.util.concurrent.ConcurrentHashMap<String, Long> PEER_SEEN_MS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final long PEER_TTL_MS = 300_000L;
+
+    static void notePeer(String peerIp) {
+        if (peerIp == null || peerIp.isEmpty()
+                || "127.0.0.1".equals(peerIp) || "::1".equals(peerIp)) {
+            return;
+        }
+        PEER_SEEN_MS.put(peerIp, System.currentTimeMillis());
+    }
+
+    static java.util.List<String> activeLaptops() {
+        long now = System.currentTimeMillis();
+        java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();
+        String h = hostIp;
+        if (h != null && !h.isEmpty()) out.add(h);
+        for (java.util.Iterator<java.util.Map.Entry<String, Long>> it = PEER_SEEN_MS.entrySet().iterator(); it.hasNext(); ) {
+            java.util.Map.Entry<String, Long> e = it.next();
+            if (now - e.getValue() <= PEER_TTL_MS) out.add(e.getKey());
+            else it.remove();
+        }
+        if (out.isEmpty()) {
+            String one = trustedLaptop();
+            if (one != null && !one.isEmpty()) out.add(one);
+        }
+        return new java.util.ArrayList<>(out);
+    }
 
     static boolean hostFresh() {
-        return hostIp != null && System.currentTimeMillis() - hostSeenMs < HOST_STICKY_MS;
+        return hostIp != null && (audioLinked || OffstageStream.hasSessionForHost(hostIp)
+                || System.currentTimeMillis() - hostSeenMs < HOST_STICKY_MS);
     }
 
     /**
@@ -848,6 +879,7 @@ final class ShellCast {
                 || "127.0.0.1".equals(peerIp) || "::1".equals(peerIp)) {
             return;
         }
+        notePeer(peerIp);
         synchronized (LIFECYCLE_LOCK) {
             if (peerIp.equals(hostIp)) {
                 hostSeenMs = System.currentTimeMillis();
@@ -871,7 +903,15 @@ final class ShellCast {
             if (ip.equals(hostIp)) return;
             hostIp = ip;
             videoConnectFails = 0;
+            audioConnectFails = 0;
             closeQuiet(videoSock);
+            closeQuiet(audioSock);
+        }
+    }
+
+    /** All standalone Offstage windows gone: release REMOTE_SUBMIX right away instead of waiting for laptop poll. */
+    static void onOffstageEmpty() {
+        if (audioOnly) {
             closeQuiet(audioSock);
         }
     }
@@ -1221,6 +1261,7 @@ final class ShellCast {
 
     /** Ask the network for the laptop (same probe as the app's Find button) and switch to it if it moved. */
     private static void rediscoverHost(String oldHost) {
+        if (audioLinked || OffstageStream.hasSessionForHost(oldHost) || hostFresh()) return;
         long now = System.currentTimeMillis();
         // A different Wi-Fi network is news: look now, however far the searches had backed off.
         String net = wifiAddresses();
@@ -1616,8 +1657,10 @@ final class ShellCast {
                 }
                 closeQuiet(s);
             }
-            sleepMs(ok ? 800 : awayBackoffMs(audioConnectFails, 500));   // 500 ms: a newly opened window is noticed
-                                                                        // quickly; slower only while unreachable
+            if (host.equals(hostIp)) {
+                sleepMs(ok ? 800 : awayBackoffMs(audioConnectFails, 500));   // 500 ms: a newly opened window is noticed
+                                                                            // quickly; slower only while unreachable
+            }
         }
     }
 

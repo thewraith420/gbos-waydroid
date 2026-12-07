@@ -3,10 +3,8 @@ package com.gbos.cast;
 import android.app.Notification;
 import android.app.PendingIntent;
 import android.app.RemoteInput;
-import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.Parcelable;
 import android.service.notification.NotificationListenerService;
@@ -20,23 +18,22 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 /**
- * This phone's notifications on the laptop, kept in sync both ways (host side: host/phonehub/gb-phone-bridge.py).
+ * This phone's notifications on every paired, reachable PC, kept in sync both ways (host side: gb-phone-bridge.py).
  *
- * One connection to the laptop on TCP 8093, held for as long as the notification listener is bound (the system keeps it
- * alive). After "GBPHONE1 <token>" / "OK" both sides exchange JSON lines: this side sends every posted / removed
- * notification plus, after each connect, a snapshot of the keys still active (so the laptop drops anything cleared while
- * they were apart); the laptop sends "dismiss" (cleared there -> cancel here) and "reply" (text for the notification's
- * own reply action - the same RemoteInput mechanism a watch or Android Auto uses). Heartbeats both ways every 2 s; a
- * silent laptop for 10 s means reconnect. Reconnects back off 2 s -> 30 s while the laptop is unreachable.
+ * Holds one TLS connection per active PC on TCP 8093. After "GBPHONE1 <token>" / "OK" both sides exchange JSON
+ * lines: the phone sends every posted / removed notification plus a snapshot after each connect, and any PC can send
+ * "dismiss" (clears here and thus on the other PCs too), "reply", or "mediactl".
  */
 final class PhoneBridge {
     private static final String TAG = "GBPhoneBridge";
@@ -46,23 +43,22 @@ final class PhoneBridge {
     private static PhoneBridge instance;
 
     private final NotificationListenerService listener;
-    private final LinkedBlockingQueue<String> out = new LinkedBlockingQueue<>(500);
-    private final Set<String> iconsSent = new HashSet<>();
+    private final ConcurrentHashMap<String, PeerLink> peers = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> iconCache = new ConcurrentHashMap<>();
     private volatile boolean running = true;
-    private volatile Socket sock;
 
     private final PhoneMedia media;
 
     private PhoneBridge(NotificationListenerService l) {
         listener = l;
-        media = new PhoneMedia(l, this::queue);
+        media = new PhoneMedia(l, this::broadcast);
     }
 
     static synchronized void start(NotificationListenerService l) {
         if (instance != null) instance.stop();
         instance = new PhoneBridge(l);
         instance.media.start();
-        Thread t = new Thread(instance::run, "gb-phone-bridge");
+        Thread t = new Thread(instance::supervise, "gb-phone-bridge-sup");
         t.setDaemon(true);
         t.start();
     }
@@ -74,14 +70,14 @@ final class PhoneBridge {
 
     static void posted(StatusBarNotification sbn) {
         PhoneBridge b = instance;
-        if (b != null) b.queueNotif(sbn);
+        if (b != null) b.broadcastNotif(sbn);
     }
 
     static void removed(StatusBarNotification sbn) {
         PhoneBridge b = instance;
         if (b == null || sbn == null) return;
         try {
-            b.queue(new JSONObject().put("t", "removed").put("key", sbn.getKey()));
+            b.broadcast(new JSONObject().put("t", "removed").put("key", sbn.getKey()));
         } catch (Exception ignored) {
         }
     }
@@ -89,43 +85,76 @@ final class PhoneBridge {
     private void stop() {
         running = false;
         media.stop();
-        try { if (sock != null) sock.close(); } catch (Exception ignored) { }
+        for (PeerLink p : peers.values()) p.stop();
+        peers.clear();
     }
 
-    private void queue(JSONObject o) {
-        if (!out.offer(o.toString())) {          // laptop away long enough to fill the queue: drop the oldest
-            out.poll();
-            out.offer(o.toString());
-        }
+    private void broadcast(JSONObject o) {
+        String s = o.toString();
+        for (PeerLink p : peers.values()) p.offer(s);
     }
 
     // ---- what we send
 
-    /** Group summaries repeat their children, so they're skipped; everything else goes (the laptop applies the blocklist). */
-    private void queueNotif(StatusBarNotification sbn) {
-        if (sbn == null) return;
+    private String iconBase64(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return null;
+        String cached = iconCache.get(pkg);
+        if (cached != null) return cached;
+        try {
+            byte[] png = AppSync.render(listener.getPackageManager().getApplicationIcon(pkg));
+            if (png != null) {
+                String b64 = Base64.encodeToString(png, Base64.NO_WRAP);
+                iconCache.put(pkg, b64);
+                return b64;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private JSONObject buildNotifJson(StatusBarNotification sbn) {
+        if (sbn == null) return null;
         Notification n = sbn.getNotification();
-        if ((n.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return;
+        if ((n.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return null;
         try {
             String pkg = sbn.getPackageName();
-            synchronized (iconsSent) {
-                if (iconsSent.add(pkg)) queueIcon(pkg);
-            }
             Bundle x = n.extras;
             CharSequence title = x.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE);
             if (title == null) title = x.getCharSequence(Notification.EXTRA_TITLE);
             CharSequence text = lastMessage(x);
             if (text == null) text = x.getCharSequence(Notification.EXTRA_BIG_TEXT);
             if (text == null) text = x.getCharSequence(Notification.EXTRA_TEXT);
-            JSONObject o = new JSONObject()
+            return new JSONObject()
                     .put("t", "notif").put("key", sbn.getKey()).put("pkg", pkg).put("app", label(pkg))
                     .put("title", clip(title)).put("text", clip(text))
                     .put("reply", replyAction(n) != null)
                     .put("silent", isSilent(sbn))
                     .put("ongoing", (n.flags & Notification.FLAG_ONGOING_EVENT) != 0);
-            queue(o);
         } catch (Exception e) {
             Log.w(TAG, "notif " + sbn.getKey() + ": " + e);
+            return null;
+        }
+    }
+
+    private void enqueueNotifForPeer(PeerLink p, StatusBarNotification sbn, JSONObject payload, String b64Icon) {
+        String pkg = sbn.getPackageName();
+        if (b64Icon != null && p.markIconSent(pkg)) {
+            try {
+                p.offer(new JSONObject().put("t", "icon").put("pkg", pkg).put("png", b64Icon).toString());
+            } catch (Exception ignored) {
+            }
+        }
+        p.offer(payload.toString());
+    }
+
+    /** Group summaries repeat their children, so they're skipped; everything else goes (the laptop applies the blocklist). */
+    private void broadcastNotif(StatusBarNotification sbn) {
+        JSONObject payload = buildNotifJson(sbn);
+        if (payload == null) return;
+        String pkg = sbn.getPackageName();
+        String b64Icon = iconBase64(pkg);
+        for (PeerLink p : peers.values()) {
+            enqueueNotifForPeer(p, sbn, payload, b64Icon);
         }
     }
 
@@ -160,17 +189,6 @@ final class PhoneBridge {
         }
     }
 
-    private void queueIcon(String pkg) {
-        try {
-            byte[] png = AppSync.render(listener.getPackageManager().getApplicationIcon(pkg));
-            if (png != null) {
-                queue(new JSONObject().put("t", "icon").put("pkg", pkg)
-                        .put("png", Base64.encodeToString(png, Base64.NO_WRAP)));
-            }
-        } catch (Exception ignored) {
-        }
-    }
-
     private static String clip(CharSequence s) {
         if (s == null) return "";
         String v = s.toString();
@@ -193,7 +211,7 @@ final class PhoneBridge {
         String t = m.optString("t"), key = m.optString("key");
         if ("dismiss".equals(t) && !key.isEmpty()) {
             try {
-                listener.cancelNotification(key);   // also clears GBOS's mirror of it
+                listener.cancelNotification(key);   // also clears other paired PCs via onNotificationRemoved
             } catch (Exception e) {
                 Log.w(TAG, "dismiss " + key + ": " + e);
             }
@@ -232,63 +250,132 @@ final class PhoneBridge {
         }
     }
 
-    // ---- connection
+    // ---- multi-PC fanout
 
-    private void run() {
-        long backoff = 2000;
-        int fails = 0;
+    private void supervise() {
         while (running) {
-            String host = CaptureService.host(listener);
-            if (host == null || host.isEmpty()) {
-                sleep(5000);
-                continue;
-            }
-            try (Socket s = Link.connect(listener, host, PORT, 3000)) {
-                s.setSoTimeout(10_000);              // the laptop heartbeats every 2 s
-                sock = s;
-                OutputStream o = s.getOutputStream();
-                BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
-                o.write(("GBPHONE1 " + CaptureService.INPUT_TOKEN + "\n").getBytes(StandardCharsets.UTF_8));
-                o.flush();
-                if (!"OK".equals(in.readLine())) throw new java.io.IOException("refused");
-                Log.i(TAG, "connected to " + host);
-                backoff = 2000;
-                fails = 0;
-                synchronized (iconsSent) { iconsSent.clear(); }
-                out.clear();
-                sendSnapshot();
-                media.resend();
-                AppSync.pushIfStale(listener);
-                Thread reader = new Thread(() -> readLoop(in, s), "gb-phone-bridge-in");
-                reader.setDaemon(true);
-                reader.start();
-                long lastBeat = 0;
-                while (running && !s.isClosed()) {
-                    String line = out.poll(500, TimeUnit.MILLISECONDS);
-                    long now = System.currentTimeMillis();
-                    if (line == null && now - lastBeat >= 2000) line = "{\"t\":\"hb\"}";
-                    if (line == null) continue;
-                    if (line.startsWith("{\"t\":\"hb\"")) lastBeat = now;
-                    o.write((line + "\n").getBytes(StandardCharsets.UTF_8));
-                    o.flush();
+            try {
+                LinkedHashSet<String> want = new LinkedHashSet<>(Discovery.allFromHelper());
+                String primary = CaptureService.host(listener);
+                if (primary != null && !primary.isEmpty()) want.add(primary);
+
+                for (String host : want) {
+                    PeerLink existing = peers.get(host);
+                    if (existing == null) {
+                        PeerLink created = new PeerLink(host);
+                        if (peers.putIfAbsent(host, created) == null) created.start();
+                    }
+                }
+
+                for (Map.Entry<String, PeerLink> e : peers.entrySet()) {
+                    PeerLink p = e.getValue();
+                    if (!want.contains(e.getKey()) && p.sock == null && p.fails >= 2) {
+                        if (peers.remove(e.getKey(), p)) p.stop();
+                    }
                 }
             } catch (Exception e) {
-                if (running) Log.i(TAG, "link to " + host + " ended: " + e.getMessage());
-                fails++;
-            } finally {
-                sock = null;
+                Log.w(TAG, "supervise: " + e);
             }
-            // The saved address is the laptop of the network the app was set up on. MEASURED 2026-11-30: at work the
-            // notification link kept dialling the home address while App Cast (whose helper looks again) worked.
-            // After two failures, ask this network where the laptop is (at most once a minute) and switch to it.
-            if (running && fails >= 2 && Discovery.relocate(listener, host) != null) {
-                fails = 0;
-                backoff = 2000;
-                continue;
+            sleep(10_000);
+        }
+    }
+
+    private final class PeerLink {
+        final String host;
+        final LinkedBlockingQueue<String> out = new LinkedBlockingQueue<>(500);
+        final Set<String> iconsSent = new HashSet<>();
+        volatile boolean alive = true;
+        volatile Socket sock;
+        volatile int fails;
+
+        PeerLink(String host) {
+            this.host = host;
+        }
+
+        void start() {
+            Thread t = new Thread(this::run, "gb-phone-bridge-" + host);
+            t.setDaemon(true);
+            t.start();
+        }
+
+        void stop() {
+            alive = false;
+            Socket s = sock;
+            if (s != null) {
+                try { s.close(); } catch (Exception ignored) { }
             }
-            if (running) {
-                sleep(backoff);
-                backoff = Math.min(backoff * 2, 30_000);
+        }
+
+        void offer(String line) {
+            if (!out.offer(line)) {         // peer away long enough to fill the queue: drop the oldest
+                out.poll();
+                out.offer(line);
+            }
+        }
+
+        boolean markIconSent(String pkg) {
+            synchronized (iconsSent) {
+                return iconsSent.add(pkg);
+            }
+        }
+
+        void clearIconsSent() {
+            synchronized (iconsSent) {
+                iconsSent.clear();
+            }
+        }
+
+        private void run() {
+            long backoff = 2000;
+            while (running && alive) {
+                try (Socket s = Link.connect(listener, host, PORT, 3000)) {
+                    s.setSoTimeout(10_000);              // the laptop heartbeats every 2 s
+                    sock = s;
+                    OutputStream o = s.getOutputStream();
+                    BufferedReader in = new BufferedReader(
+                            new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+                    o.write(("GBPHONE1 " + CaptureService.INPUT_TOKEN + "\n").getBytes(StandardCharsets.UTF_8));
+                    o.flush();
+                    if (!"OK".equals(in.readLine())) throw new java.io.IOException("refused");
+                    Log.i(TAG, "connected to " + host);
+                    backoff = 2000;
+                    fails = 0;
+                    clearIconsSent();
+                    out.clear();
+                    sendSnapshotTo(this);
+                    media.resend();
+                    if (host.equals(CaptureService.host(listener))) {
+                        AppSync.pushIfStale(listener);
+                    }
+                    Thread reader = new Thread(() -> readLoop(in, s), "gb-phone-bridge-in-" + host);
+                    reader.setDaemon(true);
+                    reader.start();
+                    long lastBeat = 0;
+                    while (running && alive && !s.isClosed()) {
+                        String line = out.poll(500, TimeUnit.MILLISECONDS);
+                        long now = System.currentTimeMillis();
+                        if (line == null && now - lastBeat >= 2000) line = "{\"t\":\"hb\"}";
+                        if (line == null) continue;
+                        if (line.startsWith("{\"t\":\"hb\"")) lastBeat = now;
+                        o.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+                        o.flush();
+                    }
+                } catch (Exception e) {
+                    if (running && alive) Log.i(TAG, "link to " + host + " ended: " + e.getMessage());
+                    fails++;
+                } finally {
+                    sock = null;
+                }
+                if (running && alive && fails >= 2 && host.equals(CaptureService.host(listener))
+                        && Discovery.relocate(listener, host) != null) {
+                    fails = 0;
+                    backoff = 2000;
+                    continue;
+                }
+                if (running && alive) {
+                    sleep(backoff);
+                    backoff = Math.min(backoff * 2, 30_000);
+                }
             }
         }
     }
@@ -309,17 +396,20 @@ final class PhoneBridge {
     }
 
     /** Every active notification, then the full key list so the laptop can drop what was cleared meanwhile. */
-    private void sendSnapshot() {
+    private void sendSnapshotTo(PeerLink p) {
         try {
             StatusBarNotification[] all = listener.getActiveNotifications();
             JSONArray keys = new JSONArray();
             if (all != null) {
                 for (StatusBarNotification sbn : all) {
-                    queueNotif(sbn);
+                    JSONObject payload = buildNotifJson(sbn);
+                    if (payload != null) {
+                        enqueueNotifForPeer(p, sbn, payload, iconBase64(sbn.getPackageName()));
+                    }
                     keys.put(sbn.getKey());
                 }
             }
-            queue(new JSONObject().put("t", "snapshot").put("keys", keys));
+            p.offer(new JSONObject().put("t", "snapshot").put("keys", keys).toString());
         } catch (Exception e) {
             Log.w(TAG, "snapshot: " + e);
         }

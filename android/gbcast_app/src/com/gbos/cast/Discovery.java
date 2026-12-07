@@ -51,6 +51,38 @@ final class Discovery {
     }
 
     /**
+     * All paired PCs the phone helper has heard from recently ("laptops" over loopback), falling back to a single
+     * trusted address when the helper only answers "laptop".
+     */
+    static java.util.List<String> allFromHelper() {
+        java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();
+        java.net.Socket s = new java.net.Socket();
+        try {
+            s.connect(new java.net.InetSocketAddress(InetAddress.getLoopbackAddress(), HELPER_PORT), 500);
+            s.setSoTimeout(3000);
+            s.getOutputStream().write("laptops\n".getBytes(StandardCharsets.US_ASCII));
+            String line = new java.io.BufferedReader(new java.io.InputStreamReader(s.getInputStream(),
+                    StandardCharsets.US_ASCII)).readLine();
+            if (line != null) {
+                String[] f = line.trim().split("\\s+");
+                if (f.length >= 2 && f[0].equals("laptops") && !f[1].equals("none")) {
+                    for (int i = 1; i < f.length; i++) {
+                        if (f[i].matches("[0-9a-fA-F:.]{2,45}")) out.add(f[i]);
+                    }
+                }
+            }
+        } catch (IOException ignored) {
+        } finally {
+            try { s.close(); } catch (IOException ignored) { }
+        }
+        if (out.isEmpty()) {
+            String one = fromHelper();
+            if (one != null && !one.isEmpty()) out.add(one);
+        }
+        return new java.util.ArrayList<>(out);
+    }
+
+    /**
      * The laptop's address: the helper's vouched-for answer when it is running, else (helper down, e.g. right after a
      * phone reboot) the open network probe. Returns {ip, port} or null.
      */

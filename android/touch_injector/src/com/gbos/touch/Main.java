@@ -221,7 +221,23 @@ public class Main {
     // 0/null = legacy auto, 1 = Display 0 mirror, 2 = Offstage VirtualScreen (raw stream coords).
     private static final ThreadLocal<Integer> CONN_TARGET = new ThreadLocal<Integer>();
     private static final ThreadLocal<String> CONN_OFFSTAGE_SID = new ThreadLocal<String>();
+    private static final ThreadLocal<String> CONN_PEER_IP = new ThreadLocal<String>();
     private static int activeFingerDisplay = -1;
+
+    static void cancelFingersOnDisplay(int displayId) {
+        if (displayId < 0) return;
+        synchronized (fingers) {
+            if (!fingers.isEmpty() && activeFingerDisplay == displayId) cancelAll();
+        }
+    }
+
+    private static boolean offstageInputAllowed() {
+        Integer t = CONN_TARGET.get();
+        if (t != null && t == 2) {
+            return OffstageStream.isOwnedBy(CONN_OFFSTAGE_SID.get(), CONN_PEER_IP.get());
+        }
+        return true;
+    }
 
     private static int resolvedDisplayId() {
         Integer t = CONN_TARGET.get();
@@ -295,6 +311,7 @@ public class Main {
     }
 
     static void serve(Socket s, java.io.InputStream raw, String token) {
+        CONN_PEER_IP.set(s.getInetAddress().getHostAddress());
         try {
             s.setTcpNoDelay(true);
             BufferedReader in = new BufferedReader(new InputStreamReader(raw));
@@ -311,6 +328,13 @@ public class Main {
                     out.flush();
                     continue;
                 }
+                if ("laptops".equals(line.trim()) && s.getInetAddress().isLoopbackAddress()) {
+                    java.util.List<String> ips = ShellCast.activeLaptops();
+                    String rep = ips.isEmpty() ? "laptops none\n" : "laptops " + String.join(" ", ips) + "\n";
+                    out.write(rep.getBytes("US-ASCII"));
+                    out.flush();
+                    continue;
+                }
                 if ("local".equals(line.trim()) && s.getInetAddress().isLoopbackAddress()) {
                     serveApp(in, out, token);
                     return;
@@ -320,7 +344,7 @@ public class Main {
                 ShellCast.updateHost(s.getInetAddress().getHostAddress(), false);
                 String v = p[1];
                 try {
-                    if (v.equals("ping")) { out.write("pong v44 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol applocal multipc\n".getBytes()); out.flush(); }
+                    if (v.equals("ping")) { out.write("pong v49 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol applocal multipc appspull multipcnotifs offstagenotif offstagetakeover offstagephonetakeover\n".getBytes()); out.flush(); }
                     else if (v.equals("target") && p.length >= 3) {
                         if ("mirror".equals(p[2])) {
                             CONN_TARGET.set(1);
@@ -379,7 +403,9 @@ public class Main {
                         } else if ("vscreen".equals(sub) && p.length >= 4) {
                             ShellCast.setVscreen("on".equals(p[3]));
                         } else if ("audio".equals(sub) && p.length >= 4) {
-                            ShellCast.setCastAudio("on".equals(p[3]) || "laptop".equals(p[3]));
+                            boolean toLaptop = "on".equals(p[3]) || "laptop".equals(p[3]);
+                            if (toLaptop) ShellCast.updateHost(s.getInetAddress().getHostAddress(), true);
+                            ShellCast.setCastAudio(toLaptop);
                         } else if ("offstage".equals(sub) && p.length >= 4) {
                             String act = p[3];
                             if ("start".equals(act) && p.length >= 9) {
@@ -403,7 +429,13 @@ public class Main {
                             continue;
                         } else if ("offstage2".equals(sub) && p.length >= 4) {
                             String act = p[3];
-                            if ("start".equals(act) && p.length >= 10) {
+                            String peerIp = s.getInetAddress().getHostAddress();
+                            if ("owner".equals(act) && p.length >= 5) {
+                                out.write((OffstageStream.ownerOf(p[4]) + "\n").getBytes());
+                                out.flush();
+                                continue;
+                            } else if ("start".equals(act) && p.length >= 10) {
+                                ShellCast.updateHost(peerIp, true);
                                 String sid = p[4];
                                 String host = p[5];
                                 int pt = Integer.parseInt(p[6]);
@@ -411,15 +443,20 @@ public class Main {
                                 int h = Integer.parseInt(p[8]);
                                 int dpi = Integer.parseInt(p[9]);
                                 String pkg = p.length >= 11 ? p[10] : null;
-                                OffstageStream.start(sid, host, pt, w, h, dpi, pkg);
+                                String notifHex = p.length >= 12 ? p[11] : null;
+                                OffstageStream.start(sid, host, pt, w, h, dpi, pkg, notifHex);
                             } else if ("resize".equals(act) && p.length >= 8) {
-                                OffstageStream.resize(p[4], Integer.parseInt(p[5]), Integer.parseInt(p[6]), Integer.parseInt(p[7]));
+                                OffstageStream.resizeIfOwner(p[4], peerIp, Integer.parseInt(p[5]), Integer.parseInt(p[6]), Integer.parseInt(p[7]));
                             } else if ("launch".equals(act) && p.length >= 6) {
-                                OffstageStream.launchApp(p[4], p[5]);
+                                ShellCast.updateHost(peerIp, true);
+                                OffstageStream.launchAppIfOwner(p[4], peerIp, p[5]);
+                            } else if ("notif".equals(act) && p.length >= 6) {
+                                ShellCast.updateHost(peerIp, true);
+                                OffstageStream.openNotifIfOwner(p[4], peerIp, p[5]);
                             } else if ("stop".equals(act) && p.length >= 5) {
-                                OffstageStream.stop(p[4]);
+                                OffstageStream.stopIfOwner(p[4], peerIp);
                             } else if ("shade".equals(act) && p.length >= 5) {
-                                OffstageStream.toggleShade(p[4]);
+                                OffstageStream.toggleShadeIfOwner(p[4], peerIp);
                             }
                             out.write((OffstageStream.statusLine() + "\n").getBytes());
                             out.flush();
@@ -433,13 +470,13 @@ public class Main {
                         out.flush();
                     }
                     else if (v.equals("close") && p.length >= 3) { closePackage(p[2]); out.write("ok\n".getBytes()); out.flush(); }
-                    else if (v.equals("D") && p.length >= 5 && wakeIfDozing()) down(Integer.parseInt(p[2]), f(p[3]), f(p[4]));
-                    else if (v.equals("M") && p.length >= 5) move(Integer.parseInt(p[2]), f(p[3]), f(p[4]));
-                    else if (v.equals("U") && p.length >= 5) up(Integer.parseInt(p[2]), f(p[3]), f(p[4]));
-                    else if (v.equals("S") && p.length >= 6 && wakeIfDozing()) injectScroll(f(p[2]), f(p[3]), f(p[4]), f(p[5]));
-                    else if (v.equals("C")) synchronized (fingers) { cancelAll(); }
-                    else if (v.equals("K") && p.length >= 5 && ("1".equals(p[2]) || wakeIfDozing())) injectKey(Integer.parseInt(p[2]), Integer.parseInt(p[3]), Integer.parseInt(p[4]), p.length >= 6 ? Integer.parseInt(p[5]) : 0);
-                    else if (v.equals("KC")) synchronized (heldKeys) { cancelAllKeys(); }
+                    else if (v.equals("D") && p.length >= 5 && offstageInputAllowed() && wakeIfDozing()) down(Integer.parseInt(p[2]), f(p[3]), f(p[4]));
+                    else if (v.equals("M") && p.length >= 5 && offstageInputAllowed()) move(Integer.parseInt(p[2]), f(p[3]), f(p[4]));
+                    else if (v.equals("U") && p.length >= 5 && offstageInputAllowed()) up(Integer.parseInt(p[2]), f(p[3]), f(p[4]));
+                    else if (v.equals("S") && p.length >= 6 && offstageInputAllowed() && wakeIfDozing()) injectScroll(f(p[2]), f(p[3]), f(p[4]), f(p[5]));
+                    else if (v.equals("C") && offstageInputAllowed()) synchronized (fingers) { cancelAll(); }
+                    else if (v.equals("K") && p.length >= 5 && offstageInputAllowed() && ("1".equals(p[2]) || wakeIfDozing())) injectKey(Integer.parseInt(p[2]), Integer.parseInt(p[3]), Integer.parseInt(p[4]), p.length >= 6 ? Integer.parseInt(p[5]) : 0);
+                    else if (v.equals("KC") && offstageInputAllowed()) synchronized (heldKeys) { cancelAllKeys(); }
                 } catch (Throwable t) {
                     System.out.println("bad line '" + line + "': " + t);
                 }
@@ -447,11 +484,15 @@ public class Main {
         } catch (Throwable t) {
             System.out.println("client error: " + t);
         } finally {
-            // The laptop went away mid-gesture or mid-key: never leave a finger or modifier down.
+            // The laptop went away mid-gesture or mid-key: never leave a finger or modifier down (unless taken over).
+            boolean ownInput = offstageInputAllowed();
+            if (ownInput) {
+                synchronized (fingers) { cancelAll(); }
+                synchronized (heldKeys) { cancelAllKeys(); }
+            }
             CONN_TARGET.remove();
             CONN_OFFSTAGE_SID.remove();
-            synchronized (fingers) { cancelAll(); }
-            synchronized (heldKeys) { cancelAllKeys(); }
+            CONN_PEER_IP.remove();
             try { s.close(); } catch (Throwable ignored) {}
         }
     }
