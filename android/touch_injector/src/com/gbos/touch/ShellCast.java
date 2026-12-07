@@ -844,13 +844,29 @@ final class ShellCast {
             return;
         }
         PEER_SEEN_MS.put(peerIp, System.currentTimeMillis());
+        peersWifi = wifiAddresses();
+    }
+
+    /** This phone's Wi-Fi addresses when a paired PC last talked to it. */
+    private static volatile String peersWifi = "";
+
+    /**
+     * False once the phone is on another network than when a PC last talked to it: the PCs and addresses it knows are
+     * then from the old network. FOUND 2026-12-07: after a move from home to work the stale address of the home PC kept
+     * the PC list non-empty, so the helper never searched and the PC at work was never found.
+     */
+    static boolean sameNetwork() {
+        return wifiAddresses().equals(peersWifi);
     }
 
     static java.util.List<String> activeLaptops() {
         long now = System.currentTimeMillis();
         java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();
+        boolean same = sameNetwork();
+        if (!same) PEER_SEEN_MS.clear();
         String h = hostIp;
-        if (h != null && !h.isEmpty()) out.add(h);
+        // only while it is in use: a remembered address alone (maybe another network's) must not stop the search below
+        if (h != null && !h.isEmpty() && same && hostFresh()) out.add(h);
         for (java.util.Iterator<java.util.Map.Entry<String, Long>> it = PEER_SEEN_MS.entrySet().iterator(); it.hasNext(); ) {
             java.util.Map.Entry<String, Long> e = it.next();
             if (now - e.getValue() <= PEER_TTL_MS) out.add(e.getKey());
@@ -1261,7 +1277,7 @@ final class ShellCast {
 
     /** Ask the network for the laptop (same probe as the app's Find button) and switch to it if it moved. */
     private static void rediscoverHost(String oldHost) {
-        if (audioLinked || OffstageStream.hasSessionForHost(oldHost) || hostFresh()) return;
+        if (sameNetwork() && (audioLinked || OffstageStream.hasSessionForHost(oldHost) || hostFresh())) return;
         long now = System.currentTimeMillis();
         // A different Wi-Fi network is news: look now, however far the searches had backed off.
         String net = wifiAddresses();
@@ -1320,7 +1336,7 @@ final class ShellCast {
      */
     static String trustedLaptop() {
         String h = hostIp;
-        if (h != null && (videoActive || audioLinked || hostFresh())) return h;
+        if (h != null && sameNetwork() && (videoActive || audioLinked || hostFresh())) return h;
         synchronized (FIND_LOCK) {
             String net = wifiAddresses();
             if (System.currentTimeMillis() - lastFoundMs >= 15_000L || !net.equals(lastFoundWifi)) {
