@@ -72,7 +72,7 @@ def tier_paths(tier, user):
         if home:
             p += [home + "/.config/gbos"]
             p += [home + "/.config/systemd/user/" + u + ".service" for u in (
-                "gb-hub-link", "gb-appcast", "gb-audio", "gb-discover", "gb-link-daemon", "gb-autostop", "gbos-venus")]
+                "gb-hub-link", "gb-appcast", "gb-audio", "gb-discover", "gb-link-daemon", "gb-autostop", "gb-android-apps", "gbos-venus")]
         return p
     if tier == "overlay":
         return [WAYDROID + "/overlay", WAYDROID + "/overlay_rw"]

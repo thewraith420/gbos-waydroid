@@ -285,7 +285,7 @@ def check_overlay(a):
 
 
 SYSTEM_UNITS = ["gb-lan", "gb-wifi-host", "gb-bt-bridge", "gb-firewall"]
-USER_UNITS = ["gb-hub-link", "gb-appcast", "gb-audio", "gb-discover", "gb-link-daemon", "gb-autostop", "gb-phone-bridge",
+USER_UNITS = ["gb-hub-link", "gb-appcast", "gb-audio", "gb-discover", "gb-link-daemon", "gb-autostop", "gb-android-apps", "gb-phone-bridge",
               "gb-phone-files", "gb-network-trust", "gbos-venus"]
 
 

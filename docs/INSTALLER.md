@@ -153,6 +153,9 @@ one per line, in `~/.config/gbos/notification-blocklist`.
 Choose how GBOS shows up on your desktop. **Single-window** (the default) keeps the whole Googlebook desktop in one
 window. **Multi-window** puts GBOS apps in your Linux app drawer, each opening in its own window; you can still open the
 full desktop any time (`waydroid show-full-ui`). Switching restarts Waydroid and never touches your apps or data.
+In single-window mode the `gb-android-apps` service keeps the Android apps' launchers (`waydroid.*.desktop`) out of the
+app drawer, including ones Waydroid writes later; switching to multi-window brings them back within a few seconds.
+Pinned Android apps leave the dash while they are hidden (GNOME drops hidden launchers from the favourites).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/12-window-mode-dark.png">

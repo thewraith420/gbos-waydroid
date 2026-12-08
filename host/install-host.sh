@@ -90,9 +90,9 @@ do_system() {
 }
 
 # ---------------------------------------------------------------- phonehub (user)
-USER_UNITS=(gb-hub-link gb-appcast gb-audio gb-discover gb-link-daemon gb-autostop gb-phone-bridge gb-phone-files gb-network-trust)
+USER_UNITS=(gb-hub-link gb-appcast gb-audio gb-discover gb-link-daemon gb-autostop gb-android-apps gb-phone-bridge gb-phone-files gb-network-trust)
 # GNOME Integration: the same minus the units that only work with GBOS running
-GBOS_ONLY_UNITS=(gb-hub-link gb-appcast gb-autostop)
+GBOS_ONLY_UNITS=(gb-hub-link gb-appcast gb-autostop gb-android-apps)
 INTEGRATION=0
 
 lock_field() {   # lock_field NAME COLUMN  (1-based, '|' separated)
