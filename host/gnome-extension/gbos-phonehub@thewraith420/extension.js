@@ -1,5 +1,6 @@
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
+import GdkPixbuf from 'gi://GdkPixbuf';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
@@ -98,6 +99,63 @@ function _readConfigValue(key) {
 
 function _readBridgeIp() {
     return _readConfigValue('GB_BRIDGE_IP') || DEFAULT_BRIDGE_IP;
+}
+
+const APP_ICON_SIZE = 36;
+const _fullBleedCache = new Map();   // icon path -> {mtime, full}
+
+/*
+ * True when the icon is a full square with opaque corners. The phone sends most launcher icons that way (an adaptive
+ * icon's layers without the launcher's mask), and Android shows them as circles. Icons with transparent corners already
+ * have their own shape (older apps) and are shown unchanged.
+ */
+function _isFullBleed(path) {
+    let mtime = 0;
+    try {
+        mtime = Gio.File.new_for_path(path).query_info('time::modified', Gio.FileQueryInfoFlags.NONE, null)
+            .get_modification_date_time()?.to_unix() ?? 0;
+    } catch (_e) {
+        return false;
+    }
+    const hit = _fullBleedCache.get(path);
+    if (hit && hit.mtime === mtime)
+        return hit.full;
+    let full = false;
+    try {
+        const pb = GdkPixbuf.Pixbuf.new_from_file(path);
+        if (!pb.get_has_alpha()) {
+            full = true;
+        } else {
+            const px = pb.read_pixel_bytes().toArray();
+            const n = pb.get_n_channels(), rs = pb.get_rowstride();
+            const w = pb.get_width(), h = pb.get_height();
+            const alpha = (x, y) => px[y * rs + x * n + 3];
+            full = [alpha(0, 0), alpha(w - 1, 0), alpha(0, h - 1), alpha(w - 1, h - 1)].every(a => a > 200);
+        }
+    } catch (_e) {
+        full = false;
+    }
+    _fullBleedCache.set(path, {mtime, full});
+    return full;
+}
+
+/* A phone app's icon: round like on the phone when the phone sent a full square, otherwise as sent. */
+function _appIcon(path) {
+    if (!GLib.file_test(path, GLib.FileTest.EXISTS)) {
+        return new St.Icon({icon_size: APP_ICON_SIZE, x_align: Clutter.ActorAlign.CENTER,
+            icon_name: 'application-x-executable-symbolic'});
+    }
+    if (_isFullBleed(path)) {
+        // St draws a background image clipped to the border radius (as GNOME does for round user avatars).
+        const uri = Gio.File.new_for_path(path).get_uri();
+        return new St.Widget({
+            style_class: 'gbos-app-icon-round',
+            style: `background-image: url("${uri}");`,
+            x_align: Clutter.ActorAlign.CENTER,
+        });
+    }
+    return new St.Icon({icon_size: APP_ICON_SIZE, x_align: Clutter.ActorAlign.CENTER,
+        gicon: Gio.FileIcon.new(Gio.File.new_for_path(path))});
 }
 
 function _resolveAppsDir() {
@@ -629,16 +687,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         });
 
         const iconPath = GLib.build_filenamev([this._appsDir, 'icons', `${app.pkg}.png`]);
-        let gicon = null;
-        if (GLib.file_test(iconPath, GLib.FileTest.EXISTS))
-            gicon = Gio.FileIcon.new(Gio.File.new_for_path(iconPath));
-
-        const icon = new St.Icon({
-            icon_size: 36,
-            x_align: Clutter.ActorAlign.CENTER,
-            ...(gicon ? {gicon} : {icon_name: 'application-x-executable-symbolic'}),
-        });
-        tileBox.add_child(icon);
+        tileBox.add_child(_appIcon(iconPath));
 
         const label = new St.Label({
             text: app.label,

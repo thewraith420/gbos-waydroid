@@ -132,6 +132,13 @@
     background-color: rgba(128, 128, 128, 0.28);
 }
 
+.gbos-app-icon-round {
+    width: 36px;
+    height: 36px;
+    border-radius: 18px;
+    background-size: cover;
+}
+
 .gbos-app-tile-box {
     spacing: 4px;
 }
