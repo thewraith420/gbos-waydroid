@@ -1048,15 +1048,51 @@ def cmd_fetch(a):
         if lock[n]["sha"] == "TODO":
             die("sources.lock entry %r has no pinned hash yet" % n)
     for n in names:
+        if trimmed(a.downloads, lock[n]):
+            if not getattr(a, "restore_trimmed", False):
+                say("skip   %-34s (removed by Free up space after it was extracted)" % lock[n]["file"])
+                continue
+            os.unlink(os.path.join(a.downloads, lock[n]["file"] + ".trimmed"))
         download(lock[n], a.downloads)
     say("all inputs present and verified")
     return 0
 
 
 # ---------------------------------------------------------------- prepare
+# Downloads that "Free up space" may delete once Prepare has extracted them: input -> (the stage that extracts it,
+# its outputs in the work folder). Updates re-run Prepare, which then skips these stages; the extracted copies stay.
+TRIMMABLE = {
+    "googlebook_recovery": ("recovery", ["system_a.img", "system_ext_a.img", "product_a.img"]),
+    "waydroid_atv_system": ("atv-system", ["atv16/system.img"]),
+    "waydroid_atv_vendor": ("atv-vendor", ["vendor.img"]),
+    "chromium_webview": ("webview", ["wv_test/chrome-android-desktop/apks/SystemWebView.apk"]),
+}
+INSTALLED_SYSTEM_IMG = "/etc/waydroid-extra/images/system.img"
+
+
+def trimmed(downloads, entry):
+    """True if Free up space deleted this download after it was extracted, and the pin has not changed since."""
+    try:
+        with open(os.path.join(downloads, entry["file"] + ".trimmed")) as f:
+            return json.load(f).get("sha256") == entry["sha"]
+    except (OSError, ValueError):
+        return False
+
+
+def need_file(path, entry, downloads):
+    """Before a stage reads a download: one that Free up space removed is needed again (its extracted copy is gone)."""
+    if not os.path.isfile(path):
+        die("%s was removed by Free up space after it was extracted, and it is needed again (the extracted copy is "
+            "missing). Run the Download step, or: gbos-install.py fetch --downloads %s --restore-trimmed"
+            % (entry["file"], downloads))
+    return path
+
+
 def have_file(downloads, lock, name):
     e = lock[name]
     p = os.path.join(downloads, e["file"])
+    if not verified(p, e) and trimmed(downloads, e):
+        return p                    # gone on purpose; need_file() stops a stage that would read it
     if not verified(p, e):
         die("%s is missing or does not match sources.lock; run: gbos-install.py fetch --downloads %s" % (e["file"], downloads))
     return p
@@ -1341,6 +1377,7 @@ def cmd_prepare(a):
         say("skip   recovery partitions (already extracted)")
     else:
         say("extract recovery partitions (one pass over the 19 GB disk image; several minutes)")
+        need_file(rec, lock["googlebook_recovery"], D)
         run([sys.executable, os.path.join(HERE, "extract_recovery.py"), rec, "--extract"] + parts + ["--out", W])
         st.mark("recovery", key)
 
@@ -1351,7 +1388,7 @@ def cmd_prepare(a):
         say("skip   ATV system.img")
     else:
         say("unpack ATV Android 16 system.img")
-        unzip_member(atv_sys, "system.img", atv16)
+        unzip_member(need_file(atv_sys, lock["waydroid_atv_system"], D), "system.img", atv16)
         st.mark("atv-system", key)
     ven = os.path.join(W, "vendor.img")
     key = lock["waydroid_atv_vendor"]["sha"]
@@ -1359,7 +1396,7 @@ def cmd_prepare(a):
         say("skip   vendor.img")
     else:
         say("unpack Lineage vendor.img")
-        unzip_member(atv_ven, "vendor.img", ven)
+        unzip_member(need_file(atv_ven, lock["waydroid_atv_vendor"], D), "vendor.img", ven)
         st.mark("atv-vendor", key)
     wvapk = os.path.join(W, "wv_test", "chrome-android-desktop", "apks", "SystemWebView.apk")
     key = lock["chromium_webview"]["sha"]
@@ -1367,7 +1404,7 @@ def cmd_prepare(a):
         say("skip   SystemWebView.apk")
     else:
         say("unpack SystemWebView.apk")
-        unzip_member(wv, "chrome-android-desktop/apks/SystemWebView.apk", wvapk)
+        unzip_member(need_file(wv, lock["chromium_webview"], D), "chrome-android-desktop/apks/SystemWebView.apk", wvapk)
         st.mark("webview", key)
 
     # 3) recipe, app sources and native helpers into the flat work folder the scripts expect
@@ -1526,6 +1563,69 @@ def cmd_gpu_prepare(a):
     return 0
 
 
+# ---------------------------------------------------------------- free up space
+def trim_candidates(D, W):
+    """(items, skipped): what Free up space would delete, and what it leaves with the reason."""
+    lock = parse_lock()
+    st = Stamps(W) if os.path.isdir(W) else None
+    items, skipped = [], []
+    for name, (stage, outs) in TRIMMABLE.items():
+        if name not in lock:
+            continue
+        e = lock[name]
+        p = os.path.join(D, e["file"])
+        if not os.path.lexists(p):
+            continue                                    # never downloaded here, or already freed
+        if st is None or not st.done(stage, e["sha"], [os.path.join(W, o) for o in outs]):
+            skipped.append({"path": p, "why": "not extracted yet (Prepare has not used it)"})
+        elif os.path.islink(p):
+            skipped.append({"path": p, "why": "a link to %s, which is not in the downloads folder: delete that "
+                                              "file yourself if you want its space" % os.path.realpath(p)})
+        else:
+            items.append({"path": p, "bytes": os.path.getsize(p), "name": name, "what": e["file"]})
+    img = os.path.join(W, "system.img")
+    if os.path.isfile(img):
+        if os.path.isfile(INSTALLED_SYSTEM_IMG) and os.path.getsize(INSTALLED_SYSTEM_IMG) == os.path.getsize(img):
+            items.append({"path": img, "bytes": os.path.getsize(img), "name": None,
+                          "what": "the built system.img (Waydroid has its own copy; Build and reset builds it again)"})
+        else:
+            skipped.append({"path": img, "why": "not installed in Waydroid yet (run Build and reset first)"})
+    return items, skipped
+
+
+def cmd_trim(a):
+    D, W = os.path.abspath(a.downloads), os.path.abspath(a.work)
+    items, skipped = trim_candidates(D, W)
+    total = sum(i["bytes"] for i in items)
+    if a.json:
+        print(json.dumps({"items": items, "skipped": skipped, "bytes": total}))
+        if a.dry_run:
+            return 0
+    elif a.dry_run or not items:
+        for i in items:
+            say("would delete %-60s %6.1f GB" % (i["path"], i["bytes"] / 2**30))
+        for s_ in skipped:
+            say("keeps        %s: %s" % (s_["path"], s_["why"]))
+        say("frees %.1f GB" % (total / 2**30) if items else "nothing to free")
+        return 0
+    lock = parse_lock()
+    for i in items:
+        if i["name"]:
+            e = lock[i["name"]]
+            with open(i["path"] + ".trimmed", "w") as f:
+                json.dump({"sha256": e["sha"], "size": e["size"], "file": e["file"],
+                           "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")}, f)
+            for side in (i["path"] + ".verified",):
+                if os.path.exists(side):
+                    os.unlink(side)
+        os.unlink(i["path"])
+        if not a.json:
+            say("deleted %s (%.1f GB)" % (i["path"], i["bytes"] / 2**30))
+    if not a.json:
+        say("freed %.1f GB. Updates keep working: they use the extracted copies in %s." % (total / 2**30, W))
+    return 0
+
+
 # ---------------------------------------------------------------- main
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "update":       # its own small command set: see installer/gbos_update.py
@@ -1554,6 +1654,13 @@ def main():
     f.add_argument("--gnome", action="store_true", help="GNOME Integration: only the phone link, without GBOS (see host/install-host.sh integration)")
     f.add_argument("--with-nvidia", action="store_true", help="also fetch the inputs of the OPTIONAL hybrid-GPU module (host + guest archives)")
     f.add_argument("--with-ndk", action="store_true", help="also fetch the Android NDK (to build the native helpers; see prepare --ndk auto)")
+    f.add_argument("--restore-trimmed", action="store_true", help="download again what Free up space deleted")
+    t = sub.add_parser("trim", help="free up space: delete the downloads Prepare has extracted, and the built "
+                                    "system.img once Waydroid has its own copy (updates keep working)")
+    t.add_argument("--downloads", required=True)
+    t.add_argument("--work", required=True)
+    t.add_argument("--dry-run", action="store_true", help="only list what it would delete")
+    t.add_argument("--json", action="store_true")
     p = sub.add_parser("prepare", help="extract, patch and assemble the build folder")
     p.add_argument("--downloads", required=True)
     p.add_argument("--work", required=True)
@@ -1585,7 +1692,7 @@ def main():
     for d in ("downloads", "work"):
         if getattr(a, d, None) and os.path.abspath(getattr(a, d)).startswith(ROOT + os.sep):
             die("--%s must be outside the repository" % d)
-    return {"check": cmd_check, "fetch": cmd_fetch, "prepare": cmd_prepare, "gpu-prepare": cmd_gpu_prepare, "fetch-prebuilt": cmd_fetch_prebuilt,
+    return {"check": cmd_check, "fetch": cmd_fetch, "prepare": cmd_prepare, "trim": cmd_trim, "gpu-prepare": cmd_gpu_prepare, "fetch-prebuilt": cmd_fetch_prebuilt,
             "kernel-fragment": cmd_kernel_fragment, "addons": cmd_addons}[a.cmd](a)
 
 

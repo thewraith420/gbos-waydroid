@@ -1092,7 +1092,46 @@ class Window(Adw.ApplicationWindow):
                          self.session_start()],
                      then=lambda: self.next_step(p))
         p.run_button.connect("clicked", go)
+        self.add_free_space(p)
         return p
+
+    def add_free_space(self, p):
+        """A "Free up space" button: deletes the downloads Prepare has extracted and the built system.img once Waydroid
+        has its own copy. Updates keep working (they use the extracted copies); it lists everything first."""
+        btn = Gtk.Button(label="Free up space")
+        btn.add_css_class("pill")
+        btn.set_tooltip_text("Delete what was only needed to build GBOS (updates keep working)")
+        p.buttons.append(btn)
+
+        def trim():
+            return [sys.executable, str(INSTALLER), "trim", "--downloads", self.D, "--work", self.W]
+
+        def confirm(out, rc):
+            try:
+                r = json.loads(out)
+            except ValueError:
+                p.log.line("could not work out what to free (exit status %d)" % rc, "bad")
+                return
+            for x in r["skipped"]:
+                p.log.line("keeps %s: %s" % (x["path"], x["why"]), "note")
+            if not r["items"]:
+                self.toast("Nothing to free: the output lists what is kept, and why")
+                return
+            lines = ["• %s  (%s)" % (x["what"], human_size(x["bytes"])) for x in r["items"]]
+            d = Adw.AlertDialog(heading="Free up %s?" % human_size(r["bytes"]),
+                                body="These were only needed to build GBOS. Updates keep working: they use the copies "
+                                     "Prepare extracted. If one is ever needed again, the Download step fetches it."
+                                     "\n\n" + "\n".join(lines))
+            d.add_response("cancel", "Cancel")
+            d.add_response("go", "Free up space")
+            d.set_response_appearance("go", Adw.ResponseAppearance.DESTRUCTIVE)
+            d.set_default_response("cancel")
+            d.set_close_response("cancel")
+            d.choose(self, None, lambda dlg, res: dlg.choose_finish(res) == "go" and self.run(
+                p, [Cmd(argv=trim(), title="Free up space")], mark=False))
+
+        btn.connect("clicked", lambda _b: self.run(p, [Cmd(argv=trim() + ["--dry-run", "--json"], capture=True,
+                                                           on_done=confirm, title="Work out what can go")], mark=False))
 
     def page_host(self):
         p = Page(self, "host", "Host services",
@@ -1588,6 +1627,8 @@ class Window(Adw.ApplicationWindow):
                 p.results.append(g3)
             p.expander.set_expanded(False)
 
+        if not self.gnome:
+            self.add_free_space(p)
         check.connect("clicked", lambda _b: self.run(p, [Cmd(argv=[sys.executable, str(INSTALLER), "update", "status",
                                                                     "--json"], capture=True, on_done=show_status)],
                                                      mark=False))
@@ -1723,8 +1764,10 @@ class Window(Adw.ApplicationWindow):
         stages = [(1, "Back to the phone link", "remove the GBOS desktop; keep the phone link and the GNOME extension, "
                                                 "as a GNOME Integration install"),
                   (2, "Remove the phone link too", "nothing of GBOS left on this PC (settings and pairing included)"),
-                  (3, "Also delete the downloads and builds", "the download, work, backup and add-on folders: "
-                                                              "many GB")]
+                  (3, "Also delete the downloads and builds",
+                   "what the Download step fetched and Prepare built (many GB): " + ", ".join(
+                       GLib.markup_escape_text(self.cfg[k].replace(str(HOME), "~"))
+                       for k in ("downloads", "work", "backups", "addons") if self.cfg.get(k)))]
         chosen = {"stage": 1, "waydroid": "restore"}
         first = None
         for n, title, sub in stages:

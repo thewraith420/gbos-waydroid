@@ -318,6 +318,13 @@ installer asks you to turn it on and offers **Try again**; skipping is safe, and
 update phone`, or **Set up your phone**) does it. When the GNOME extension changed, it offers **Log out now** or
 **Later** at the end, since GNOME on Wayland loads an extension only at login; it never logs you out by itself.
 
+**Free up space** (on the Bake and Update pages, or `gbos-install.py trim --downloads D --work W`) deletes what was
+only needed to build GBOS: the downloads Prepare has extracted (the Googlebook image, the donor images, the WebView
+archive, about 9 GB) and the built `system.img` once Waydroid has its own copy (about 3.5 GB). It lists everything
+first. Updates keep working, because they use the extracted copies; a small record of each deleted download keeps
+`fetch` from downloading it again. Should one be needed after all, the stage that needs it says so, and
+`gbos-install.py fetch --downloads D --restore-trimmed` brings it back.
+
 It remembers the installed version in `~/.config/gbos/installed.json`. An install made before the updater existed has
 no record yet, so its first update runs every step once; if GBOS itself is current, **Mark as up to date** (or
 `gbos-install.py update record`) skips that. Some parts are checked directly, record or not: the phone services and
