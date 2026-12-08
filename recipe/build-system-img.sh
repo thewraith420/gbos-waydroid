@@ -83,6 +83,22 @@ if [ -f "$SC" ] && [ -f "$PLAT" ]; then
   echo "== system_ext_service_contexts: removed $((before - $(wc -l < "$SC"))) entries duplicated from the platform list"
 fi
 
+# No "There's an internal problem with your device. Contact your manufacturer" dialog at every boot. Android checks the
+# running kernel against the framework compatibility matrix, and the one failing check is
+#   Runtime info <==> Framework Compatibility Matrix: INCOMPATIBLE, kernelSepolicyVersion = 0 but required >= 30
+# SELinux is off in the container (it shares the host kernel), so the kernel reports policy version 0. Lower the
+# requirement to 0. It does not enable or disable SELinux. (recipe/fix-vintf-dialog.sh does the same through the overlay
+# on an existing install; before 2026-12-08 only that hand-run script fixed it, so fresh installs showed the dialog.)
+CM=root/system/etc/vintf/compatibility_matrix.device.xml
+if grep -q '<kernel-sepolicy-version>30</kernel-sepolicy-version>' "$CM" 2>/dev/null; then
+  sed 's#<kernel-sepolicy-version>30</kernel-sepolicy-version>#<kernel-sepolicy-version>0</kernel-sepolicy-version>#' "$CM" > "$CM.new"
+  python3 -c "import xml.dom.minidom as m,sys; m.parse(sys.argv[1])" "$CM.new"
+  cat "$CM.new" > "$CM"; rm -f "$CM.new"          # overwrite in place: keeps owner, mode and xattrs
+  echo "== compatibility matrix: kernel-sepolicy-version 30 -> 0 (no 'internal problem' dialog)"
+else
+  echo "== compatibility matrix: no kernel-sepolicy-version 30 line (already changed, or a different image); left alone"
+fi
+
 # Disable the setup wizard at the property level so a fresh boot heads for the launcher, not first-run.
 # WHY we can't just run setup: the Googlebook setup wizard BLOCKS waiting for the GSC (Google Security
 # Chip) HAL android.system.desktop.security.gsc.IGsc/default, which has no hardware in the container (we
