@@ -23,6 +23,11 @@
 #   5. (with --login-screen) copy user 10's wallpaper and theme to user 0, which draws the login screen.
 #   6. memory-killer tuning, so Android stops killing foreground apps and Play services under host memory pressure.
 #   7. disable background packages that only crash-loop or poll in this container.
+#   8. switch off Play services' Android system updater (always, also with --skip-tuning). There is no update_engine in
+#      the container, so it can only fail: unprompted it opened "System update: Couldn't update ... 3.05 GB". The
+#      setting ota_disable_automatic_update=1 does not stop it. Its components are disabled for users 0 and 10; the
+#      component state survives Play services updates. Cross-device services do not use them. Undo:
+#      pm enable --user 10 com.google.android.gms/.update.SystemUpdateActivity (and the others listed below).
 # Backups of everything it overwrites go to $GB_STATE/userfixes/<time>/.
 #
 # Also checked, but NOT fixed here because it needs the container stopped: user 10 must be the "main user" of the
@@ -180,5 +185,30 @@ if [ $TUNE = 1 ]; then
     else
         echo "(dry run) would disable: com.lenovo.vantage aicore rkpdapp desktop.growth lenovo diagnostics/rma/suw (undo: pm enable <pkg>)"
     fi
+fi
+# ---- 8. Play services' system updater
+say "8. switch off Play services' Android system updater (no update_engine here)"
+OTA_COMPONENTS="SystemUpdateActivity SystemUpdateService SystemUpdateGcmTaskService SystemUpdatePersistentListenerService
+ OtaSuggestionActivity OtaSuggestionSummaryProvider phone.PopupDialog UpdateFromSdCardActivity"
+# "user component" for each one already disabled (dumpsys lists them under "User N:" -> disabledComponents:).
+# Only the missing ones are disabled: every pm disable restarts Play services, so a re-run must change nothing.
+ota_disabled=$(S "dumpsys package com.google.android.gms" | tr -d '\r' | awk '
+    /^ +User [0-9]+:/ { u = $2; sub(":", "", u); in_dis = 0; next }
+    /^ +disabledComponents:/ { in_dis = 1; next }
+    in_dis && /^ +com\.google\.android\.gms\.update\./ { c = $1; sub("com.google.android.gms.update.", "", c); print u, c; next }
+    in_dis && !/^ +com\./ { in_dis = 0 }')
+todo=""
+for u in 0 10; do
+    for c in $OTA_COMPONENTS; do
+        printf '%s\n' "$ota_disabled" | grep -qx "$u $c" || todo="$todo $u:$c"
+    done
+done
+if [ -z "$todo" ]; then
+    echo "   already off"
+elif [ $DRY = 0 ]; then
+    S "for x in $todo; do pm disable --user \${x%%:*} com.google.android.gms/.update.\${x#*:} >/dev/null 2>&1 || echo \"   could not disable \$x\"; done; settings put global ota_disable_automatic_update 1"
+    echo "   disabled:$todo"
+else
+    echo "(dry run) would disable (user:component):$todo"
 fi
 echo "done. Backups in $B"

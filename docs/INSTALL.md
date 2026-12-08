@@ -265,9 +265,11 @@ Once you have signed in, apply the settings Phone Hub needs inside Android's dat
 
 It unrestricts location for user 0 (otherwise Android hides the Wi-Fi name from every app), grants the cross-device
 app the local-network permission, writes the Play services flag overrides (an edit of Play services' local database,
-unsupported by Google), enables App Cast and Quick Access in the cross-device settings, and applies memory-killer
-tuning. It is idempotent, backs up what it overwrites to `~/.cache/gbos/userfixes/<time>/`, and is the thing to run
-again after any reset of Waydroid's data. Details are at the top of the script.
+unsupported by Google), enables App Cast and Quick Access in the cross-device settings, applies memory-killer
+tuning, and switches off Play services' Android system updater (there is no `update_engine` in the container, so it
+can only fail with "Couldn't update"). It is idempotent, backs up what it overwrites to `~/.cache/gbos/userfixes/<time>/`,
+and is the thing to run again after any reset of Waydroid's data, or when a Play services update brings back the
+"Couldn't update" screen or drops the phone link. Details are at the top of the script.
 
 Then:
 

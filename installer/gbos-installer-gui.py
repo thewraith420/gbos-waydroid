@@ -1246,7 +1246,8 @@ class Window(Adw.ApplicationWindow):
                  "Sign-in pages can be slow: allow up to a minute per page.\n\n"
                  "With Phone Hub on, apply its settings once you are signed in: location for the system user (so apps "
                  "can see the Wi-Fi name), the cross-device app's local-network permission, Play services flags, App "
-                 "Cast and Quick Access, and memory-killer tuning. It backs up what it changes to "
+                 "Cast and Quick Access, memory-killer tuning, and it switches off Android's system updater (it can only fail "
+                 "here). It backs up what it changes to "
                  "<tt>~/.cache/gbos/userfixes/</tt> and can be run again any time.",
                  "Apply Phone Hub settings")
         done = Gtk.Button(label="I've signed in (no Phone Hub)")
