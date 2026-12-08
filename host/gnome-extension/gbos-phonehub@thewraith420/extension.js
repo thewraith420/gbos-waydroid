@@ -1056,19 +1056,30 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         });
     }
 
-    /* The phone is locked: pocket mode on first (so the unlock is undone when pocket mode ends), then the PIN. */
-    _unlockInPocket(then) {
-        if (this._pinDialog)
-            return;     // a PIN prompt is already up: that one carries on
+    /*
+     * The phone is locked: pocket mode on first (so the unlock is undone when pocket mode ends), then the PIN. Used by
+     * the menu and by the D-Bus AskPin (notification clicks, the Continue launcher). onCancel hears a cancelled PIN.
+     */
+    _unlockInPocket(then, onCancel = null, what = null) {
+        if (this._pinDialog) {
+            onCancel?.();   // a PIN prompt is already up: that one carries on
+            return;
+        }
         if (this._pocketItem.state) {
-            this._askPocketPin(then);
+            this._askPocketPin(then, onCancel, what);
             return;
         }
         this._setPocket('on', on => {
-            if (this._destroyed)
+            if (this._destroyed) {
+                onCancel?.();
                 return;
+            }
             // Cancelled: pocket mode was only turned on for this, so turn it off again.
-            this._askPocketPin(then, on ? () => this._setPocket('off') : null);
+            this._askPocketPin(then, () => {
+                if (on)
+                    this._setPocket('off');
+                onCancel?.();
+            }, what);
         });
     }
 
@@ -1480,7 +1491,7 @@ export default class GbosPhoneHubExtension extends Extension {
                     answer(false);
                     return;
                 }
-                this._indicator._askPocketPin(() => answer(true), () => answer(false), what || null);
+                this._indicator._unlockInPocket(() => answer(true), () => answer(false), what || null);
             },
         });
         this._dbus.export(Gio.DBus.session, DBUS_PATH);
