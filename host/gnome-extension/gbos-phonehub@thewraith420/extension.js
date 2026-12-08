@@ -963,7 +963,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
 
     // how = on | off | keep | status. The reply's state is the truth: the helper ends pocket mode by itself on the power
     // button or when renewals stop, and an older helper (before v16) answers "unsupported".
-    _setPocket(how) {
+    _setPocket(how, onDone = null) {
         this._sendDaemonCommand(`POCKET ${how}`, reply => {
             if (this._destroyed)
                 return;
@@ -998,6 +998,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                 GLib.Source.remove(this._pocketKeepId);
                 this._pocketKeepId = 0;
             }
+            onDone?.(on);
         });
     }
 
@@ -1034,15 +1035,11 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
     }
 
     /**
-     * Pocket mode on and the phone locked: ask for the PIN before opening an app or the mirror, then go on. Otherwise
-     * (pocket mode off, or the phone already unlocked) just go on: without pocket mode the mirror's own lock prompt
-     * handles a locked phone, as before.
+     * Before opening a phone app, the mirror or the phone's desktop: a locked phone turns pocket mode on (screen dark,
+     * touches ignored, kept awake) and the PIN is asked for; pocket mode then locks the phone again when it is turned
+     * off. An unlocked phone is left as it is (pocket mode stays as the user set it).
      */
     _whenPhoneUsable(then) {
-        if (!this._pocketItem.state) {
-            then();
-            return;
-        }
         this._sendDaemonCommand('POCKET status', reply => {
             if (this._destroyed)
                 return;
@@ -1053,9 +1050,25 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                 locked = false;
             }
             if (locked)
-                this._askPocketPin(then);
+                this._unlockInPocket(then);
             else
-                then();
+                then();     // unlocked, unreachable, or a helper too old to say: the open itself reports trouble
+        });
+    }
+
+    /* The phone is locked: pocket mode on first (so the unlock is undone when pocket mode ends), then the PIN. */
+    _unlockInPocket(then) {
+        if (this._pinDialog)
+            return;     // a PIN prompt is already up: that one carries on
+        if (this._pocketItem.state) {
+            this._askPocketPin(then);
+            return;
+        }
+        this._setPocket('on', on => {
+            if (this._destroyed)
+                return;
+            // Cancelled: pocket mode was only turned on for this, so turn it off again.
+            this._askPocketPin(then, on ? () => this._setPocket('off') : null);
         });
     }
 
@@ -1228,7 +1241,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             try {
                 const parsed = JSON.parse(reply);
                 if (parsed.error === 'phone_locked') {
-                    this._askPocketPin(() => this._openPhoneDesktopNow());
+                    this._unlockInPocket(() => this._openPhoneDesktopNow());
                     return;
                 }
                 if (parsed.error === 'gbos_stopped') {
@@ -1295,7 +1308,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             try {
                 const parsed = JSON.parse(reply);
                 if (parsed.error === 'phone_locked') {
-                    this._askPocketPin(() => this._openPhoneAppNow(app));
+                    this._unlockInPocket(() => this._openPhoneAppNow(app));
                     return;
                 }
                 if (parsed.error) {

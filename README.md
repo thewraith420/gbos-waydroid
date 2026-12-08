@@ -61,7 +61,8 @@ GBOS is two things that work together:
 * **Continue On.** The app open on your phone appears in the dock as "Continue …", and one click opens it in a window.
 * **Top-bar menu (GNOME).** An optional Shell extension with the link status, Mirror and Desktop buttons, a searchable
   grid of your phone's apps with recents, and switches for **Pocket mode** (phone screen dark and ignoring touches, but
-  usable from the PC), audio on the laptop, and Do Not Disturb sync.
+  usable from the PC; it turns on by itself when you open something while the phone is locked), audio on the laptop,
+  and Do Not Disturb sync.
 * **Quick Settings tile on the phone.** Tap **GBOS Cast** to start or stop casting without opening anything; stopping
   works even with the PC asleep or out of reach. Hold the tile to open the app.
 
