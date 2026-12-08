@@ -37,6 +37,7 @@ PHONE_APP_SHA = os.path.join(CONF_DIR, "phone-app.sha256")     # the GBOS Cast b
 PHONE_PENDING = os.path.join(CONF_DIR, "phone-pending")         # a phone update that could not reach the phone yet
 NEED_PHONE = 5                                                  # `update phone`: Wireless debugging is off
 EXT_UUID = "gbos-phonehub@thewraith420"
+APP_ID = "io.github.thewraith420.GbosInstaller"                 # the installer's app id and launcher name
 SYSTEM_UNITS = {"lan": "gb-lan.service", "wifi": "gb-wifi-host.service", "bt": "gb-bt-bridge.service",
                 "firewall": "gb-firewall.service"}
 
@@ -70,6 +71,21 @@ def config():
     if cfg.get("mode") not in ("full", "gnome"):
         cfg["mode"] = "gnome" if integration_env() else "full"
     return cfg
+
+
+def save_mode(mode):
+    """Set the install type in the installer's settings (the uninstaller's stage 1 turns full into gnome)."""
+    try:
+        with open(INSTALLER_CFG) as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        cfg = {}
+    cfg["mode"] = mode
+    os.makedirs(CONF_DIR, exist_ok=True)
+    tmp = INSTALLER_CFG + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, INSTALLER_CFG)
 
 
 def integration_env():

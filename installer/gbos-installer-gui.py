@@ -62,7 +62,7 @@ DEFAULTS = {"downloads": str(HOME / "gbos" / "dl"), "work": str(HOME / "gbos" / 
             "kernel_tree": "", "mode": "full", "done": {}}
 
 # The steps a GNOME Integration install goes through (the phone link without GBOS); the others are GBOS's own.
-GNOME_STEPS = {"mode", "check", "download", "prepare", "host", "phonesetup", "phone", "update"}
+GNOME_STEPS = {"mode", "check", "download", "prepare", "host", "phonesetup", "phone", "update", "uninstall"}
 # Steps whose work differs between the two: done for one install type, they still have to run for the other (a GNOME
 # Integration prepare builds no GBOS image, its host step installs no App Cast). The phone steps carry over.
 PER_MODE_STEPS = {"check", "download", "prepare", "host"}
@@ -77,7 +77,12 @@ def load_config():
     return cfg
 
 
+SETTINGS_GONE = False           # set after an uninstall removed ~/.config/gbos: nothing may write it back
+
+
 def save_config(cfg):
+    if SETTINGS_GONE:
+        return
     try:
         CONFIG.parent.mkdir(parents=True, exist_ok=True)
         CONFIG.write_text(json.dumps(cfg, indent=2))
@@ -309,6 +314,13 @@ def remove_launcher():
     subprocess.run(["update-desktop-database", str(LAUNCHER.parent)], capture_output=True)
 
 
+def human_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return ("%d %s" % (n, unit)) if unit == "B" else ("%.1f %s" % (n, unit))
+        n /= 1024.0
+
+
 def switch_row(win, title, subtitle, key):
     row = Adw.SwitchRow(title=title, subtitle=subtitle, active=bool(win.cfg[key]))
     row.connect("notify::active", lambda r, _p: (win.cfg.__setitem__(key, r.get_active()), save_config(win.cfg)))
@@ -361,7 +373,7 @@ class Window(Adw.ApplicationWindow):
 
         for build in (self.page_mode, self.page_check, self.page_download, self.page_prepare, self.page_backup, self.page_build,
                       self.page_bake, self.page_host, self.page_mainuser, self.page_signin, self.page_phonesetup, self.page_phone,
-                      self.page_window_mode, self.page_doctor, self.page_update):
+                      self.page_window_mode, self.page_doctor, self.page_update, self.page_uninstall):
             self.add_page(build())
 
         self.steps.connect("row-selected", self.on_select)
@@ -1697,6 +1709,153 @@ class Window(Adw.ApplicationWindow):
             self.run(p, [Cmd(argv=[sys.executable, str(INSTALLER), "update", "pull"]),
                          Cmd(argv=[sys.executable, str(INSTALLER), "update", "plan", "--json"], capture=True,
                              on_done=steps_from_plan)], then=after_update, mark=False)
+        p.run_button.connect("clicked", go)
+        return p
+
+    def page_uninstall(self):
+        p = Page(self, "uninstall", "Uninstall",
+                 "Takes GBOS off this PC in stages; each stage includes the ones above it. You choose the stage, see "
+                 "everything it will remove, and confirm. The parts that need root ask for your password once.\n\n"
+                 "Your phone is only touched if you tick the box for it, and Android's data (your signed-in Google "
+                 "account, installed apps) is never deleted without you choosing it.",
+                 "Uninstall…", destructive=True)
+        stage_g = Adw.PreferencesGroup(title="How far")
+        stages = [(1, "Back to the phone link", "remove the GBOS desktop; keep the phone link and the GNOME extension, "
+                                                "as a GNOME Integration install"),
+                  (2, "Remove the phone link too", "nothing of GBOS left on this PC (settings and pairing included)"),
+                  (3, "Also delete the downloads and builds", "the download, work, backup and add-on folders: "
+                                                              "many GB")]
+        chosen = {"stage": 1, "waydroid": "restore"}
+        first = None
+        for n, title, sub in stages:
+            row = Adw.ActionRow(title=title, subtitle=sub)
+            radio = Gtk.CheckButton(active=(n == 1))
+            if first:
+                radio.set_group(first)
+            first = first or radio
+            radio.connect("toggled", lambda b, n=n: b.get_active() and (chosen.__setitem__("stage", n), sync()))
+            row.add_prefix(radio)
+            row.set_activatable_widget(radio)
+            stage_g.add(row)
+        p.options.append(stage_g)
+
+        wd_g = Adw.PreferencesGroup(title="Waydroid afterwards",
+                                    description="A full install replaced Waydroid's Android with GBOS. Only used on a "
+                                                "full install.")
+        first = None
+        for key, title, sub in (("restore", "Restore", "stock Android, with the data you had before installing GBOS "
+                                                       "(downloads about 1 GB)"),
+                                ("fresh", "Fresh Android", "stock Android, starting empty (downloads about 1 GB)"),
+                                ("remove", "Remove Waydroid", "uninstall the Waydroid package and its system folders")):
+            row = Adw.ActionRow(title=title, subtitle=sub)
+            radio = Gtk.CheckButton(active=(key == "restore"))
+            if first:
+                radio.set_group(first)
+            first = first or radio
+            radio.connect("toggled", lambda b, k=key: b.get_active() and chosen.__setitem__("waydroid", k))
+            row.add_prefix(radio)
+            row.set_activatable_widget(radio)
+            wd_g.add(row)
+        p.options.append(wd_g)
+
+        ph_g = Adw.PreferencesGroup()
+        phone = Adw.SwitchRow(title="Also remove GBOS Cast from the phone",
+                              subtitle="uninstalls the app and stops the helper, over Wireless debugging (turn it on "
+                                       "first). Leave off if another PC still uses the phone.", active=False)
+        ph_g.add(phone)
+        p.options.append(ph_g)
+
+        def sync():
+            ph_g.set_visible(chosen["stage"] >= 2)
+        sync()
+
+        def opts(data):
+            return ["--stage", str(chosen["stage"]), "--waydroid", chosen["waydroid"], "--data", data] + \
+                (["--phone"] if phone.get_active() and chosen["stage"] >= 2 else [])
+
+        def confirm(out, rc):
+            try:
+                pl = json.loads(out)
+            except ValueError:
+                p.log.line("could not work out what to remove (exit status %d)" % rc, "bad")
+                return
+            st = pl["status"]
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            data_choice = {"v": "keep"}
+            word = None
+            needs_word = {"v": chosen["stage"] >= 3}
+            if st["full"] and st["data"]["exists"]:
+                size = st["data"]["bytes"]
+                box.append(Gtk.Label(xalign=0, wrap=True, use_markup=True,
+                                     label="<b>GBOS's Android data</b>%s: your Google account, installed apps and "
+                                           "their data." % ((" (%s)" % human_size(size)) if size is not None else "")))
+                keep = Gtk.CheckButton(label="Keep it (set aside, renamed; delete it later if you want)", active=True)
+                drop = Gtk.CheckButton(label="Delete it", group=keep)
+                box.append(keep)
+                box.append(drop)
+            folders = st["folders"] if chosen["stage"] >= 3 else []
+            if folders or (st["full"] and st["data"]["exists"]):
+                word = Gtk.Entry(placeholder_text="type delete to confirm")
+                word.set_visible(bool(folders))
+                box.append(word)
+            what = {1: "back to the phone link", 2: "remove the phone link too",
+                    3: "also delete downloads and builds"}[pl["stage"]]
+            d = Adw.AlertDialog(heading="Uninstall: %s?" % what,
+                                body="\n".join("• " + x for x in pl["summary"]))
+            d.set_extra_child(box)
+            d.add_response("cancel", "Cancel")
+            d.add_response("go", "Uninstall")
+            d.set_response_appearance("go", Adw.ResponseAppearance.DESTRUCTIVE)
+            d.set_default_response("cancel")
+            d.set_close_response("cancel")
+
+            def ready(*_a):
+                need = bool(folders) or data_choice["v"] == "delete"
+                if word is not None:
+                    word.set_visible(need)
+                d.set_response_enabled("go", not need or (word is not None and word.get_text().strip() == "delete"))
+            if st["full"] and st["data"]["exists"]:
+                drop.connect("toggled", lambda b: (data_choice.__setitem__("v", "delete" if b.get_active() else "keep"),
+                                                   ready()))
+            if word is not None:
+                word.connect("changed", ready)
+            ready()
+
+            def answered(dlg, res):
+                if dlg.choose_finish(res) != "go":
+                    return
+                o = opts(data_choice["v"])
+                cmds = []
+                if st["full"]:
+                    cmds.append(self.session_stop())
+                cmds.append(Cmd(argv=[sys.executable, str(INSTALLER), "uninstall", "root"] + o, root=True,
+                                title="Remove the system parts"))
+                cmds.append(Cmd(argv=[sys.executable, str(INSTALLER), "uninstall", "user"] + o,
+                                title="Remove your own parts"))
+                self.run(p, cmds, then=lambda: after(pl["stage"]), mark=False)
+            d.choose(self, None, answered)
+
+        def after(stage):
+            if stage == 1:
+                self.cfg["mode"] = "gnome"          # the user part saved it too: keep the window's copy in step
+                self.apply_mode()
+                self.toast("GBOS desktop removed: this is now a phone-link install")
+                return
+            global SETTINGS_GONE
+            SETTINGS_GONE = True                    # its settings are gone: do not write them back
+            d = Adw.AlertDialog(heading="GBOS is removed",
+                                body="Nothing of GBOS is left on this PC%s. This window closes now; the copy of the "
+                                     "repository you ran it from is still there, delete it if you like."
+                                % ("" if stage < 3 else ", and its downloads and builds are deleted"))
+            d.add_response("close", "Close")
+            d.choose(self, None, lambda dlg, res: (dlg.choose_finish(res), self.destroy()))
+
+        def go(_b):
+            if chosen["stage"] == 1 and self.gnome:
+                self.toast("This is already a phone-link install: choose stage 2 or 3")
+                return
+            self.run(p, [Cmd(argv=[sys.executable, str(INSTALLER), "uninstall", "plan", "--json"] + opts("keep"),
+                             capture=True, on_done=confirm, title="Work out what to remove")], mark=False)
         p.run_button.connect("clicked", go)
         return p
 

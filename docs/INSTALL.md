@@ -343,11 +343,25 @@ What it does, if you would rather do it by hand:
 * To use Waydroid's normal Android again: `sudo ./bake-apps.sh --remove`, then `sudo waydroid init -f` with Waydroid's own
   images. The files `try.sh` put in `/etc/waydroid-extra/images/` must be removed for that.
 
-## Uninstalling the host side
+## Uninstalling
+
+GBOS Experience's **Uninstall** page (or `installer/gbos-install.py uninstall` in a terminal, as your normal user)
+removes GBOS in stages, each including the ones before it:
+
+1. **Back to the phone link:** removes the GBOS desktop (its image, overlay, host tweaks and the container's LAN, Wi-Fi
+   and Bluetooth services) and keeps the phone link and the GNOME extension, the same as a GNOME Integration install.
+   You choose what Waydroid becomes: **Restore** (stock Android with the data you had before installing GBOS),
+   **Fresh Android** (stock Android, empty; both download Waydroid's own images, about 1 GB) or **Remove Waydroid**.
+2. **Remove the phone link too:** the services, the GNOME extension, the launchers, settings and pairing. Optionally
+   also GBOS Cast and the helper on the phone (with Wireless debugging on); left alone otherwise, as another PC may
+   use them.
+3. **Also delete the downloads and builds:** the download, work, backup and add-on folders.
+
+GBOS's Android data (your Google account, installed apps) is set aside renamed unless you choose to delete it, and
+deleting it or the folders needs you to type `delete`. The root parts ask for your password once.
 
 ```sh
-host/install-host.sh phonehub --remove
-sudo host/install-host.sh system lan wifi bt firewall --remove
-sudo gpu/gbos-gpu disable --purge                     # if you enabled it
-sudo rm -f /etc/udev/rules.d/65-waydroid-input-ignore.rules /etc/udev/rules.d/66-waydroid-loop-ignore.rules /etc/udev/rules.d/99-waydroid-input-ignore.rules /etc/modules-load.d/waydroid-iptables.conf
+installer/gbos-install.py uninstall status                              # what is installed, with sizes
+installer/gbos-install.py uninstall plan 1 --waydroid restore           # what stage 1 would do (changes nothing)
+installer/gbos-install.py uninstall run 1 --waydroid restore --yes      # do it (--data delete, --phone for stage 2)
 ```

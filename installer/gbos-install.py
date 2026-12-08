@@ -1532,10 +1532,17 @@ def main():
         sys.path.insert(0, HERE)
         import gbos_update
         return gbos_update.main(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == "uninstall":    # see installer/gbos_uninstall.py
+        sys.path.insert(0, HERE)
+        import gbos_uninstall
+        return gbos_uninstall.main(sys.argv[2:])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("update", help="update an installed GBOS from a newer copy of this repository "
                                   "(update [status|pull|plan|apply|record]; see installer/gbos_update.py)")
+    sub.add_parser("uninstall", help="remove GBOS in stages: 1 back to the phone link, 2 also the phone link, 3 also "
+                                     "the downloads and builds (uninstall [status|plan|run] ...; see "
+                                     "installer/gbos_uninstall.py)")
     c = sub.add_parser("check", help="preflight")
     c.add_argument("--downloads")
     c.add_argument("--gnome", action="store_true", help="GNOME Integration: only the phone link, without GBOS (see host/install-host.sh integration)")
