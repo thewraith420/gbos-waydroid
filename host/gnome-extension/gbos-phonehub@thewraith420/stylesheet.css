@@ -44,7 +44,6 @@
 }
 
 .gbos-card-sub {
-    color: rgba(255, 255, 255, 0.72);
     font-size: 0.88em;
 }
 
@@ -54,37 +53,36 @@
 }
 
 .gbos-open-btn {
-    padding: 7px 14px;
+    padding: 10px 14px;
     border-radius: 99px;
-    background-color: #3584e4;
-    color: #ffffff;
+    background-color: -st-accent-color;
+    color: -st-accent-fg-color;
     font-weight: bold;
 }
 
 .gbos-open-btn-secondary {
-    padding: 7px 14px;
+    padding: 10px 14px;
     border-radius: 99px;
-    background-color: rgba(255, 255, 255, 0.14);
-    color: #ffffff;
+    background-color: rgba(128, 128, 128, 0.20);
     font-weight: bold;
 }
 
 .gbos-open-btn-secondary:hover,
 .gbos-open-btn-secondary:focus {
-    background-color: rgba(255, 255, 255, 0.22);
+    background-color: rgba(128, 128, 128, 0.30);
 }
 
 .gbos-open-btn-secondary:active {
-    background-color: rgba(255, 255, 255, 0.10);
+    background-color: rgba(128, 128, 128, 0.14);
 }
 
 .gbos-open-btn:hover,
 .gbos-open-btn:focus {
-    background-color: #4a94ee;
+    box-shadow: inset 0 0 0 100px rgba(255, 255, 255, 0.12);
 }
 
 .gbos-open-btn:active {
-    background-color: #1c71d8;
+    box-shadow: inset 0 0 0 100px rgba(0, 0, 0, 0.12);
 }
 
 .gbos-open-btn-box {
@@ -98,14 +96,13 @@
 }
 
 .gbos-search-entry {
-    padding: 6px 10px;
+    padding: 8px 12px;
     border-radius: 99px;
 }
 
 .gbos-section-label {
     font-size: 0.78em;
     font-weight: bold;
-    color: rgba(255, 255, 255, 0.6);
     padding-top: 2px;
 }
 
@@ -122,17 +119,17 @@
 }
 
 .gbos-app-tile {
-    border-radius: 10px;
+    border-radius: 16px;
     padding: 6px 4px;
 }
 
 .gbos-app-tile:hover,
 .gbos-app-tile:focus {
-    background-color: rgba(255, 255, 255, 0.10);
+    background-color: rgba(128, 128, 128, 0.18);
 }
 
 .gbos-app-tile:active {
-    background-color: rgba(255, 255, 255, 0.18);
+    background-color: rgba(128, 128, 128, 0.28);
 }
 
 .gbos-app-tile-box {
@@ -146,7 +143,6 @@
 }
 
 .gbos-empty-label {
-    color: rgba(255, 255, 255, 0.6);
     font-size: 0.85em;
     text-align: center;
     padding: 14px 8px;
@@ -159,20 +155,18 @@
 .gbos-sync-btn {
     border-radius: 99px;
     padding: 2px 8px;
-    background-color: rgba(255, 255, 255, 0.10);
-    color: rgba(255, 255, 255, 0.85);
+    background-color: rgba(128, 128, 128, 0.18);
     font-size: 0.76em;
     font-weight: bold;
 }
 
 .gbos-sync-btn:hover,
 .gbos-sync-btn:focus {
-    background-color: rgba(255, 255, 255, 0.20);
-    color: #ffffff;
+    background-color: rgba(128, 128, 128, 0.28);
 }
 
 .gbos-sync-btn:active {
-    background-color: rgba(255, 255, 255, 0.14);
+    background-color: rgba(128, 128, 128, 0.14);
 }
 
 .gbos-sync-btn-busy {
@@ -181,4 +175,96 @@
 
 .gbos-sync-btn-box {
     spacing: 4px;
+}
+
+/* GBOS-style feature tiles (the toggles): rounded, filled with the system accent colour when on */
+.gbos-tiles {
+    padding: 4px 12px;
+    spacing: 8px;
+    width: 344px;
+}
+
+.gbos-tiles-row {
+    spacing: 8px;
+}
+
+.gbos-tile {
+    border-radius: 20px;
+    padding: 10px 12px;
+    min-height: 40px;
+    background-color: rgba(128, 128, 128, 0.20);
+}
+
+.gbos-tile:hover,
+.gbos-tile:focus {
+    background-color: rgba(128, 128, 128, 0.30);
+}
+
+.gbos-tile:checked {
+    background-color: -st-accent-color;
+    color: -st-accent-fg-color;
+}
+
+.gbos-tile:checked:hover,
+.gbos-tile:checked:focus {
+    box-shadow: inset 0 0 0 100px rgba(255, 255, 255, 0.12);
+}
+
+.gbos-tile-box {
+    spacing: 10px;
+}
+
+.gbos-tile-icon {
+    icon-size: 18px;
+}
+
+.gbos-tile-title {
+    font-weight: bold;
+    font-size: 0.88em;
+}
+
+.gbos-tile-state {
+    font-size: 0.78em;
+}
+
+/* round quick actions in the footer */
+.gbos-actions {
+    padding: 6px 8px 4px 8px;
+    spacing: 4px;
+    width: 352px;
+}
+
+.gbos-action {
+    border-radius: 16px;
+    padding: 4px 2px;
+}
+
+.gbos-action-box {
+    spacing: 6px;
+}
+
+.gbos-action-circle {
+    width: 44px;
+    height: 44px;
+    border-radius: 99px;
+    background-color: rgba(128, 128, 128, 0.20);
+}
+
+.gbos-action:hover .gbos-action-circle,
+.gbos-action:focus .gbos-action-circle {
+    background-color: rgba(128, 128, 128, 0.32);
+}
+
+.gbos-action-circle:checked {
+    background-color: -st-accent-color;
+    color: -st-accent-fg-color;
+}
+
+.gbos-action-icon {
+    icon-size: 18px;
+}
+
+.gbos-action-label {
+    font-size: 0.76em;
+    text-align: center;
 }

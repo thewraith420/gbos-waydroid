@@ -24,19 +24,6 @@ const VERTICAL_BOX_PROPS = Clutter.Orientation?.VERTICAL !== undefined
     ? {orientation: Clutter.Orientation.VERTICAL}
     : {vertical: true};
 
-/**
- * A switch that doesn't close the menu: GNOME's PopupSwitchMenuItem toggles and then activates the item, which closes
- * the menu. Turning pocket mode on and then opening a phone app is one move, so the menu stays put.
- */
-function _keepMenuOpen(item) {
-    item.activate = event => {
-        if (item._switch.mapped)
-            item.toggle();
-        // Space on a focused switch toggles it (GNOME does this too); anything else would have closed the menu.
-        void event;
-    };
-}
-
 function _dndSyncOffFile() {
     return Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), 'gbos', 'dnd-sync-off']));
 }
@@ -145,6 +132,90 @@ function _saveRecentPkgs(list) {
     }
 }
 
+/**
+ * A GBOS-style feature tile: a rounded tile with an icon, a name and its state, filled with the system accent colour
+ * when on. Same interface as the PopupSwitchMenuItem it replaces (state, setToggleState, 'toggled'), and like it the
+ * menu stays open when it is tapped.
+ */
+const GbosFeatureTile = GObject.registerClass({
+    Signals: {'toggled': {param_types: [GObject.TYPE_BOOLEAN]}},
+}, class GbosFeatureTile extends St.Button {
+    _init(text, iconName, state) {
+        super._init({style_class: 'gbos-tile', can_focus: true, x_expand: true, accessible_name: text});
+        const box = new St.BoxLayout({style_class: 'gbos-tile-box', y_align: Clutter.ActorAlign.CENTER});
+        box.add_child(new St.Icon({icon_name: iconName, style_class: 'gbos-tile-icon', y_align: Clutter.ActorAlign.CENTER}));
+        const labels = new St.BoxLayout({y_align: Clutter.ActorAlign.CENTER, ...VERTICAL_BOX_PROPS});
+        // not `label`: St.Button already has a string property of that name
+        this.titleLabel = new St.Label({text, style_class: 'gbos-tile-title'});
+        this.titleLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+        this._stateLabel = new St.Label({style_class: 'gbos-tile-state', opacity: 200});
+        labels.add_child(this.titleLabel);
+        labels.add_child(this._stateLabel);
+        box.add_child(labels);
+        this.set_child(box);
+        this.state = !!state;
+        this._sync();
+        this.connect('clicked', () => {
+            this.setToggleState(!this.state);
+            this.emit('toggled', this.state);
+        });
+    }
+
+    setToggleState(on) {
+        this.state = !!on;
+        this._sync();
+    }
+
+    setSensitive(on) {
+        this.reactive = on;
+        this.can_focus = on;
+        this.opacity = on ? 255 : 120;
+    }
+
+    _sync() {
+        this._stateLabel.text = this.state ? 'On' : 'Off';
+        if (this.state)
+            this.add_style_pseudo_class('checked');
+        else
+            this.remove_style_pseudo_class('checked');
+        this.accessible_name = `${this.titleLabel.text}: ${this._stateLabel.text}`;
+    }
+});
+
+/** A round quick-action button with a caption under it (GBOS's Phone Hub actions). */
+const GbosActionButton = GObject.registerClass(
+class GbosActionButton extends St.Button {
+    _init(text, iconName, onClick) {
+        super._init({style_class: 'gbos-action', can_focus: true, x_expand: true, accessible_name: text});
+        const box = new St.BoxLayout({style_class: 'gbos-action-box', ...VERTICAL_BOX_PROPS});
+        this._circle = new St.Bin({
+            style_class: 'gbos-action-circle',
+            x_align: Clutter.ActorAlign.CENTER,
+            child: new St.Icon({icon_name: iconName, style_class: 'gbos-action-icon'}),
+        });
+        this.titleLabel = new St.Label({text, style_class: 'gbos-action-label', x_align: Clutter.ActorAlign.CENTER});
+        this.titleLabel.clutter_text.line_wrap = true;
+        this.titleLabel.clutter_text.line_alignment = Pango.Alignment.CENTER;
+        box.add_child(this._circle);
+        box.add_child(this.titleLabel);
+        this.set_child(box);
+        this.connect('clicked', () => onClick());
+    }
+
+    setSensitive(on) {
+        this.reactive = on;
+        this.can_focus = on;
+        this.opacity = on ? 255 : 110;
+    }
+
+    setActive(on) {
+        if (on)
+            this._circle.add_style_pseudo_class('checked');
+        else
+            this._circle.remove_style_pseudo_class('checked');
+    }
+});
+
 const GbosPhoneHubIndicator = GObject.registerClass(
 class GbosPhoneHubIndicator extends PanelMenu.Button {
     _init() {
@@ -209,7 +280,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
 
         this._subLabel = new St.Label({
             text: 'Contacting GBOS link daemon\u2026',
-            style_class: 'gbos-card-sub',
+            style_class: 'gbos-card-sub', opacity: 200,
         });
         this._subLabel.clutter_text.line_wrap = true;
         card.add_child(this._subLabel);
@@ -274,30 +345,36 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         // so it can still be used from here. The helper holds it as a lease that this switch renews every 30 s.
         this._pocketKeepId = 0;
         this._pinDialog = null;
-        this._pocketItem = new PopupMenu.PopupSwitchMenuItem('Pocket mode', false);
+        this._pocketItem = new GbosFeatureTile('Pocket mode', 'view-conceal-symbolic', false);
         this._pocketItem.connect('toggled', (_item, on) => this._setPocket(on ? 'on' : 'off'));
-        _keepMenuOpen(this._pocketItem);
-        this.menu.addMenuItem(this._pocketItem);
 
         // Cast audio route: ON = play phone audio on this laptop, OFF = keep audio on the phone.
-        this._audioRouteItem = new PopupMenu.PopupSwitchMenuItem('Audio to laptop', true);
+        this._audioRouteItem = new GbosFeatureTile('Audio to laptop', 'audio-speakers-symbolic', true);
         this._audioRouteItem.connect('toggled', (_item, on) => this._setAudioRoute(on ? 'laptop' : 'phone'));
-        _keepMenuOpen(this._audioRouteItem);
-        this.menu.addMenuItem(this._audioRouteItem);
 
         // Sync phone notifications to GNOME (gb-phone-bridge watches the flag file, so turning this off clears mirrored
         // notifications from GNOME immediately without dismissing them on the phone). Off = the flag file exists.
-        this._notifSyncItem = new PopupMenu.PopupSwitchMenuItem('Sync notifications', !_notifSyncOffFile().query_exists(null));
+        this._notifSyncItem = new GbosFeatureTile('Notifications', 'preferences-system-notifications-symbolic',
+            !_notifSyncOffFile().query_exists(null));
         this._notifSyncItem.connect('toggled', (_item, on) => _setNotifSync(on));
-        _keepMenuOpen(this._notifSyncItem);
-        this.menu.addMenuItem(this._notifSyncItem);
 
         // Sync Do Not Disturb between the phone and GNOME (gb-phone-bridge reads the flag file on every pass, so this
         // takes effect at once). Off = the flag file exists.
-        this._dndSyncItem = new PopupMenu.PopupSwitchMenuItem('Sync Do Not Disturb', !_dndSyncOffFile().query_exists(null));
+        this._dndSyncItem = new GbosFeatureTile('Do Not Disturb sync', 'notifications-disabled-symbolic',
+            !_dndSyncOffFile().query_exists(null));
         this._dndSyncItem.connect('toggled', (_item, on) => _setDndSync(on));
-        _keepMenuOpen(this._dndSyncItem);
-        this.menu.addMenuItem(this._dndSyncItem);
+
+        // the four toggles as a 2 x 2 grid of tiles, in one menu row that does not itself react
+        const tilesItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        const tiles = new St.BoxLayout({style_class: 'gbos-tiles', x_expand: true, ...VERTICAL_BOX_PROPS});
+        for (const pair of [[this._pocketItem, this._audioRouteItem], [this._notifSyncItem, this._dndSyncItem]]) {
+            const row = new St.BoxLayout({style_class: 'gbos-tiles-row', x_expand: true});
+            row.layout_manager.homogeneous = true;
+            pair.forEach(t => row.add_child(t));
+            tiles.add_child(row);
+        }
+        tilesItem.add_child(tiles);
+        this.menu.addMenuItem(tilesItem);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         // 2) Phone Apps search + Recent + 4-column scrollable icon grid
@@ -349,7 +426,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         });
         this._recentSection.add_child(new St.Label({
             text: 'RECENT',
-            style_class: 'gbos-section-label',
+            style_class: 'gbos-section-label', opacity: 165,
         }));
         this._recentRows = new St.BoxLayout({
             style_class: 'gbos-apps-rows',
@@ -366,7 +443,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         });
         this._appsHeader = new St.Label({
             text: 'PHONE APPS',
-            style_class: 'gbos-section-label',
+            style_class: 'gbos-section-label', opacity: 165,
             x_expand: true,
             y_align: Clutter.ActorAlign.CENTER,
         });
@@ -418,24 +495,31 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         this.menu.addMenuItem(appsItem);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-        // 3) Footer actions
-        this._desktopItem = new PopupMenu.PopupImageMenuItem('Open Full GBOS Desktop', 'computer-symbolic');
-        this._desktopItem.connect('activate', () => this._openFullDesktop());
-        this.menu.addMenuItem(this._desktopItem);
-
-        this._closeDesktopItem = new PopupMenu.PopupImageMenuItem('Close Desktop UI', 'window-close-symbolic');
-        this._closeDesktopItem.connect('activate', () => this._closeDesktopUi());
-        this.menu.addMenuItem(this._closeDesktopItem);
-
-        this._shutdownGbosItem = new PopupMenu.PopupImageMenuItem('Shut Down GBOS', 'system-shutdown-symbolic');
-        this._shutdownGbosItem.connect('activate', () => this._shutdownGbos());
-        this.menu.addMenuItem(this._shutdownGbosItem);
+        // 3) Footer: round quick actions. The GBOS ones close the menu (something else opens or closes); Ring keeps it
+        // open so the same button can stop it.
+        const closeThen = fn => () => {
+            this.menu.close();
+            fn();
+        };
+        this._desktopItem = new GbosActionButton('Open GBOS', 'computer-symbolic',
+            closeThen(() => this._openFullDesktop()));
+        this._closeDesktopItem = new GbosActionButton('Close UI', 'window-close-symbolic',
+            closeThen(() => this._closeDesktopUi()));
+        this._shutdownGbosItem = new GbosActionButton('Shut down GBOS', 'system-shutdown-symbolic',
+            closeThen(() => this._shutdownGbos()));
 
         // Ring my phone: alarm sound at full volume, even on silent, for up to 30 s (click again to stop).
         this._ringing = false;
-        this._ringItem = new PopupMenu.PopupImageMenuItem('Ring phone', 'audio-volume-high-symbolic');
-        this._ringItem.connect('activate', () => this._ring(this._ringing ? 'off' : 'on'));
-        this.menu.addMenuItem(this._ringItem);
+        this._ringItem = new GbosActionButton('Ring phone', 'audio-volume-high-symbolic',
+            () => this._ring(this._ringing ? 'off' : 'on'));
+
+        const actionsItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        const actions = new St.BoxLayout({style_class: 'gbos-actions', x_expand: true});
+        actions.layout_manager.homogeneous = true;
+        [this._desktopItem, this._closeDesktopItem, this._shutdownGbosItem, this._ringItem]
+            .forEach(b => actions.add_child(b));
+        actionsItem.add_child(actions);
+        this.menu.addMenuItem(actionsItem);
 
         this._menuSignalId = this.menu.connect('open-state-changed', (_menu, isOpen) => {
             if (this._destroyed)
@@ -618,7 +702,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             this._appsRows.destroy_all_children();
             const msg = new St.Label({
                 text: 'No synced phone apps yet.\nClick Sync above to pull apps from your phone.',
-                style_class: 'gbos-empty-label',
+                style_class: 'gbos-empty-label', opacity: 165,
             });
             msg.clutter_text.line_wrap = true;
             this._appsRows.add_child(msg);
@@ -630,7 +714,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             this._appsRows.destroy_all_children();
             this._appsRows.add_child(new St.Label({
                 text: 'No matching apps',
-                style_class: 'gbos-empty-label',
+                style_class: 'gbos-empty-label', opacity: 165,
             }));
             return;
         }
@@ -993,7 +1077,8 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                 st = 'unreachable';
             }
             this._ringing = st === 'on';
-            this._ringItem.label.text = this._ringing ? 'Stop ringing' : 'Ring phone';
+            this._ringItem.titleLabel.text = this._ringing ? 'Stop ringing' : 'Ring phone';
+            this._ringItem.setActive(this._ringing);
             if (st === 'unsupported')
                 this._subLabel.text = 'Ringing needs the newer phone helper: tap Re-arm in GBOS Cast';
             else if (st === 'unreachable')
@@ -1005,7 +1090,8 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                     this._ringResetId = 0;
                     if (!this._destroyed) {
                         this._ringing = false;
-                        this._ringItem.label.text = 'Ring phone';
+                        this._ringItem.titleLabel.text = 'Ring phone';
+                        this._ringItem.setActive(false);
                     }
                     return GLib.SOURCE_REMOVE;
                 });
