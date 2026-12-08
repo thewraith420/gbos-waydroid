@@ -1588,6 +1588,13 @@ class Window(Adw.ApplicationWindow):
                 p.results.append(g)
                 return
             plan = st["plan"]
+            if plan.get("not_installed"):
+                g.add(status_row("GBOS is not installed here",
+                                 "%s; install it with the install steps"
+                                 % ("%d new change(s) to pull" % st["behind"] if st["behind"] else "this copy is current"),
+                                 "info"))
+                p.results.append(g)
+                return
             if st["behind"]:
                 head = "%d new change(s)" % st["behind"]
                 sub = "on %s%s" % (st["upstream"], "" if st["fetched"] else " (offline: as last fetched)")
@@ -1716,9 +1723,16 @@ class Window(Adw.ApplicationWindow):
             try:
                 r = subprocess.run([sys.executable, str(INSTALLER), "update", "plan", "--json"], capture_output=True,
                                    text=True, timeout=60)
-                everything = json.loads(r.stdout).get("everything")
+                pre = json.loads(r.stdout)
+                everything = pre.get("everything")
             except (OSError, ValueError, subprocess.TimeoutExpired):
-                everything = False
+                pre, everything = {}, False
+            if pre.get("not_installed"):
+                # nothing to update: get the new version (harmless) and say so, never run install steps from here
+                self.run(p, [Cmd(argv=[sys.executable, str(INSTALLER), "update", "pull"])], mark=False,
+                         then=lambda: (p.log.line(pre["notes"][0], "note"),
+                                       self.toast("GBOS is not installed here: the new version was pulled")))
+                return
             if not everything:
                 start()
                 return

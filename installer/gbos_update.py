@@ -233,9 +233,25 @@ def stale_phone_builds(W):
             or os.path.getmtime(os.path.join(W, built)) < _newest(os.path.join(ROOT, "android", app))]
 
 
+NOT_INSTALLED = ("GBOS is not installed on this PC (nothing of it was found), so there is nothing to update. The new "
+                 "version was pulled; install it with the install steps.")
+
+
+def installed_anything():
+    """Any part of GBOS on this PC: the phone link, the extension, a root service, or the GBOS image in Waydroid.
+    FOUND 2026-12-07: after an uninstall left the installer's settings behind, Update with no record offered to run
+    every step, which would have baked GBOS's overlay into the stock Android the uninstall had just restored."""
+    return bool(phonehub_installed() or ext_installed() or system_parts() or
+                os.path.exists("/etc/waydroid-extra/images/system.img") or
+                os.path.exists("/var/lib/waydroid/overlay/system/bin/input-bridge"))
+
+
 def build_plan(base, head):
     """{"steps": [...], "manual": [...], "notes": [...]} for updating an install made from `base` to `head`."""
     cfg = config()
+    if not installed_anything():
+        return {"steps": [], "manual": [], "notes": [NOT_INSTALLED], "everything": False, "files": 0,
+                "mode": cfg["mode"], "not_installed": True}
     gnome = cfg["mode"] == "gnome"
     W, D = cfg["work"], cfg["downloads"]
     files = changed_files(base, head)
@@ -583,6 +599,9 @@ def apply():
         say("The installed GBOS already matches this copy: nothing to do.")
         return 0
     plan = build_plan(base, head)
+    if plan.get("not_installed"):
+        say(NOT_INSTALLED)
+        return 0
     show_plan(plan, base)
     for s in plan["steps"]:
         say("")
