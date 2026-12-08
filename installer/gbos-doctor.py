@@ -379,11 +379,16 @@ def check_live(a):
         (ok if n <= 20 else warn)(
             "android", "Cross-device companion associations: %d%s" % (n, "" if n <= 20 else " (piling up: the link flaps)"),
             "" if n <= 20 else "re-run Prepare and bake-apps.sh for the pruning Continue On bridge (docs/TROUBLESHOOTING.md#phone-hub)")
-    # The input bridge declares a fixed pointer/touch range (default 1920x1080). On any other screen the cursor and
-    # touches land in the wrong place until persist.gbos.display matches `wm size`.
+    # The input bridge's pointer/touch range must equal the display or the cursor and touches land in the wrong place.
+    # A current bridge follows waydroid.display_width/height (published by the hwcomposer) by itself; an older one
+    # needs persist.gbos.display to match `wm size`.
     wm = A("wm size")
     sizes = re.findall(r"(Override|Physical) size:\s*(\d+)x(\d+)", wm)
-    if sizes:
+    live = "%sx%s" % (A("getprop waydroid.display_width"), A("getprop waydroid.display_height"))
+    follows = A("grep -c waydroid.display_width /system/bin/input-bridge 2>/dev/null") not in ("", "0")
+    if sizes and follows and re.fullmatch(r"\d+x\d+", live):
+        ok("android", "the input bridge follows the live display size (%s)" % live)
+    elif sizes:
         real = next((f"{w}x{h}" for k, w, h in sizes if k == "Override"), None) or f"{sizes[0][1]}x{sizes[0][2]}"
         prop = A("getprop persist.gbos.display") or "1920x1080"
         if real == prop:

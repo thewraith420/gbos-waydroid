@@ -247,8 +247,8 @@ the wizard is disabled on purpose (it needs a security chip this machine does no
 
 Three things that depend on your machine, all checked by `installer/gbos-doctor.py`:
 
-* **Screen size.** The input bridge assumes a 1920x1080 panel. On any other screen set `persist.gbos.display` to the size `wm size` reports,
-  or touches and clicks land in the wrong place ([HARDWARE](HARDWARE.md)). It is stored in Android's data, so set it again after a fresh `/data`.
+* **Screen size.** The input bridge follows the display size by itself (window, fullscreen, dock and rotation changes included). Only a bridge
+  older than December 2026 needs `persist.gbos.display` set by hand ([HARDWARE](HARDWARE.md)).
 * **A fresh `/data`.** If Waydroid ran on this machine before, `try.sh` moves the old data aside (renamed, not deleted). Without that the new Android keeps
   the old user layout and shows only a bare wallpaper ([FIX-CATALOG 25](FIX-CATALOG.md)).
 * **A slow CPU.** The first boot and every Google sign-in page are slow; allow several minutes for the first boot and up to a minute per sign-in page

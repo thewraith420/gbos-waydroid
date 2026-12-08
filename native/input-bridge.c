@@ -29,10 +29,13 @@
 // Absolute-pointer coordinate space = the Android display's logical size. hwcomposer writes the host
 // cursor position in these pixels, so the uinput device advertises the same range and the cursor tracks
 // 1:1. 1920x1080 covers the fullscreen case (the windowed logicalFrame is 1920x1045, and the pointer is
-// clamped to this range). TODO: follow the live display size.
-// Default 1920x1080; a different screen sets the system property persist.gbos.display to "WxH" (the output of
-// `wm size`, e.g. 1280x800) and restarts this service: setprop ctl.restart gb-inputbridge. Out-of-range or
-// malformed values are ignored. gbos-doctor.py warns when the property and the real display disagree.
+// clamped to this range).
+// The size follows the live display: Waydroid's hwcomposer publishes it as waydroid.display_width/height on
+// every hotplug (window resize, fullscreen, dock, rotation), and those equal `wm size`. When it changes the
+// pointer and touch devices are rebuilt with the new range (checked about twice a second). Precedence:
+// waydroid.display_width/height > persist.gbos.display ("WxH", manual fallback) > 1920x1080. MEASURED
+// 2026-12-07 on a 1920x1080 convertible at scale 1.25 with a side dock: the display was 1836x1040 while the
+// bridge used 1920x1080, so every touch landed short of the finger, more so toward the right and bottom.
 static int g_ptr_w = 1920, g_ptr_h = 1080;
 #define PTR_W g_ptr_w
 #define PTR_H g_ptr_h
@@ -47,13 +50,24 @@ static int parse_display(const char *s, int *w, int *h) {
 }
 // END parse_display
 
-static void load_display_size(void) {
-    char v[PROP_VALUE_MAX] = {0};
-    if (__system_property_get("persist.gbos.display", v) > 0) {
-        int w, h;
-        if (parse_display(v, &w, &h)) { g_ptr_w = w; g_ptr_h = h; }
-        else LOGI("ignoring persist.gbos.display=%s (want WxH, 320..8192)", v);
+// Wanted pointer/touch range; returns a short name of where it came from (for the log).
+static const char *want_display_size(int *w, int *h) {
+    char a[PROP_VALUE_MAX] = {0}, b[PROP_VALUE_MAX] = {0}, v[2 * PROP_VALUE_MAX + 2];
+    if (__system_property_get("waydroid.display_width", a) > 0 &&
+        __system_property_get("waydroid.display_height", b) > 0) {
+        snprintf(v, sizeof v, "%sx%s", a, b);
+        if (parse_display(v, w, h)) return "waydroid.display_width/height";
     }
+    static char warned[PROP_VALUE_MAX];
+    if (__system_property_get("persist.gbos.display", v) > 0) {
+        if (parse_display(v, w, h)) return "persist.gbos.display";
+        if (strcmp(warned, v) != 0) {
+            snprintf(warned, sizeof warned, "%s", v);
+            LOGI("ignoring persist.gbos.display=%s (want WxH, 320..8192)", v);
+        }
+    }
+    *w = 1920; *h = 1080;
+    return "default";
 }
 
 static void ev(int fd, int req, int val) { ioctl(fd, req, val); }
@@ -70,7 +84,9 @@ static void ensure_uinput(void) {
     chmod("/dev/uinput", 0666);
     LOGI("created /dev/uinput %u:%u", maj, min);
 }
-static void mknod_evnode(int ufd) {
+// Node made for each device type (0..3), so a rebuilt device can remove its old node.
+static char g_node[4][80];
+static void mknod_evnode(int ufd, int type) {
     char sysname[64] = {0};
     if (ioctl(ufd, UI_GET_SYSNAME(sizeof sysname), sysname) < 0) return;
     char dir[128]; snprintf(dir, sizeof dir, "/sys/devices/virtual/input/%s", sysname);
@@ -96,6 +112,7 @@ static void mknod_evnode(int ufd) {
             mknod(node, S_IFCHR | 0666, makedev(maj, min));
             chmod(node, 0666);
             chown(node, 0, 1004 /* AID_INPUT */);
+            if (type >= 0 && type < 4) snprintf(g_node[type], sizeof g_node[type], "%s", node);
             LOGI("mknod %s %u:%u (0666)", node, maj, min);
         }
         break;
@@ -165,7 +182,7 @@ static int make_dev(const char *name, int type) {
     }
     if (write(fd, &u, sizeof u) != (ssize_t)sizeof u) { LOGI("write dev '%s': %s", name, strerror(errno)); close(fd); return -1; }
     if (ioctl(fd, UI_DEV_CREATE) < 0)              { LOGI("UI_DEV_CREATE '%s': %s", name, strerror(errno)); close(fd); return -1; }
-    mknod_evnode(fd);
+    mknod_evnode(fd, type);
     if (type == 3) {
         struct input_event sw[2] = {
             { .type = EV_SW,  .code = SW_LID,     .value = 0 },
@@ -221,9 +238,18 @@ static int open_src(const char *path) {               // initial open: wait up t
 
 #define SCROLL_MULT 10
 
+// Tear down a pointer/touch uinput device and remove its event node (EventHub sees IN_DELETE and drops it).
+static void destroy_dev(int fd, int type) {
+    if (fd < 0) return;
+    ioctl(fd, UI_DEV_DESTROY);
+    close(fd);
+    if (type >= 0 && type < 4 && g_node[type][0]) { unlink(g_node[type]); g_node[type][0] = 0; }
+}
+
 int main(void) {
-    load_display_size();
-    LOGI("pointer/touch range %dx%d", PTR_W, PTR_H);
+    const char *size_from = want_display_size(&g_ptr_w, &g_ptr_h);
+    LOGI("pointer/touch range %dx%d (%s)", PTR_W, PTR_H, size_from);
+    long long size_checked_ms = now_ms();
     // cx/cy = latest ABS position this frame; px/py = previous frame's; haveabs bitmask (1=X,2=Y);
     // haveprev set once we have a baseline to diff against (pointer derived-delta calibration).
     struct dev { const char *src, *name; int type, sfd, ufd, count; long ino;
@@ -248,6 +274,26 @@ int main(void) {
 
     struct pollfd pfd[8];
     for (;;) {
+        // Follow the live display size (see the comment at g_ptr_w). The touch range must equal the display
+        // or Android scales every touch toward the top-left; the pointer the same for the cursor.
+        if (now_ms() - size_checked_ms >= 500) {
+            size_checked_ms = now_ms();
+            int w, h;
+            const char *from = want_display_size(&w, &h);
+            if (w != g_ptr_w || h != g_ptr_h) {
+                LOGI("display size %dx%d -> %dx%d (%s): rebuilding pointer and touch devices",
+                     g_ptr_w, g_ptr_h, w, h, from);
+                for (int i = 0; i < n; i++) if (m[i].type == 2) release_touch(m[i].ufd);
+                touch_active = 0; touch_has_ox = 0; touch_has_oy = 0;
+                g_ptr_w = w; g_ptr_h = h;
+                for (int i = 0; i < n; i++) {
+                    if (m[i].type != 1 && m[i].type != 2) continue;
+                    destroy_dev(m[i].ufd, m[i].type);
+                    m[i].ufd = make_dev(m[i].name, m[i].type);
+                    m[i].haveprev = 0;      // pointer: assert BTN_TOOL_PEN again on the new device
+                }
+            }
+        }
         // Waydroid's hwcomposer deletes and recreates /dev/input/wl_*_events (e.g. across a session
         // restart). Whoever opened the old node keeps writing to / reading from a now-orphaned pipe:
         // seen live as hwcomposer's fd pointing at "wl_pointer_events (deleted)" while real input went

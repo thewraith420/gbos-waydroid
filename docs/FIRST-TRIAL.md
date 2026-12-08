@@ -82,13 +82,14 @@ waydroid session start
 ```
 
 **Milestone 3:** the doctor shows the baked files present and nothing shadowed; the desktop is back; **keyboard, mouse
-and touch work and land where you point.** If the pointer is offset or cannot reach an edge, set the display size
-(the numbers from `wm size`):
+and touch work and land where you point.** The input bridge follows the display size by itself. If the pointer is still offset
+or cannot reach an edge, check `adb shell getprop waydroid.display_width` (empty means the hwcomposer does not publish it) and
+set the size by hand (the numbers from `wm size`):
 
 ```sh
 adb connect $(waydroid status | awk '/^IP address/{print $NF}'):5555
 adb shell setprop persist.gbos.display 1280x800     # your numbers
-adb shell setprop ctl.restart gb-inputbridge
+adb shell 'rm -f /dev/input/event1[0-9]; setprop ctl.restart gb-inputbridge'   # the rm matters: see FIX-CATALOG 24
 ```
 
 The doctor warns about exactly this mismatch. Rotation, on-screen keyboard and suspend/resume on a tablet have not been tried.

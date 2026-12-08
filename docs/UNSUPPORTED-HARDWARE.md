@@ -14,7 +14,7 @@ It is slow. This is a proof that it can be done, not a recommendation.
 | Android has no working network | the kernel lacks the legacy iptables tables Android's `netd` uses | [`kernel/gbos-netfilter-legacy.py`](../kernel/README.md) | no (modules, one reboot) |
 | Boot stops at the boot animation; `odsign` aborts in a loop | binder cannot fetch a security context on an AppArmor-only kernel | [`kernel/gbos-secctx.py`](../kernel/README.md) (or the AppArmor patch) | no (module) |
 | Desktop is a bare wallpaper, no shelf, "Owner" user | the old stock-Waydroid `/data` was reused | `recipe/try.sh` now moves it aside ([fix 25](FIX-CATALOG.md)) | no |
-| Touches ignored | the input bridge assumed a 1920x1080 panel | set `persist.gbos.display` to the real size ([HARDWARE](HARDWARE.md)) | no |
+| Touches ignored or offset | the input bridge assumed a 1920x1080 panel | the bridge now follows the live display size ([HARDWARE](HARDWARE.md)) | no |
 | Google sign-in: Next does nothing | the sign-in injector ran Google's main script a second time because the page is slow to start here | longer grace period for every script ([fix 26](FIX-CATALOG.md)) | no |
 
 Everything above is a loadable module, a script or a setting. **No kernel was rebuilt and no kernel patch was needed.**
@@ -34,8 +34,8 @@ The two kernel features that are not modules (binder, AppArmor) were already in 
 3. `recipe/try.sh` (it asks before changing anything and moves any previous Waydroid data aside, never deleting it).
 4. **Be patient on the first boot.** About 10 minutes here: the screen is black while Android verifies every preinstalled
    app and compiles them, and every emulated instruction in that work costs a kernel trap. Later boots are faster.
-5. Set the touch range once, from the display size Android reports (`adb shell wm size`; use the *Override* line if there is one).
-   It is stored inside Android's data, so a fresh data directory needs it again:
+5. With a bridge older than December 2026 only (a current one follows the display size itself): set the touch range once, from the display
+   size Android reports (`adb shell wm size`; use the *Override* line if there is one). It is stored inside Android's data, so a fresh data directory needs it again:
    ```sh
    adb shell setprop persist.gbos.display 2901x1866
    adb shell 'rm -f /dev/input/event1[0-9]; setprop ctl.restart gb-inputbridge'   # the rm matters: see fix 24

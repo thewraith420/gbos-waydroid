@@ -94,8 +94,10 @@ using the add-on modules in [`kernel/`](../kernel/README.md); see [UNSUPPORTED-H
 
 ## Screens that are not 1920x1080
 
-The input bridge declares a 1920x1080 pointer and touch range. On another resolution, clicks land in the wrong place
-until you set the real size (from `adb shell wm size`):
+The input bridge sizes its pointer and touch range from `waydroid.display_width`/`waydroid.display_height`, which Waydroid's
+hwcomposer updates whenever the GBOS window changes size, and rebuilds the devices when they change. Nothing needs setting.
+If those properties are missing (a hwcomposer that does not publish them), it falls back to `persist.gbos.display`, then 1920x1080.
+An older bridge (before December 2026) only knew the manual setting; with one of those, set the size `adb shell wm size` reports:
 
 ```sh
 adb shell setprop persist.gbos.display 1280x800

@@ -19,7 +19,7 @@ $(OUT):
 	mkdir -p $(OUT)
 
 # The 2026-11-04 rebuild of the original source (PTR_H=1080) was instruction-for-instruction identical to the working binary.
-# It has since gained an optional persist.gbos.display override (default unchanged: 1920x1080); the new build has not been run on a device.
+# It has since learned to follow the live display size (waydroid.display_width/height); that build has not been run on a device yet.
 $(OUT)/input-bridge: input-bridge.c | $(OUT)
 	$(CC_AND) -O2 -o $@ $< -llog
 
