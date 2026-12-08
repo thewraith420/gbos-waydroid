@@ -301,9 +301,20 @@ def root_part(a):
             say("removed /etc/gbos (the trusted networks)")
     if a.stage >= 3:
         say("== the installer's folders")
+        home = os.path.realpath(user_home())
         for key, path, size in folders():
             run(["rm", "-rf", "--one-file-system", path], check=True)
             say("deleted the %s folder %s (%s)" % (key, path, human(size)))
+            # and the folder that held them (~/gbos by default) once it is empty; never the home folder itself
+            parent = os.path.dirname(path)
+            if parent != home and parent.startswith(home + os.sep) and os.path.isdir(parent) and not os.listdir(parent):
+                os.rmdir(parent)
+                say("removed the empty folder " + parent)
+    # an empty extra-images folder (left by GBOS) would still be preferred by a later `waydroid init`
+    for d in (EXTRA_IMAGES, os.path.dirname(EXTRA_IMAGES)):
+        if os.path.isdir(d) and not os.listdir(d):
+            os.rmdir(d)
+            say("removed the empty folder " + d)
     run(["systemctl", "daemon-reload"])
     return 0
 
