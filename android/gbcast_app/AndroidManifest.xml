@@ -99,6 +99,9 @@
         </service>
         <service android:name=".CaptureService" android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+        <!-- Starts the phone helper again after a restart (RearmJob, scheduled by BootReceiver). -->
+        <service android:name=".RearmJob" android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
         <!-- Auto-start after a reboot; the TEST_BOOT action lets adb exercise this without one. -->
         <receiver android:name=".BootReceiver" android:exported="true">
             <intent-filter>
