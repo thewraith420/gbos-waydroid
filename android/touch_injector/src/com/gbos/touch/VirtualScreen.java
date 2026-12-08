@@ -310,6 +310,83 @@ final class VirtualScreen {
         }
     }
 
+    /**
+     * Open pkg on an Offstage display showing what the phone has open for it, not the app's start page: the phone's
+     * own task for pkg (the one on the phone's screen first) is moved to the display as it is, page and all. FOUND
+     * 2026-12-08: Continue On opened Chrome on its start page while the phone showed a page; the launch cleared the
+     * task (fresh), and the page was a Chrome Custom Tab inside the Google app's task, which no Chrome launch can
+     * reach. Offstage windows use the phone's density, so the moved task needs no rebuild. No task for pkg on the
+     * phone's screen, or the move fails: started on the display as before.
+     */
+    static void openOnDisplay(int displayId, String pkg) {
+        if (displayId < 0 || pkg == null || !pkg.matches("[A-Za-z0-9._]{1,256}")) return;
+        int root = phoneRootTaskFor(pkg);
+        if (root > 0) {
+            String out = shOut("am display move-stack " + root + " " + displayId);
+            if (!out.contains("Error") && !out.contains("Exception") && rootTaskDisplay(root) == displayId) {
+                System.out.println("VSCREEN moved " + pkg + " (root task " + root + ") from the phone to display " + displayId);
+                return;
+            }
+            System.out.println("VSCREEN move " + pkg + " (root task " + root + ") failed: " + out.trim());
+        }
+        launchOnDisplay(displayId, pkg, true);
+    }
+
+    /** The root task on the phone's own screen (display 0) whose top activity, else whose base, is pkg's; -1 if none.
+     *  "am stack list" lists the frontmost first, so the task on the phone's screen wins. */
+    static int phoneRootTaskFor(String pkg) {
+        int byBase = -1, root = -1, disp = -1;
+        for (String line : shOut("am stack list").split("\n")) {
+            String t = line.trim();
+            if (t.startsWith("RootTask id=")) {
+                root = intAfter(t, "RootTask id=");
+                disp = intAfter(t, "displayId=");
+            } else if (t.startsWith("taskId=") && disp == 0 && root > 0) {
+                int top = t.indexOf("topActivity=ComponentInfo{");
+                if (top >= 0 && t.startsWith(pkg + "/", top + "topActivity=ComponentInfo{".length())) return root;
+                int colon = t.indexOf(": ");
+                if (byBase < 0 && colon > 0 && t.startsWith(pkg + "/", colon + 2)) byBase = root;
+            }
+        }
+        return byBase;
+    }
+
+    static int rootTaskDisplay(int rootId) {
+        for (String line : shOut("am stack list").split("\n")) {
+            String t = line.trim();
+            if (t.startsWith("RootTask id=") && intAfter(t, "RootTask id=") == rootId) return intAfter(t, "displayId=");
+        }
+        return -1;
+    }
+
+    private static int intAfter(String s, String key) {
+        int i = s.indexOf(key);
+        if (i < 0) return -1;
+        i += key.length();
+        int j = i;
+        while (j < s.length() && Character.isDigit(s.charAt(j))) j++;
+        try {
+            return Integer.parseInt(s.substring(i, j));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    private static String shOut(String cmd) {
+        try {
+            java.lang.Process p = Runtime.getRuntime().exec(new String[]{"sh", "-c", cmd + " 2>&1"});
+            java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+            java.io.InputStream in = p.getInputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
+            p.waitFor();
+            return b.toString("UTF-8");
+        } catch (Throwable t) {
+            return "Exception " + t;
+        }
+    }
+
     /** Open a phone notification via OpenNotifActivity directly on an Offstage VirtualDisplay. */
     static void openNotifOnDisplay(int displayId, String keyHex) {
         if (displayId < 0 || keyHex == null || !keyHex.matches("[0-9a-fA-F]{2,2048}")) return;

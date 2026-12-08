@@ -340,7 +340,7 @@ final class OffstageStream {
                 public void run() {
                     for (int i = 0; i < 40 && displayId < 0 && active; i++) ShellCast.sleepMs(100);
                     int d = displayId;
-                    if (active && d >= 0) VirtualScreen.launchOnDisplay(d, pkg, true);
+                    if (active && d >= 0) VirtualScreen.openOnDisplay(d, pkg);
                 }
             }, "gb-offstage-launch-" + sid);
             t.setDaemon(true);
