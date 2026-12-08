@@ -21,20 +21,46 @@ def notify(summary, body):
     subprocess.run(["notify-send", "-a", "GBOS", "-i", "phone-symbolic", summary, body], capture_output=True)
 
 
+def label(pkg):
+    """The app's name, as the phone-apps list has it, for the PIN prompt."""
+    apps = os.path.join(os.environ.get("GB_STATE") or os.path.expanduser("~/.cache/gbos"), "apps", "apps.json")
+    try:
+        for a in json.load(open(apps)):
+            if a.get("pkg") == pkg and a.get("label"):
+                return str(a["label"]).strip()
+    except (OSError, ValueError, AttributeError):
+        pass
+    return pkg.rsplit(".", 1)[-1]
+
+
+def open_app(host):
+    with socket.create_connection((host, 8092), timeout=5) as s:
+        s.sendall(f"OPEN_APP {pkg}\n".encode())
+        reply = s.makefile().readline().strip()
+    print(reply)
+    try:
+        return json.loads(reply).get("error") if reply else "no reply"
+    except ValueError:
+        return None
+
+
 last_err = None
 for host in ("127.0.0.1", gbos_env.BRIDGE_IP):
     try:
-        with socket.create_connection((host, 8092), timeout=5) as s:
-            s.sendall(f"OPEN_APP {pkg}\n".encode())
-            reply = s.makefile().readline().strip()
-        print(reply)
-        try:
-            err = json.loads(reply).get("error") if reply else "no reply"
-        except ValueError:
-            err = None
+        err = open_app(host)
         if err == "phone_locked":
-            notify("Your phone is locked", "Unlock it (or open the app from the Phone Hub menu, which asks for your "
-                                           "PIN), then click again.")
+            # the same PIN prompt as the Phone Hub menu (the extension's dialog), then open it
+            asked = gbos_env.ask_pin(label(pkg))
+            if asked:
+                err = open_app(host)
+            elif asked is None:
+                notify("Your phone is locked", "Unlock it (or open the app from the Phone Hub menu, which asks for "
+                                               "your PIN), then click again.")
+                sys.exit(1)
+            else:
+                sys.exit(1)             # cancelled: nothing more to say
+        if err == "phone_locked":
+            notify("Your phone is still locked", "Unlock it, then click again.")
         elif err == "helper_outdated":
             notify("Could not open it on this PC", "The phone helper is out of date: press Re-arm in GBOS Cast, then "
                                                    "click again.")

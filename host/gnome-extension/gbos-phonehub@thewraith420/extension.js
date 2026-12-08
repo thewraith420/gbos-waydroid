@@ -14,6 +14,17 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const DEFAULT_BRIDGE_IP = '127.0.0.1';
+// The PIN prompt, offered to the phone-link scripts (the Continue launcher, notification clicks), which cannot show a
+// shell dialog themselves. On the shell's own bus connection: call it at org.gnome.Shell, this path.
+const DBUS_PATH = '/io/github/thewraith420/GbosPhoneHub';
+const DBUS_IFACE = `<node>
+  <interface name="io.github.thewraith420.GbosPhoneHub">
+    <method name="AskPin">
+      <arg type="s" direction="in" name="what"/>
+      <arg type="b" direction="out" name="unlocked"/>
+    </method>
+  </interface>
+</node>`;
 const DAEMON_PORT = 8092;
 const POLL_SECONDS = 5;
 const GRID_COLUMNS = 4;
@@ -999,14 +1010,18 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         });
     }
 
-    _askPocketPin(then) {
-        if (this._pinDialog)
+    _askPocketPin(then, onCancel = null, what = null) {
+        if (this._pinDialog) {
+            onCancel?.();
             return;
+        }
         this.menu.close();
         const dialog = new ModalDialog.ModalDialog({styleClass: 'prompt-dialog'});
         const content = new Dialog.MessageDialogContent({
             title: 'Unlock your phone',
-            description: 'The phone is locked. Enter its PIN to open this; it stays unlocked until pocket mode is turned off.',
+            description: what
+                ? `The phone is locked. Enter its PIN to open ${what}.`
+                : 'The phone is locked. Enter its PIN to open this; it stays unlocked until pocket mode is turned off.',
         });
         const entry = new St.PasswordEntry({
             style_class: 'prompt-dialog-password-entry',
@@ -1021,11 +1036,19 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         dialog.contentLayout.add_child(content);
 
         let busy = false;
+        let unlocked = false;
         const close = () => {
             if (this._pinDialog === dialog)
                 this._pinDialog = null;
             dialog.close();
         };
+        // however the dialog goes away (Cancel, Escape, the extension turned off), a caller waiting on it hears back
+        dialog.connect('closed', () => {
+            if (this._pinDialog === dialog)
+                this._pinDialog = null;
+            if (!unlocked)
+                onCancel?.();
+        });
         const submit = () => {
             const pin = entry.get_text();
             if (busy || !/^[0-9A-Za-z]{4,32}$/.test(pin))
@@ -1042,6 +1065,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                     st = 'unreachable';
                 }
                 if (st === 'ok') {
+                    unlocked = true;
                     close();
                     if (!this._destroyed)
                         then();
@@ -1381,6 +1405,23 @@ export default class GbosPhoneHubExtension extends Extension {
     enable() {
         this._indicator = new GbosPhoneHubIndicator();
         Main.panel.addToStatusArea(this.uuid, this._indicator);
+        this._dbus = Gio.DBusExportedObject.wrapJSObject(DBUS_IFACE, {
+            AskPinAsync: ([what], invocation) => {
+                let answered = false;
+                const answer = ok => {
+                    if (answered)
+                        return;
+                    answered = true;
+                    invocation.return_value(new GLib.Variant('(b)', [ok]));
+                };
+                if (!this._indicator) {
+                    answer(false);
+                    return;
+                }
+                this._indicator._askPocketPin(() => answer(true), () => answer(false), what || null);
+            },
+        });
+        this._dbus.export(Gio.DBus.session, DBUS_PATH);
         // A Wayland window's app id can arrive just after 'window-created': look a few times over the first second.
         this._winCreatedId = global.display.connect('window-created', (_d, win) => {
             let tries = 0;
@@ -1399,6 +1440,8 @@ export default class GbosPhoneHubExtension extends Extension {
     }
 
     disable() {
+        this._dbus?.unexport();
+        this._dbus = null;
         if (this._winCreatedId) {
             global.display.disconnect(this._winCreatedId);
             this._winCreatedId = 0;

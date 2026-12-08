@@ -297,3 +297,20 @@ def record_phone_ip(ip, verify_helper=True):
             except OSError:
                 return False
         return True
+
+
+def ask_pin(what, timeout=180):
+    """Ask for the phone's PIN through the GNOME extension's dialog and wait for it: True unlocked, False cancelled
+    (or wrong too often), None when the extension is not there to ask (the caller then says so another way). The PIN
+    goes from the dialog to the link daemon; it never passes through here."""
+    try:
+        import gi
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio, GLib
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        r = bus.call_sync("org.gnome.Shell", "/io/github/thewraith420/GbosPhoneHub", "io.github.thewraith420.GbosPhoneHub",
+                          "AskPin", GLib.Variant("(s)", (what,)), GLib.VariantType("(b)"), Gio.DBusCallFlags.NONE,
+                          timeout * 1000, None)
+        return bool(r.unpack()[0])
+    except Exception:           # no extension (or an older one without AskPin), no session bus
+        return None

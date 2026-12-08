@@ -261,6 +261,16 @@ class Bridge:
             return
         err = rep.get("error", "")
         if err == "phone_locked":
+            # the same PIN prompt as the Phone Hub menu (the extension's dialog), then open it
+            asked = gbos_env.ask_pin("this notification")
+            if asked is False:
+                return                  # cancelled
+            if asked:
+                rep = open_notification(pkg, key)
+                if rep.get("status") == "opened":
+                    return
+                err = rep.get("error", "")
+        if err == "phone_locked":
             _notify_info("Your phone is locked", "Unlock it (or open a phone app from the Phone Hub menu, which asks "
                                                  "for your PIN), then click the notification again.")
         elif err == "helper_outdated":
