@@ -415,7 +415,13 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         this._pocketKeepId = 0;
         this._pinDialog = null;
         this._pocketItem = new GbosFeatureTile('Pocket mode', 'view-conceal-symbolic', false);
-        this._pocketItem.connect('toggled', (_item, on) => this._setPocket(on ? 'on' : 'off'));
+        this._pocketItem.connect('toggled', (_item, on) => {
+            this._autoPocket = null;    // switched by hand: it stays as the user set it
+            this._setPocket(on ? 'on' : 'off');
+        });
+        // Pocket mode switched on only to open something on a locked phone (_unlockInPocket): {sawWindow, since}.
+        // Once the phone windows it opened are all closed again, pocket mode goes off, which locks the phone again.
+        this._autoPocket = null;
 
         // Cast audio route: ON = play phone audio on this laptop, OFF = keep audio on the phone.
         this._audioRouteItem = new GbosFeatureTile('Audio to laptop', 'audio-speakers-symbolic', true);
@@ -887,6 +893,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             const cds = String(data.cds ?? 'disconnected').toLowerCase();
             const waydroid = String(data.waydroid ?? (cds === 'stopped' ? 'stopped' : 'running')).toLowerCase();
             const offstage = Number(data.offstage ?? 0) || 0;
+            this._checkAutoPocket(offstage);
             const appcast = String(data.appcast ?? 'inactive').toLowerCase();
             const cast = String(data.cast ?? (appcast === 'off' ? 'off' : 'on')).toLowerCase();
             const rawPhone = String(data.phone ?? '').trim();
@@ -977,6 +984,8 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                 st = 'unreachable';
             }
             const on = st === 'on';
+            if (!on && st !== 'unreachable')
+                this._autoPocket = null;    // ended (power button, lease, switched off): nothing left to undo
             void locked;    // the PIN is asked for only when the phone is actually needed (_whenPhoneUsable)
             if (this._pocketItem.state !== on)
                 this._pocketItem.setToggleState(on);
@@ -1034,6 +1043,26 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         });
     }
 
+    /*
+     * Pocket mode that went on by itself for a locked phone goes off again when the last phone window (an app, Mirror,
+     * Desktop) is closed, and the phone helper locks the phone as it was. If no window shows up within a minute (the
+     * open failed), the same.
+     */
+    _checkAutoPocket(windows) {
+        const auto = this._autoPocket;
+        if (!auto || !this._pocketItem.state)
+            return;
+        if (windows > 0) {
+            auto.sawWindow = true;
+            return;
+        }
+        if (!auto.sawWindow && GLib.get_monotonic_time() - auto.since < 60 * 1000000)
+            return;
+        this._autoPocket = null;
+        console.log('[gbos-phonehub] phone windows closed: turning off the pocket mode a locked phone turned on');
+        this._setPocket('off');
+    }
+
     /**
      * Before opening a phone app, the mirror or the phone's desktop: a locked phone turns pocket mode on (screen dark,
      * touches ignored, kept awake) and the PIN is asked for; pocket mode then locks the phone again when it is turned
@@ -1074,8 +1103,13 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                 onCancel?.();
                 return;
             }
-            // Cancelled: pocket mode was only turned on for this, so turn it off again.
-            this._askPocketPin(then, () => {
+            // Unlocked: undo both once its windows are closed (_checkAutoPocket). Cancelled: undo pocket mode now.
+            const unlocked = () => {
+                if (on)
+                    this._autoPocket = {sawWindow: false, since: GLib.get_monotonic_time()};
+                then();
+            };
+            this._askPocketPin(unlocked, () => {
                 if (on)
                     this._setPocket('off');
                 onCancel?.();
