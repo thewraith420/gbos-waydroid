@@ -25,12 +25,29 @@ GB_STATE="${GB_STATE:-${XDG_CACHE_HOME:-$HOME/.cache}/gbos}"
 GB_BRIDGE_IP="${GB_BRIDGE_IP:-192.168.240.1}"
 export GB_RUN GB_STATE GB_BRIDGE_IP
 
-# adb address of the container. Asked from Waydroid when it is running; 192.168.240.112 (the address Waydroid's
-# documentation uses) is only the last resort, for when the container is stopped and we are just waiting for it.
+# adb address of the container. Read from the DHCP lease Waydroid's dnsmasq hands the container (world-readable, newest
+# expiry wins), NOT from `waydroid status`: every `waydroid status` costs Waydroid's root container service file
+# descriptors it never gives back, and the keeper's wait loop asked every 5 s while Android was not fully up. MEASURED
+# 2026-12-07: about 500 leaked calls in an hour of setup and sign-in exhausted its 1024 fds, and a GBOS reboot then
+# failed with "Too many open files". `waydroid status` remains only for a machine without the lease file, at most
+# once per 2 minutes (cached in $GB_RUN). 192.168.240.112 (the address Waydroid's documentation uses) is the last resort.
 gb_container() {
-    local ip
+    local ip="" lease cache
     if [ -n "${GB_CONTAINER:-}" ]; then echo "$GB_CONTAINER"; return; fi
-    ip=$(waydroid status 2>/dev/null | awk '/^IP address/ {print $NF; exit}')
+    for lease in /var/lib/misc/dnsmasq.waydroid0.leases /var/lib/dnsmasq/dnsmasq.waydroid0.leases; do
+        [ -r "$lease" ] || continue
+        ip=$(sort -rn "$lease" 2>/dev/null | awk '$3 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {print $3; exit}')
+        [ -n "$ip" ] && break
+    done
+    if [ -z "$ip" ] && pgrep -f "[l]xc-start -P /var/lib/waydroid/lxc" >/dev/null; then
+        cache="$GB_RUN/container-ip"
+        if [ -n "$(find "$cache" -mmin -2 2>/dev/null)" ]; then
+            ip=$(cat "$cache")
+        else
+            ip=$(waydroid status 2>/dev/null | awk '/^IP address/ {print $NF; exit}')
+            echo "$ip" > "$cache" 2>/dev/null
+        fi
+    fi
     case "$ip" in
         [0-9]*.[0-9]*.[0-9]*.[0-9]*) echo "$ip:5555" ;;
         *) echo "192.168.240.112:5555" ;;

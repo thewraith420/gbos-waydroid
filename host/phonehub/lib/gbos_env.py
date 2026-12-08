@@ -87,6 +87,27 @@ def container_running():
     return False
 
 
+LEASE_FILES = ("/var/lib/misc/dnsmasq.waydroid0.leases", "/var/lib/dnsmasq/dnsmasq.waydroid0.leases")
+
+
+def _lease_ip():
+    """The container's address from the DHCP lease Waydroid's dnsmasq hands it (newest expiry wins), or None.
+    Preferred over `waydroid status`, which costs Waydroid's root container service file descriptors it never gives
+    back (about 500 calls exhaust it; see lib/gbos-env.sh gb_container)."""
+    best = None
+    for path in LEASE_FILES:
+        try:
+            with open(path) as f:
+                for line in f:
+                    p = line.split()
+                    if len(p) >= 3 and p[0].isdigit() and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", p[2]):
+                        if best is None or int(p[0]) > best[0]:
+                            best = (int(p[0]), p[2])
+        except OSError:
+            continue
+    return best[1] if best else None
+
+
 def container():
     """adb address of the container, re-asked at most every 20 s so a long-running daemon follows Waydroid
     restarts (the address is handed out by DHCP) without running `waydroid status` on every call."""
@@ -97,6 +118,10 @@ def container():
     if _container_memo[1] and now - _container_memo[0] < (20 if _container_memo[1] == FALLBACK_CONTAINER else 120):
         return _container_memo[1]
     found = FALLBACK_CONTAINER
+    lease_ip = _lease_ip()              # no question for the root service at all (see _lease_ip)
+    if lease_ip:
+        _container_memo = (now, lease_ip + ":5555")
+        return _container_memo[1]
     if not container_running():         # nothing to ask about (and no question for the root service)
         _container_memo = (now, found)
         return found

@@ -121,8 +121,9 @@ Check any new match manually if auto-resolution ever fails, and please open an i
 * **GBOS will not stop, and `/var/lib/waydroid/waydroid.log` says "Too many open files"** (or "Couldn't get LXC status";
   `waydroid status` reads Container STOPPED while Android's processes still run): Waydroid's root container service has
   run out of file descriptors. Each `waydroid status` while a session runs costs it some that it never gives back
-  (measured on Waydroid 1.6: it held 1023 of 1024, nearly all pipes and epoll handles). GBOS's services no longer ask it
-  every few seconds, so on a current install this should not come back. To recover, as root:
+  (measured on Waydroid 1.6: it held 1023 of 1024, nearly all pipes and epoll handles; about 500 calls fill it). GBOS's
+  services read the container's address from Waydroid's DHCP lease file instead (since 2026-12-07; before that the link
+  keeper still asked every 5 s while Android was booting or on the login screen), so on a current install this should not come back. To recover, as root:
   `lxc-stop -P /var/lib/waydroid/lxc -n waydroid -k`, then `systemctl restart waydroid-container`. Restarting the service
   alone leaves the old container and Android running. Avoid scripts or widgets that run `waydroid status` in a loop.
 * **Hiding the host's top panel used to crash Android** (an input hover assertion after a display resize). The recipe contains
