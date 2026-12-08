@@ -291,7 +291,9 @@ Then:
    is kept, not removed. Then press **Re-arm touch forwarding** once in the app, with App Cast running on the PC; it
    starts the touch agent, and is needed again only after the phone reboots. Wireless debugging can be switched off
    afterwards; Re-arm turns it on by itself for a few seconds when it needs it.
-2. On the phone, turn on *Cross-device services* for the account GBOS is signed in with.
+2. Turn on *Cross-device services* **on both sides**, for the account GBOS is signed in with: on the phone, and in GBOS
+   (Settings → Google → Devices & sharing → Cross-device services). On a fresh install the GBOS one starts off, and
+   while it is off GBOS gets no presence credentials: the phone never sees it, and the link only says "Waiting for connections".
 3. In GBOS, open the Cross-device services popup and scan its QR code with the phone.
 4. Start casting from the phone app (it finds your PC on its own), or open App Cast in GBOS.
 5. Optional: put the **Phone Hub widget** on the GBOS desktop (right-click the desktop, Widgets, "Phone Hub"). It shows

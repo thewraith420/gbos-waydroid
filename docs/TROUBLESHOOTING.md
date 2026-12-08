@@ -56,6 +56,7 @@ the Cross-device link, the cast session and the listening ports in one screen.
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| Fresh install: the link says "Waiting for connections" forever although the phone works with another PC; logcat shows `Main Tidepool status toggle not enabled` | *Cross-device services* is off **in GBOS** (it starts off on a fresh install), so GBOS has no presence credentials and the phone does not know it | In GBOS: Settings → Google → Devices & sharing → Cross-device services → on, then Reconnect. `gb-userfixes.sh` warns about it |
 | Cross-device stays on "Looking for your nearby devices..." after a restart | Play services holds a stale view of the account's cross-device state and answers "not available" | on the phone, toggle *Cross-device services* **first**; then in the container `am force-stop com.google.ambient.streaming` and `am force-stop com.google.android.gms` (about 40 s to come back). The keeper now does the second half itself |
 | Connects but drops every few minutes, bandwidth stays LOW, log shows BLE only | Play services' LAN traffic was routed out of the wrong interface, so the Wi-Fi upgrade never completes | the keeper installs an `ip rule` for it (`adb shell ip rule \| grep 15030`); if it is missing, check `journalctl --user -u gb-hub-link` |
 | The keeper seems to do nothing | a stale lock file says a cast is live | delete `$XDG_RUNTIME_DIR/gbos/gb-appcast.lock`; `appcast_up.sh status` reports "keeper standing down" when it exists |

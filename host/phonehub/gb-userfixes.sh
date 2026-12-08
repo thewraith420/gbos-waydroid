@@ -153,6 +153,13 @@ EOF
     fi
 fi
 
+# Read-only: GBOS's own Cross-device services switch. It starts off on a fresh install and nothing here can switch it
+# on; while it is off Play services has no presence credentials and the phone never links (measured 2026-12-07).
+if S "logcat -d -t 20000 2>/dev/null | grep -c 'Main Tidepool status toggle not enabled'" | tr -d '\r' | grep -qv '^0$'; then
+    echo "!! Play services recently logged that Cross-device services is OFF in GBOS. If the link is down, turn it on: GBOS Settings -> Google -> Devices & sharing ->"
+    echo "!! Cross-device services. Until then the phone cannot link (the link waits for connections forever)."
+fi
+
 # ---- 5. login screen (drawn as user 0) looks like user 10
 if [ $LOGIN = 1 ]; then
     say "5. user 0 wallpaper/theme to match user 10"
