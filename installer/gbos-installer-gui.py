@@ -266,6 +266,49 @@ def folder_row(win, title, key):
     return row
 
 
+APP_ID = "io.github.thewraith420.GbosInstaller"
+DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+LAUNCHER = DATA_HOME / "applications" / (APP_ID + ".desktop")
+LAUNCHER_ICON = DATA_HOME / "icons" / "hicolor" / "scalable" / "apps" / (APP_ID + ".svg")
+
+
+def _refresh_icon_cache():
+    """A user icon folder with its own icon-theme.cache hides any icon added after it was built (GNOME trusts the
+    cache), so rebuild it. FOUND 2026-12-07: the launcher showed the generic icon until the cache was rebuilt."""
+    theme = LAUNCHER_ICON.parents[2]
+    if (theme / "icon-theme.cache").exists():
+        for tool in ("gtk4-update-icon-cache", "gtk-update-icon-cache"):
+            if shutil.which(tool):
+                subprocess.run([tool, "-f", "-t", "-q", str(theme)], capture_output=True)
+                break
+
+
+def write_launcher():
+    """Put the installer in the app drawer: a .desktop file named after the application id (so the open window
+    matches it) that runs this copy, and its icon. Both in your own folders, nothing needs root."""
+    LAUNCHER.parent.mkdir(parents=True, exist_ok=True)
+    LAUNCHER_ICON.parent.mkdir(parents=True, exist_ok=True)
+    icon = REPO / "installer" / (APP_ID + ".svg")
+    if not LAUNCHER_ICON.exists() or LAUNCHER_ICON.read_bytes() != icon.read_bytes():
+        shutil.copyfile(icon, LAUNCHER_ICON)
+        _refresh_icon_cache()
+    exe = REPO / "installer" / "gbos-installer-gui.py"
+    text = ("[Desktop Entry]\nType=Application\nName=GBOS Experience\nGenericName=GBOS Installer\n"
+            "Comment=Install, update and check GBOS and the phone link\n"
+            "Exec=/usr/bin/env python3 %s\nIcon=%s\nTerminal=false\nCategories=System;\n"
+            "Keywords=GBOS;Googlebook;Waydroid;phone;installer;update;\nStartupNotify=true\n" % (shlex.quote(str(exe)), APP_ID))
+    if not LAUNCHER.exists() or LAUNCHER.read_text() != text:
+        LAUNCHER.write_text(text)
+    subprocess.run(["update-desktop-database", str(LAUNCHER.parent)], capture_output=True)
+
+
+def remove_launcher():
+    for f in (LAUNCHER, LAUNCHER_ICON):
+        f.unlink(missing_ok=True)
+    _refresh_icon_cache()
+    subprocess.run(["update-desktop-database", str(LAUNCHER.parent)], capture_output=True)
+
+
 def switch_row(win, title, subtitle, key):
     row = Adw.SwitchRow(title=title, subtitle=subtitle, active=bool(win.cfg[key]))
     row.connect("notify::active", lambda r, _p: (win.cfg.__setitem__(key, r.get_active()), save_config(win.cfg)))
@@ -274,7 +317,7 @@ def switch_row(win, title, subtitle, key):
 
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title="GBOS Installer", default_width=1100, default_height=800)
+        super().__init__(application=app, title="GBOS Experience", default_width=1100, default_height=800)
         self.cfg = load_config()
         self.running = None          # the Gio.Subprocess of the command in progress
         self.queue = []
@@ -291,7 +334,7 @@ class Window(Adw.ApplicationWindow):
         self.steps.add_css_class("navigation-sidebar")
         side_tb = Adw.ToolbarView()
         side_head = Adw.HeaderBar()
-        side_head.set_title_widget(Adw.WindowTitle(title="GBOS", subtitle="version %s" % VERSION))
+        side_head.set_title_widget(Adw.WindowTitle(title="GBOS Experience", subtitle="version %s" % VERSION))
         side_tb.add_top_bar(side_head)
         side_tb.set_content(Gtk.ScrolledWindow(child=self.steps, hscrollbar_policy=Gtk.PolicyType.NEVER))
         split.set_sidebar(Adw.NavigationPage(title="Steps", child=side_tb))
@@ -672,6 +715,20 @@ class Window(Adw.ApplicationWindow):
             radio.connect("toggled", choose, val)
             g.add(row)
         p.options.append(g)
+        g2 = Adw.PreferencesGroup(title="This installer")
+        drawer = Adw.SwitchRow(title="Show in the app drawer",
+                               subtitle="Open GBOS Experience later like any app, for Update and the health check",
+                               active=LAUNCHER.exists())
+
+        def toggled(r, _p):
+            try:
+                write_launcher() if r.get_active() else remove_launcher()
+                self.toast("Added to the app drawer" if r.get_active() else "Removed from the app drawer")
+            except OSError as e:
+                self.toast("Could not change the launcher: %s" % e)
+        drawer.connect("notify::active", toggled)
+        g2.add(drawer)
+        p.options.append(g2)
         p.run_button.connect("clicked", lambda _b: (self.mark(p, True), self.next_step(p)))
         return p
 
@@ -1693,9 +1750,17 @@ class Window(Adw.ApplicationWindow):
 
 class App(Adw.Application):
     def __init__(self):
-        super().__init__(application_id="io.github.thewraith420.GbosInstaller", flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
 
     def do_activate(self):
+        if LAUNCHER.exists():               # keep the launcher pointing at this copy (it may have moved)
+            try:
+                write_launcher()
+            except OSError:
+                pass
+        if LAUNCHER_ICON.exists():
+            Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).add_search_path(str(DATA_HOME / "icons"))
+            Gtk.Window.set_default_icon_name(APP_ID)
         win = self.props.active_window or Window(self)
         win.present()
 

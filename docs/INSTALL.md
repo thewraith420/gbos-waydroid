@@ -23,6 +23,8 @@ commands on this page**, prints each one in the step's output pane before runnin
 * **Root:** steps that need root ask for your password through the system's polkit dialog (`pkexec`), once per step.
 * **The reset:** the destructive step (step 3) asks you to type `reset` first.
 * **Missing packages:** the check page shows the command to install them, with a button that runs it.
+* **App drawer:** the first page has **Show in the app drawer**, which adds a *GBOS Experience* launcher (and its icon)
+  to your own folders, so you can open it later for Update and the health check. Turning it off removes them.
 * **Kernel add-ons:** if the check says some are needed, the check page builds and installs them. If your kernel's
   headers are missing it offers to install them first (the package for the running kernel, plus the one that keeps them
   current with kernel updates), and it says up front when Secure Boot or enforced module signatures would refuse them.

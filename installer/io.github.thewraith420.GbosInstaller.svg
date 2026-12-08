@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- GBOS Experience: a laptop and the phone linked to it, on a dark rounded tile -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#34446f"/>
+      <stop offset="1" stop-color="#1a2038"/>
+    </linearGradient>
+    <linearGradient id="phone" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#6aa6ff"/>
+      <stop offset="1" stop-color="#3b6fe0"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#tile)"/>
+  <!-- laptop -->
+  <rect x="19" y="32" width="70" height="48" rx="6" fill="#26305a" stroke="#e6ebf7" stroke-width="6"/>
+  <rect x="11" y="86" width="86" height="8" rx="4" fill="#e6ebf7"/>
+  <!-- sparkle on the laptop screen -->
+  <path d="M46 44 C47.5 51.5 49.5 53.5 57 55 C49.5 56.5 47.5 58.5 46 66 C44.5 58.5 42.5 56.5 35 55 C42.5 53.5 44.5 51.5 46 44 Z"
+        fill="#ffc94a"/>
+  <!-- phone in front -->
+  <rect x="72" y="46" width="40" height="64" rx="10" fill="#1a2038"/>
+  <rect x="76" y="50" width="32" height="56" rx="7" fill="url(#phone)"/>
+  <rect x="86" y="54" width="12" height="3" rx="1.5" fill="#1a2038" opacity="0.55"/>
+  <!-- link waves between them -->
+  <path d="M66 26 a14 14 0 0 1 14 -10" fill="none" stroke="#6aa6ff" stroke-width="4" stroke-linecap="round"/>
+  <path d="M74 30 a7 7 0 0 1 7 -5" fill="none" stroke="#6aa6ff" stroke-width="4" stroke-linecap="round"/>
+</svg>
