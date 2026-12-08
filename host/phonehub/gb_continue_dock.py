@@ -71,6 +71,12 @@ class ContinueDock:
                     self._set_favourite(True)
                 else:
                     self._set_favourite(False)
+                    # and gone from the app grid too, where it stayed after leaving the favourites (FOUND
+                    # 2026-12-07). Not NoDisplay=true instead: GNOME's dash drops hidden apps from the favourites.
+                    try:
+                        self._desktop.unlink()
+                    except OSError:
+                        pass
                 self._shown = want
             except Exception as e:      # never take the Continue On bridge down with us
                 print(f"[gb-continue-dock] {e}", flush=True)

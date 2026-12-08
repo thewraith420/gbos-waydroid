@@ -2,7 +2,9 @@
 """gb-continue-open PKG: open a phone app in an App Cast window (the "Continue <app>" taskbar launcher runs this)."""
 import os
 import re
+import json
 import socket
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
@@ -11,13 +13,35 @@ import gbos_env  # noqa: E402
 pkg = sys.argv[1] if len(sys.argv) > 1 else ""
 if not re.fullmatch(r"[A-Za-z0-9._-]{1,256}", pkg):
     sys.exit("usage: gb-continue-open PACKAGE")
+
+
+def notify(summary, body):
+    """A taskbar click shows no output: say why nothing opened. FOUND 2026-12-07: a click with the phone locked got
+    {"error": "phone_locked"} back, printed only to the journal, and looked like it did nothing."""
+    subprocess.run(["notify-send", "-a", "GBOS", "-i", "phone-symbolic", summary, body], capture_output=True)
+
+
 last_err = None
 for host in ("127.0.0.1", gbos_env.BRIDGE_IP):
     try:
         with socket.create_connection((host, 8092), timeout=5) as s:
             s.sendall(f"OPEN_APP {pkg}\n".encode())
-            print(s.makefile().readline().strip())
-        sys.exit(0)
+            reply = s.makefile().readline().strip()
+        print(reply)
+        try:
+            err = json.loads(reply).get("error") if reply else "no reply"
+        except ValueError:
+            err = None
+        if err == "phone_locked":
+            notify("Your phone is locked", "Unlock it (or open the app from the Phone Hub menu, which asks for your "
+                                           "PIN), then click again.")
+        elif err == "helper_outdated":
+            notify("Could not open it on this PC", "The phone helper is out of date: press Re-arm in GBOS Cast, then "
+                                                   "click again.")
+        elif err:
+            notify("Could not open the app", "The phone said: %s" % err)
+        sys.exit(0 if not err else 1)
     except OSError as e:
         last_err = e
-raise last_err
+notify("Could not open the app", "The phone link is not running on this PC (%s)." % last_err)
+sys.exit(1)
