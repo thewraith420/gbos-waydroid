@@ -1873,8 +1873,14 @@ class Window(Adw.ApplicationWindow):
                     cmds.append(self.session_stop())
                 cmds.append(Cmd(argv=[sys.executable, str(INSTALLER), "uninstall", "root"] + o, root=True,
                                 title="Remove the system parts"))
+                def user_done(_out, rc):
+                    # the user part deleted the settings: from here on this window must not write them back (it
+                    # records the step's state as the run finishes, before after() runs; FOUND 2026-12-07)
+                    if rc == 0 and pl["stage"] >= 2:
+                        global SETTINGS_GONE
+                        SETTINGS_GONE = True
                 cmds.append(Cmd(argv=[sys.executable, str(INSTALLER), "uninstall", "user"] + o,
-                                title="Remove your own parts"))
+                                title="Remove your own parts", on_done=user_done))
                 self.run(p, cmds, then=lambda: after(pl["stage"]), mark=False)
             d.choose(self, None, answered)
 

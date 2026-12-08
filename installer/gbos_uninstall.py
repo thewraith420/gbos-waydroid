@@ -36,6 +36,13 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+# The root part runs as root with SUDO_USER set: everything below must describe that user's install, and gbos_update
+# works out its folders (settings, extension, ...) from $HOME when imported. FOUND 2026-12-07 on the x360: stage 3 read
+# root's (missing) installer settings and deleted none of the 22 GB of folders.
+if os.geteuid() == 0 and os.environ.get("SUDO_USER") not in (None, "", "root"):
+    os.environ["HOME"] = pwd.getpwnam(os.environ["SUDO_USER"]).pw_dir
+    for _v in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
+        os.environ.pop(_v, None)
 import gbos_update  # noqa: E402  config(), find_phone(), the folder layout
 
 STAGES = {1: "Back to the phone link", 2: "Remove the phone link too", 3: "Also delete downloads and builds"}
@@ -252,8 +259,9 @@ def root_part(a):
             say("== stock Android in Waydroid (Waydroid downloads its own images, about 1 GB)")
             # Not the Android 16 images in the downloads folder: those are WayDroid-ATV builds, GBOS's donor parts.
             # An empty extra-images folder would still be preferred by waydroid init: take it away.
-            if os.path.isdir(EXTRA_IMAGES) and not os.listdir(EXTRA_IMAGES):
-                os.rmdir(EXTRA_IMAGES)
+            for d in (EXTRA_IMAGES, os.path.dirname(EXTRA_IMAGES)):
+                if os.path.isdir(d) and not os.listdir(d):
+                    os.rmdir(d)
             run(["waydroid", "init", "-f", "-s", "VANILLA"], check=True)
             if a.waydroid == "restore":
                 aside = data_set_aside()
@@ -284,9 +292,13 @@ def root_part(a):
                 shutil.rmtree(addon)
                 run(["depmod", "-a"])
                 say("removed the kernel add-ons " + addon)
-    if a.stage >= 2 and "firewall" in st["system"]:
-        say("== the phone link's firewall")
-        run([host, "system", "firewall", "--remove"])
+    if a.stage >= 2:
+        if "firewall" in st["system"]:
+            say("== the phone link's firewall")
+            run([host, "system", "firewall", "--remove"])
+        if os.path.isdir("/etc/gbos"):              # the firewall's trusted networks (gb-network-trust writes them)
+            shutil.rmtree("/etc/gbos")
+            say("removed /etc/gbos (the trusted networks)")
     if a.stage >= 3:
         say("== the installer's folders")
         for key, path, size in folders():
@@ -356,7 +368,9 @@ def user_part(a):
         if os.path.exists(icon):
             os.remove(icon)
         _drop_favourites(("com.gbos.", "gbos-"))
-        for d in (os.path.join(user_home(), ".local", "share", "gbos"), os.path.join(user_home(), ".cache", "gbos")):
+        runtime = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid(), "gbos")
+        for d in (os.path.join(user_home(), ".local", "share", "gbos"), os.path.join(user_home(), ".cache", "gbos"),
+                  runtime):
             if os.path.isdir(d):
                 shutil.rmtree(d)
                 say("removed " + d)
