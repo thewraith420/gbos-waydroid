@@ -57,7 +57,6 @@ public class RearmJob extends JobService {
     /** True when there is nothing more to do: the helper runs, or this phone is not set up for it. */
     private boolean run() {
         Context c = getApplicationContext();
-        if (!getSharedPreferences("gbos", MODE_PRIVATE).getBoolean("autoStart", true)) return true;
         if (!Link.paired(c)) return true;
         if (CastControl.helper(c, "cast status") != null) {
             Log.i(TAG, "re-arm job: the helper is already running");

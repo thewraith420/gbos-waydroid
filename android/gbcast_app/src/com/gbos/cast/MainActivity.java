@@ -51,7 +51,7 @@ public class MainActivity extends Activity {
     static final String EXTRA_AUTOSTART = "autostart";
     private TextView status, inputStatus, connStatus;
     private EditText hostBox, portBox;
-    private android.widget.CheckBox autoBox, muteBox;
+    private android.widget.CheckBox muteBox;
     private boolean autoStarted, syncingAudioBox;
 
     private int dp(float dp) {
@@ -275,15 +275,7 @@ public class MainActivity extends Activity {
         // Preferences Card
         LinearLayout prefCard = createCard();
 
-        autoBox = new android.widget.CheckBox(this);
-        autoBox.setText("Start casting automatically after a reboot");
-        autoBox.setTextSize(14);
-        autoBox.setTextColor(getColor(R.color.m3_on_surface));
-        autoBox.setButtonTintList(android.content.res.ColorStateList.valueOf(getColor(R.color.m3_primary)));
-        autoBox.setChecked(getSharedPreferences("gbos", MODE_PRIVATE).getBoolean("autoStart", true));
-        autoBox.setOnCheckedChangeListener((v, on) ->
-                getSharedPreferences("gbos", MODE_PRIVATE).edit().putBoolean("autoStart", on).apply());
-        prefCard.addView(autoBox);
+        // (No "start casting after a reboot" switch since 1.19: the phone link always comes back by itself, RearmJob.)
 
         muteBox = new android.widget.CheckBox(this);
         muteBox.setText("Play cast audio on laptop (off = keep audio on phone)");
