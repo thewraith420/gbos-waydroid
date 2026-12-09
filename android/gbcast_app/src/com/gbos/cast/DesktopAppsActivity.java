@@ -2,7 +2,6 @@ package com.gbos.cast;
 
 import android.app.Activity;
 import android.app.ActivityOptions;
-import android.app.AlertDialog;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Color;
@@ -16,6 +15,7 @@ import android.util.Log;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
@@ -31,20 +31,22 @@ import android.widget.Toast;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Searchable All Apps drawer ("Start Menu") overlay for the Offstage Desktop display.
- * Opens without interrupting Display 0; clicking an app launches it as a freeform Desktop window.
+ * Opens asynchronously with dark-glass styling and dark context popovers (no light AlertDialogs).
  */
 public class DesktopAppsActivity extends Activity {
     private static final String TAG = "GBDesktopApps";
-    private static final java.util.concurrent.ExecutorService BG =
-            java.util.concurrent.Executors.newFixedThreadPool(2);
+    private static final ExecutorService BG = Executors.newFixedThreadPool(2);
 
     private FrameLayout rootOverlay;
     private LinearLayout card;
     private EditText searchBox;
     private GridLayout grid;
+    private FrameLayout actionPopupOverlay;
     private List<DesktopHomeActivity.AppOption> allApps = new ArrayList<>();
     private final List<DesktopHomeActivity.AppOption> filteredApps = new ArrayList<>();
     private int lastCols = -1;
@@ -126,6 +128,7 @@ public class DesktopAppsActivity extends Activity {
         if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0
                 && (event.getKeyCode() == KeyEvent.KEYCODE_BACK
                 || event.getKeyCode() == KeyEvent.KEYCODE_ESCAPE)) {
+            if (closeActionPopup()) return true;
             closeDrawer();
             return true;
         }
@@ -135,6 +138,7 @@ public class DesktopAppsActivity extends Activity {
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            if (closeActionPopup()) return true;
             closeDrawer();
             return true;
         }
@@ -178,7 +182,7 @@ public class DesktopAppsActivity extends Activity {
         searchBox.setOnKeyListener((v, keyCode, event) -> {
             if (event.getAction() == KeyEvent.ACTION_DOWN
                     && (keyCode == KeyEvent.KEYCODE_ESCAPE || keyCode == KeyEvent.KEYCODE_BACK)) {
-                closeDrawer();
+                if (!closeActionPopup()) closeDrawer();
                 return true;
             }
             return false;
@@ -226,7 +230,7 @@ public class DesktopAppsActivity extends Activity {
             lastCols = cols;
         }
         for (final DesktopHomeActivity.AppOption opt : filteredApps) {
-            LinearLayout cell = new LinearLayout(this);
+            final LinearLayout cell = new LinearLayout(this);
             cell.setOrientation(LinearLayout.VERTICAL);
             cell.setGravity(Gravity.CENTER_HORIZONTAL);
             cell.setPadding(dp(6), dp(8), dp(6), dp(8));
@@ -263,8 +267,26 @@ public class DesktopAppsActivity extends Activity {
             llp.topMargin = dp(5);
             cell.addView(lbl, llp);
 
+            final float[] lastTouch = new float[2];
+            cell.setOnTouchListener((v, e) -> {
+                lastTouch[0] = e.getRawX();
+                lastTouch[1] = e.getRawY();
+                if (e.getActionMasked() == MotionEvent.ACTION_DOWN
+                        && (e.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0) {
+                    showAppActions(opt, e.getRawX(), e.getRawY());
+                    return true;
+                }
+                return false;
+            });
             cell.setOnClickListener(v -> launchApp(opt.pkg));
-            cell.setOnLongClickListener(v -> { showAppActions(opt); return true; });
+            cell.setOnLongClickListener(v -> {
+                int[] loc = new int[2];
+                v.getLocationOnScreen(loc);
+                float rx = lastTouch[0] > 0 ? lastTouch[0] : loc[0] + v.getWidth() * 0.5f;
+                float ry = lastTouch[1] > 0 ? lastTouch[1] : loc[1] + v.getHeight() * 0.5f;
+                showAppActions(opt, rx, ry);
+                return true;
+            });
 
             GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
             glp.width = 0;
@@ -274,22 +296,81 @@ public class DesktopAppsActivity extends Activity {
         }
     }
 
-    private void showAppActions(final DesktopHomeActivity.AppOption opt) {
+    private boolean closeActionPopup() {
+        if (actionPopupOverlay == null) return false;
+        rootOverlay.removeView(actionPopupOverlay);
+        actionPopupOverlay = null;
+        return true;
+    }
+
+    private void showAppActions(final DesktopHomeActivity.AppOption opt, float rawX, float rawY) {
+        closeActionPopup();
         final boolean pinned = DesktopHomeActivity.isPinnedApp(this, opt.pkg);
-        final String[] opts = {"Open Window", pinned ? "Remove from Desktop" : "Pin to Desktop"};
-        new AlertDialog.Builder(this)
-                .setTitle(opt.label)
-                .setItems(opts, (d, which) -> {
-                    if (which == 0) {
-                        launchApp(opt.pkg);
-                    } else {
-                        boolean nowPinned = DesktopHomeActivity.togglePinnedApp(DesktopAppsActivity.this, opt.pkg);
-                        Toast.makeText(DesktopAppsActivity.this,
-                                nowPinned ? "Pinned to Desktop" : "Removed from Desktop",
-                                Toast.LENGTH_SHORT).show();
-                    }
-                })
-                .show();
+
+        actionPopupOverlay = new FrameLayout(this);
+        actionPopupOverlay.setOnClickListener(v -> closeActionPopup());
+
+        LinearLayout menu = new LinearLayout(this);
+        menu.setOrientation(LinearLayout.VERTICAL);
+        menu.setPadding(dp(8), dp(8), dp(8), dp(8));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(14));
+        bg.setColor(0xF61E212B);
+        bg.setStroke(dp(1), 0x3AFFFFFF);
+        menu.setBackground(bg);
+        menu.setClickable(true);
+
+        TextView hdr = new TextView(this);
+        hdr.setText(opt.label);
+        hdr.setTextColor(0xFF9EA4B3);
+        hdr.setTextSize(11);
+        hdr.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        hdr.setSingleLine(true);
+        hdr.setEllipsize(TextUtils.TruncateAt.END);
+        hdr.setPadding(dp(10), dp(4), dp(10), dp(6));
+        menu.addView(hdr);
+
+        menu.addView(menuRow("Open Window", v -> {
+            closeActionPopup();
+            launchApp(opt.pkg);
+        }));
+        menu.addView(menuRow(pinned ? "Remove from Desktop" : "Pin to Desktop", v -> {
+            closeActionPopup();
+            boolean nowPinned = DesktopHomeActivity.togglePinnedApp(DesktopAppsActivity.this, opt.pkg);
+            Toast.makeText(DesktopAppsActivity.this,
+                    nowPinned ? "Pinned to Desktop" : "Removed from Desktop",
+                    Toast.LENGTH_SHORT).show();
+        }));
+
+        int menuW = dp(220);
+        int wPx = getResources().getDisplayMetrics().widthPixels;
+        int hPx = getResources().getDisplayMetrics().heightPixels;
+        int left = Math.max(dp(12), Math.min(Math.round(rawX), wPx - menuW - dp(12)));
+        int top = Math.max(dp(36), Math.min(Math.round(rawY), hPx - dp(150)));
+        FrameLayout.LayoutParams mlp = new FrameLayout.LayoutParams(menuW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mlp.leftMargin = left;
+        mlp.topMargin = top;
+        actionPopupOverlay.addView(menu, mlp);
+        rootOverlay.addView(actionPopupOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private TextView menuRow(String label, View.OnClickListener onClick) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextColor(Color.WHITE);
+        tv.setTextSize(13.5f);
+        tv.setPadding(dp(10), dp(9), dp(10), dp(9));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(9));
+        bg.setColor(0xFF282C3A);
+        tv.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(4);
+        tv.setLayoutParams(lp);
+        tv.setOnClickListener(onClick);
+        return tv;
     }
 
     private void launchApp(String pkg) {
@@ -311,6 +392,7 @@ public class DesktopAppsActivity extends Activity {
     }
 
     private void closeDrawer() {
+        closeActionPopup();
         finish();
         overridePendingTransition(0, 0);
     }

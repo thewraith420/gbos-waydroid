@@ -2,31 +2,33 @@ package com.gbos.cast;
 
 import android.app.Activity;
 import android.app.ActivityOptions;
-import android.app.AlertDialog;
 import android.content.Context;
-import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.BatteryManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.service.notification.StatusBarNotification;
+import android.text.Editable;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.Base64;
 import android.util.Log;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -50,23 +52,25 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.Date;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 
 /**
  * Specialized DeX-style Offstage Desktop Workspace:
- * - Persistent 40dp top panel (All Apps, Open Windows, live running/minimized window chips,
- *   Widget/Customize tools, Notifications/Battery/Clock status pill) sitting above maximized windows.
- * - Left-aligned desktop icon & folder workspace leaving an open right-side Widget Canvas.
+ * - Persistent 40dp top panel (All Apps, Open Windows, live clickable/minimizable running-window chips,
+ *   + Widget, Customize, Notifications/Battery/Clock pill) visible above maximized windows.
+ * - Full-workspace 2D desktop grid with direct 1-finger click-and-drag icons/folders (drop app onto folder to merge).
+ * - Direct draggable + two-finger-tap/long-press 4-edge resizable widgets (DesktopWidgets).
+ * - Dark-glass popovers and modal sheets everywhere (zero legacy light AlertDialogs).
  */
 public class DesktopHomeActivity extends Activity {
     private static final String TAG = "GBDesktopHome";
@@ -75,8 +79,9 @@ public class DesktopHomeActivity extends Activity {
     private static final String KEY_SEED_CACHE = "phone_seed_cache";
     private static final String SEED_FILE = "/data/local/tmp/gb-launcher-seed.json";
 
-    private static final Map<String, Bitmap> ICON_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, Bitmap> ICON_CACHE = new ConcurrentHashMap<>();
     private static final ExecutorService HELPER_IO = Executors.newSingleThreadExecutor();
+    private static final ExecutorService SHEET_IO = Executors.newFixedThreadPool(2);
     private static volatile DesktopHomeActivity activeInstance;
     private static int windowsOpened;
 
@@ -89,6 +94,8 @@ public class DesktopHomeActivity extends Activity {
         final boolean isFolder;
         String title;
         String pkg;
+        int col = -1;
+        int row = -1;
         final List<String> pkgs = new ArrayList<>();
 
         static DesktopItem app(String pkg) {
@@ -111,20 +118,24 @@ public class DesktopHomeActivity extends Activity {
 
     private FrameLayout root;
     private LinearLayout mainCol;
-    private LinearLayout iconZone;
-    private GridLayout grid;
+    private FrameLayout workspaceCanvas;
+    private View dropHighlightView;
+    private FrameLayout widgetLayer;
+    private FrameLayout modalLayer;
     private LinearLayout taskChipsRow;
     private TextView notifBtn;
-    private TextView arrangeDoneBtn;
     private FrameLayout folderOverlay;
     private DesktopWidgets widgets;
 
     private final List<DesktopItem> items = new ArrayList<>();
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private DesktopItem openFolder;
-    private int lastCols = -1;
     private String lastTasksJson = "";
     private boolean pollingStarted;
+
+    private int gridCols = 10, gridRows = 7;
+    private float cellW = 100f, cellH = 100f;
+    private int lastCanvasW = -1, lastCanvasH = -1;
 
     private final Runnable pollTasksRunnable = new Runnable() {
         @Override
@@ -167,47 +178,34 @@ public class DesktopHomeActivity extends Activity {
 
         mainCol.addView(buildTopPanel());
 
-        LinearLayout canvasRow = new LinearLayout(this);
-        canvasRow.setOrientation(LinearLayout.HORIZONTAL);
-        canvasRow.setLayoutParams(new LinearLayout.LayoutParams(
+        workspaceCanvas = new FrameLayout(this);
+        workspaceCanvas.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        dropHighlightView = new View(this);
+        dropHighlightView.setVisibility(View.GONE);
+        workspaceCanvas.addView(dropHighlightView);
+        attachCanvasTouch(workspaceCanvas);
+        workspaceCanvas.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            int nw = r - l, nh = b - t;
+            if (nw > 0 && nh > 0 && (nw != lastCanvasW || nh != lastCanvasH)) {
+                workspaceCanvas.post(this::renderGrid);
+            }
+        });
+        mainCol.addView(workspaceCanvas);
 
-        iconZone = new LinearLayout(this);
-        iconZone.setOrientation(LinearLayout.VERTICAL);
-        ScrollView scroll = new ScrollView(this);
-        scroll.setVerticalScrollBarEnabled(false);
-        scroll.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        grid = new GridLayout(this);
-        grid.setAlignmentMode(GridLayout.ALIGN_BOUNDS);
-        scroll.addView(grid, new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        iconZone.addView(scroll);
-        canvasRow.addView(iconZone, new LinearLayout.LayoutParams(
-                iconZoneWidthPx(), ViewGroup.LayoutParams.MATCH_PARENT));
-
-        View rightSpacer = new View(this);
-        rightSpacer.setClickable(true);
-        rightSpacer.setOnLongClickListener(v -> { showCustomizeMenu(); return true; });
-        scroll.setOnLongClickListener(v -> { showCustomizeMenu(); return true; });
-        grid.setOnLongClickListener(v -> { showCustomizeMenu(); return true; });
-        canvasRow.addView(rightSpacer, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-
-        mainCol.addView(canvasRow);
-
-        // The phone's widgets float above the canvas (DesktopWidgets); empty parts of the layer pass touches through.
-        FrameLayout widgetLayer = new FrameLayout(this);
+        widgetLayer = new FrameLayout(this);
         root.addView(widgetLayer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        modalLayer = new FrameLayout(this);
+        root.addView(modalLayer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         setContentView(root);
         cacheSeedExtra(getIntent());
         loadOrSeedLayout();
         renderGrid();
-        widgets = new DesktopWidgets(this, widgetLayer);
-        widgets.setOnArrangeChanged(() ->
-                arrangeDoneBtn.setVisibility(widgets.isArranging() ? View.VISIBLE : View.GONE));
+        widgets = new DesktopWidgets(this, widgetLayer, modalLayer);
         widgets.restore();
     }
 
@@ -247,16 +245,15 @@ public class DesktopHomeActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
         panel.addView(chipsScroll);
 
-        arrangeDoneBtn = panelPill("Done arranging", 0xFF2E5BCE, v -> widgets.setArranging(false));
-        arrangeDoneBtn.setVisibility(View.GONE);
-        ((LinearLayout.LayoutParams) arrangeDoneBtn.getLayoutParams()).rightMargin = dp(6);
-        panel.addView(arrangeDoneBtn);
-
         TextView widgetBtn = panelPill("+ Widget", 0xFF282C3A, v -> widgets.showPicker());
         ((LinearLayout.LayoutParams) widgetBtn.getLayoutParams()).rightMargin = dp(6);
         panel.addView(widgetBtn);
 
-        TextView customBtn = panelPill("⚙ Customize", 0xFF282C3A, v -> showCustomizeMenu());
+        final TextView customBtn = panelPill("⚙ Customize", 0xFF282C3A, v -> {
+            int[] loc = new int[2];
+            v.getLocationOnScreen(loc);
+            showCustomizeMenu(loc[0], loc[1] + v.getHeight() + dp(6));
+        });
         ((LinearLayout.LayoutParams) customBtn.getLayoutParams()).rightMargin = dp(6);
         panel.addView(customBtn);
 
@@ -320,28 +317,68 @@ public class DesktopHomeActivity extends Activity {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        lastCols = -1;
-        if (iconZone != null && iconZone.getLayoutParams() != null) {
-            ViewGroup.LayoutParams lp = iconZone.getLayoutParams();
-            lp.width = iconZoneWidthPx();
-            iconZone.setLayoutParams(lp);
-        }
+        lastCanvasW = -1;
+        lastCanvasH = -1;
         renderGrid();
         if (openFolder != null) showFolderOverlay(openFolder);
     }
 
     @Override
-    public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if ((keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE) && folderOverlay != null) {
-            closeFolderOverlay();
-            return true;
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (ev.getActionMasked() == MotionEvent.ACTION_DOWN
+                && widgets != null && widgets.hasSelection()
+                && !widgets.isTouchInsideSelection(ev.getRawX(), ev.getRawY())) {
+            widgets.clearSelection();
         }
-        if ((keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE)
-                && widgets != null && widgets.isArranging()) {
-            widgets.setArranging(false);
+        return super.dispatchTouchEvent(ev);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0
+                && (event.getKeyCode() == KeyEvent.KEYCODE_BACK
+                || event.getKeyCode() == KeyEvent.KEYCODE_ESCAPE)) {
+            if (handleDismissKey()) return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if ((keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE) && handleDismissKey()) {
             return true;
         }
         return super.onKeyDown(keyCode, event);
+    }
+
+    private boolean handleDismissKey() {
+        if (closeTopModal()) return true;
+        if (widgets != null && widgets.closePickerIfOpen()) return true;
+        if (folderOverlay != null) {
+            closeFolderOverlay();
+            return true;
+        }
+        return widgets != null && widgets.clearSelection();
+    }
+
+    private boolean closeTopModal() {
+        if (modalLayer == null) return false;
+        int n = modalLayer.getChildCount();
+        if (n <= 0) return false;
+        View top = modalLayer.getChildAt(n - 1);
+        modalLayer.removeView(top);
+        if (top == folderOverlay) {
+            folderOverlay = null;
+            openFolder = null;
+        }
+        return true;
+    }
+
+    private void clearModals() {
+        if (modalLayer != null) modalLayer.removeAllViews();
+        folderOverlay = null;
+        openFolder = null;
+        if (widgets != null) widgets.closePickerIfOpen();
     }
 
     static void notifyLayoutChanged() {
@@ -416,6 +453,14 @@ public class DesktopHomeActivity extends Activity {
                 tlp.leftMargin = dp(6);
                 chip.addView(tv, tlp);
 
+                chip.setOnTouchListener((v, e) -> {
+                    if (e.getActionMasked() == MotionEvent.ACTION_DOWN
+                            && (e.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0) {
+                        showTaskChipMenu(id, pkg, vis, e.getRawX(), e.getRawY());
+                        return true;
+                    }
+                    return false;
+                });
                 chip.setOnClickListener(v -> {
                     final int did = currentDisplayId();
                     HELPER_IO.execute(() -> {
@@ -425,7 +470,9 @@ public class DesktopHomeActivity extends Activity {
                     });
                 });
                 chip.setOnLongClickListener(v -> {
-                    showTaskChipMenu(id, pkg, vis);
+                    int[] loc = new int[2];
+                    v.getLocationOnScreen(loc);
+                    showTaskChipMenu(id, pkg, vis, loc[0], loc[1] + v.getHeight() + dp(4));
                     return true;
                 });
                 taskChipsRow.addView(chip);
@@ -433,20 +480,23 @@ public class DesktopHomeActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
-    private void showTaskChipMenu(final int taskId, final String pkg, final boolean vis) {
+    private void showTaskChipMenu(final int taskId, final String pkg, final boolean vis, float rawX, float rawY) {
         final int did = currentDisplayId();
-        final String[] opts = {vis ? "Focus" : "Restore", "Minimize", "Close Window"};
-        new AlertDialog.Builder(this)
-                .setTitle(loadAppLabel(this, pkg))
-                .setItems(opts, (d, which) -> HELPER_IO.execute(() -> {
-                    String cmd = which == 0 ? ("desktop focus " + did + " " + taskId)
-                            : (which == 1 ? ("desktop minimize " + did + " " + taskId)
-                            : ("desktop close " + did + " " + taskId));
-                    CastControl.helperDesktop(getApplicationContext(), cmd);
-                    try { Thread.sleep(80); } catch (InterruptedException ignored) {}
-                    refreshRunningTasksAsync();
-                }))
-                .show();
+        showContextPopover(rawX, rawY, loadAppLabel(this, pkg),
+                new String[]{vis ? "Focus" : "Restore", "Minimize", "Close Window"},
+                new Runnable[]{
+                        () -> runTaskCmd("desktop focus " + did + " " + taskId),
+                        () -> runTaskCmd("desktop minimize " + did + " " + taskId),
+                        () -> runTaskCmd("desktop close " + did + " " + taskId)
+                });
+    }
+
+    private void runTaskCmd(final String cmd) {
+        HELPER_IO.execute(() -> {
+            CastControl.helperDesktop(getApplicationContext(), cmd);
+            try { Thread.sleep(80); } catch (InterruptedException ignored) {}
+            refreshRunningTasksAsync();
+        });
     }
 
     private void cacheSeedExtra(Intent intent) {
@@ -499,6 +549,7 @@ public class DesktopHomeActivity extends Activity {
                 JSONObject o = arr.optJSONObject(i);
                 if (o == null) continue;
                 String type = o.optString("type");
+                DesktopItem di = null;
                 if ("folder".equals(type)) {
                     JSONArray pa = o.optJSONArray("pkgs");
                     List<String> list = new ArrayList<>();
@@ -509,11 +560,16 @@ public class DesktopHomeActivity extends Activity {
                             if (!filterInstalled || isLaunchable(pm, pkg)) list.add(pkg);
                         }
                     }
-                    if (!list.isEmpty()) parsed.add(DesktopItem.folder(o.optString("title"), list));
+                    if (!list.isEmpty()) di = DesktopItem.folder(o.optString("title"), list);
                 } else if ("app".equals(type)) {
                     String pkg = o.optString("pkg");
                     if (pkg.isEmpty() || "com.gbos.cast".equals(pkg)) continue;
-                    if (!filterInstalled || isLaunchable(pm, pkg)) parsed.add(DesktopItem.app(pkg));
+                    if (!filterInstalled || isLaunchable(pm, pkg)) di = DesktopItem.app(pkg);
+                }
+                if (di != null) {
+                    di.col = o.optInt("col", -1);
+                    di.row = o.optInt("row", -1);
+                    parsed.add(di);
                 }
             }
             if (parsed.isEmpty()) return false;
@@ -558,6 +614,10 @@ public class DesktopHomeActivity extends Activity {
                     o.put("type", "app");
                     o.put("pkg", it.pkg);
                 }
+                if (it.col >= 0 && it.row >= 0) {
+                    o.put("col", it.col);
+                    o.put("row", it.row);
+                }
                 arr.put(o);
             }
             String s = new JSONObject().put("items", arr).toString();
@@ -594,15 +654,21 @@ public class DesktopHomeActivity extends Activity {
                         JSONObject o = arr.optJSONObject(i);
                         if (o == null) continue;
                         String type = o.optString("type");
+                        DesktopItem di = null;
                         if ("folder".equals(type)) {
                             JSONArray pa = o.optJSONArray("pkgs");
                             List<String> ps = new ArrayList<>();
                             if (pa != null) for (int j = 0; j < pa.length(); j++) ps.add(pa.optString(j));
-                            list.add(DesktopItem.folder(o.optString("title"), ps));
+                            di = DesktopItem.folder(o.optString("title"), ps);
                         } else if ("app".equals(type)) {
                             String p = o.optString("pkg");
                             if (pkg.equals(p)) removed = true;
-                            else if (!p.isEmpty()) list.add(DesktopItem.app(p));
+                            else if (!p.isEmpty()) di = DesktopItem.app(p);
+                        }
+                        if (di != null) {
+                            di.col = o.optInt("col", -1);
+                            di.row = o.optInt("row", -1);
+                            list.add(di);
                         }
                     }
                 }
@@ -718,57 +784,283 @@ public class DesktopHomeActivity extends Activity {
         return new Rect(x, y, x + w, Math.min(y + h, work.bottom));
     }
 
-    private int iconZoneWidthPx() {
-        int totalW = getResources().getDisplayMetrics().widthPixels - dp(28);
-        return Math.max(dp(280), Math.min(dp(800), Math.round(totalW * 0.54f)));
+    /** 2D desktop grid placement: keep valid coordinates, clamp displaced ones, seed remaining on left half. */
+    private void ensureGridPositions(int cols, int rows) {
+        DesktopItem[][] occ = new DesktopItem[cols][rows];
+        List<DesktopItem> needPlace = new ArrayList<>();
+        for (DesktopItem it : items) {
+            if (it.col >= 0 && it.row >= 0) {
+                int c = Math.max(0, Math.min(cols - 1, it.col));
+                int r = Math.max(0, Math.min(rows - 1, it.row));
+                if (occ[c][r] == null) {
+                    it.col = c;
+                    it.row = r;
+                    occ[c][r] = it;
+                    continue;
+                }
+            }
+            needPlace.add(it);
+        }
+        int seedCols = Math.max(4, Math.min(6, cols / 2));
+        for (DesktopItem it : needPlace) {
+            int fc = -1, fr = -1;
+            for (int r = 0; r < rows && fc < 0; r++) {
+                for (int c = 0; c < seedCols; c++) {
+                    if (occ[c][r] == null) { fc = c; fr = r; break; }
+                }
+            }
+            if (fc < 0) {
+                for (int r = 0; r < rows && fc < 0; r++) {
+                    for (int c = seedCols; c < cols; c++) {
+                        if (occ[c][r] == null) { fc = c; fr = r; break; }
+                    }
+                }
+            }
+            if (fc < 0) {
+                fc = Math.max(0, Math.min(cols - 1, needPlace.indexOf(it) % cols));
+                fr = Math.max(0, Math.min(rows - 1, needPlace.indexOf(it) / cols));
+            }
+            it.col = fc;
+            it.row = fr;
+            if (occ[fc][fr] == null) occ[fc][fr] = it;
+        }
+    }
+
+    private DesktopItem itemAtCell(int col, int row) {
+        for (DesktopItem it : items) {
+            if (it.col == col && it.row == row) return it;
+        }
+        return null;
     }
 
     private void renderGrid() {
-        if (grid == null) return;
-        float density = getResources().getDisplayMetrics().density;
-        int zoneDp = Math.round(iconZoneWidthPx() / density);
-        int cols = Math.max(4, Math.min(6, zoneDp / 96));
-        grid.removeAllViews();
-        if (cols != lastCols) {
-            grid.setColumnCount(cols);
-            lastCols = cols;
-        }
+        if (workspaceCanvas == null) return;
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        int cw = workspaceCanvas.getWidth() > 0 ? workspaceCanvas.getWidth() : Math.max(dp(400), dm.widthPixels - dp(28));
+        int ch = workspaceCanvas.getHeight() > 0 ? workspaceCanvas.getHeight() : Math.max(dp(300), dm.heightPixels - dp(134));
+        lastCanvasW = cw;
+        lastCanvasH = ch;
 
+        float dens = dm.density;
+        gridCols = Math.max(6, Math.min(16, Math.round(cw / dens / 96f)));
+        gridRows = Math.max(4, Math.min(10, Math.round(ch / dens / 98f)));
+        cellW = cw / (float) gridCols;
+        cellH = ch / (float) gridRows;
+
+        ensureGridPositions(gridCols, gridRows);
+
+        workspaceCanvas.removeAllViews();
+        dropHighlightView.setVisibility(View.GONE);
+        workspaceCanvas.addView(dropHighlightView);
+
+        int pad = dp(3);
+        int tileW = Math.max(dp(64), Math.round(cellW) - pad * 2);
+        int tileH = Math.max(dp(64), Math.round(cellH) - pad * 2);
         for (final DesktopItem item : items) {
             View tile = item.isFolder ? buildFolderTile(item) : buildAppTile(item);
-            GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
-            glp.width = 0;
-            glp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
-            glp.setMargins(dp(4), dp(6), dp(4), dp(8));
-            grid.addView(tile, glp);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(tileW, tileH);
+            lp.leftMargin = Math.round(item.col * cellW) + pad;
+            lp.topMargin = Math.round(item.row * cellH) + pad;
+            attachTileTouch(tile, item);
+            workspaceCanvas.addView(tile, lp);
         }
+    }
+
+    private void updateDropHighlight(DesktopItem dragged, int col, int row, boolean show) {
+        if (!show || dropHighlightView == null) {
+            if (dropHighlightView != null) dropHighlightView.setVisibility(View.GONE);
+            return;
+        }
+        DesktopItem occ = itemAtCell(col, row);
+        boolean intoFolder = occ != null && occ != dragged && occ.isFolder && !dragged.isFolder;
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(14));
+        bg.setColor(intoFolder ? 0x4436C98E : 0x336EA8FE);
+        bg.setStroke(dp(2), intoFolder ? 0xCC5FE8AF : 0xCC8AB4F8);
+        dropHighlightView.setBackground(bg);
+        int pad = dp(3);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                Math.max(dp(64), Math.round(cellW) - pad * 2),
+                Math.max(dp(64), Math.round(cellH) - pad * 2));
+        lp.leftMargin = Math.round(col * cellW) + pad;
+        lp.topMargin = Math.round(row * cellH) + pad;
+        dropHighlightView.setLayoutParams(lp);
+        dropHighlightView.setVisibility(View.VISIBLE);
+    }
+
+    private void attachTileTouch(final View tile, final DesktopItem item) {
+        final int[] canvasOrigin = new int[2];
+        final float[] state = new float[2]; // downRawX, downRawY
+        final boolean[] flags = new boolean[3]; // dragging, contextOpened, rightConsumed
+        final Runnable longPress = () -> {
+            flags[1] = true;
+            if (item.isFolder) showFolderContextMenu(item, state[0], state[1]);
+            else showAppContextMenu(item, state[0], state[1]);
+        };
+
+        tile.setOnTouchListener((v, e) -> {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    uiHandler.removeCallbacks(longPress);
+                    if ((e.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0) {
+                        flags[2] = true;
+                        flags[1] = true;
+                        if (item.isFolder) showFolderContextMenu(item, e.getRawX(), e.getRawY());
+                        else showAppContextMenu(item, e.getRawX(), e.getRawY());
+                        return true;
+                    }
+                    flags[0] = false;
+                    flags[1] = false;
+                    flags[2] = false;
+                    state[0] = e.getRawX();
+                    state[1] = e.getRawY();
+                    workspaceCanvas.getLocationOnScreen(canvasOrigin);
+                    uiHandler.postDelayed(longPress, 420);
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (flags[2]) return true;
+                    float dx = e.getRawX() - state[0];
+                    float dy = e.getRawY() - state[1];
+                    if (!flags[0] && !flags[1] && Math.hypot(dx, dy) > dp(8)) {
+                        uiHandler.removeCallbacks(longPress);
+                        flags[0] = true;
+                        tile.bringToFront();
+                        tile.setScaleX(1.06f);
+                        tile.setScaleY(1.06f);
+                        tile.setAlpha(0.92f);
+                    }
+                    if (flags[0]) {
+                        tile.setTranslationX(dx);
+                        tile.setTranslationY(dy);
+                        float lx = e.getRawX() - canvasOrigin[0];
+                        float ly = e.getRawY() - canvasOrigin[1];
+                        int hc = Math.max(0, Math.min(gridCols - 1, (int) (lx / cellW)));
+                        int hr = Math.max(0, Math.min(gridRows - 1, (int) (ly / cellH)));
+                        updateDropHighlight(item, hc, hr, true);
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    uiHandler.removeCallbacks(longPress);
+                    if (flags[2]) {
+                        flags[2] = false;
+                        return true;
+                    }
+                    if (flags[0]) {
+                        flags[0] = false;
+                        tile.setScaleX(1f);
+                        tile.setScaleY(1f);
+                        tile.setAlpha(1f);
+                        tile.setTranslationX(0f);
+                        tile.setTranslationY(0f);
+                        updateDropHighlight(item, 0, 0, false);
+                        if (e.getActionMasked() == MotionEvent.ACTION_UP) {
+                            float lx = e.getRawX() - canvasOrigin[0];
+                            float ly = e.getRawY() - canvasOrigin[1];
+                            int tc = Math.max(0, Math.min(gridCols - 1, (int) (lx / cellW)));
+                            int tr = Math.max(0, Math.min(gridRows - 1, (int) (ly / cellH)));
+                            DesktopItem occ = itemAtCell(tc, tr);
+                            if (occ == null) {
+                                item.col = tc;
+                                item.row = tr;
+                            } else if (occ != item) {
+                                if (occ.isFolder && !item.isFolder) {
+                                    if (!occ.pkgs.contains(item.pkg)) occ.pkgs.add(item.pkg);
+                                    items.remove(item);
+                                } else {
+                                    int oc = item.col, or = item.row;
+                                    item.col = occ.col;
+                                    item.row = occ.row;
+                                    occ.col = oc;
+                                    occ.row = or;
+                                }
+                            }
+                            saveLayout();
+                            renderGrid();
+                        }
+                    } else if (!flags[1] && e.getActionMasked() == MotionEvent.ACTION_UP) {
+                        if (item.isFolder) showFolderOverlay(item);
+                        else launchApp(item.pkg);
+                    }
+                    return true;
+            }
+            return false;
+        });
+    }
+
+    private void attachCanvasTouch(View canvas) {
+        final float[] down = new float[2];
+        final boolean[] suppressed = new boolean[1];
+        final Runnable longPress = () -> {
+            if (!suppressed[0]) {
+                suppressed[0] = true;
+                showCustomizeMenu(down[0], down[1]);
+            }
+        };
+        canvas.setOnTouchListener((v, e) -> {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    uiHandler.removeCallbacks(longPress);
+                    if ((e.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0) {
+                        suppressed[0] = true;
+                        showCustomizeMenu(e.getRawX(), e.getRawY());
+                        return true;
+                    }
+                    down[0] = e.getRawX();
+                    down[1] = e.getRawY();
+                    suppressed[0] = false;
+                    uiHandler.postDelayed(longPress, 420);
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (!suppressed[0] && Math.hypot(e.getRawX() - down[0], e.getRawY() - down[1]) > dp(12)) {
+                        suppressed[0] = true;
+                        uiHandler.removeCallbacks(longPress);
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    uiHandler.removeCallbacks(longPress);
+                    return true;
+            }
+            return false;
+        });
     }
 
     private View buildAppTile(final DesktopItem item) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setGravity(Gravity.CENTER_HORIZONTAL);
-        box.setPadding(dp(4), dp(6), dp(4), dp(6));
+        box.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.TOP);
+        box.setPadding(dp(4), dp(6), dp(4), dp(4));
 
-        ImageView iv = new ImageView(this);
-        Bitmap bmp = loadAppBitmap(this, item.pkg);
-        if (bmp != null) iv.setImageBitmap(bmp);
-        else iv.setImageResource(android.R.drawable.sym_def_app_icon);
+        final ImageView iv = new ImageView(this);
+        Bitmap bmp = peekAppBitmap(item.pkg);
+        if (bmp != null) {
+            iv.setImageBitmap(bmp);
+        } else {
+            iv.setImageResource(android.R.drawable.sym_def_app_icon);
+            iv.setTag(item.pkg);
+            final String pkg = item.pkg;
+            SHEET_IO.execute(() -> {
+                final Bitmap loaded = loadAppBitmap(getApplicationContext(), pkg);
+                if (loaded == null) return;
+                uiHandler.post(() -> {
+                    if (!isFinishing() && !isDestroyed() && pkg.equals(iv.getTag())) {
+                        iv.setImageBitmap(loaded);
+                    }
+                });
+            });
+        }
         box.addView(iv, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
-        TextView lbl = styledLabel(loadAppLabel(this, item.pkg));
-        box.addView(lbl);
-
-        box.setOnClickListener(v -> launchApp(item.pkg));
-        box.setOnLongClickListener(v -> { showAppContextMenu(item); return true; });
+        box.addView(styledLabel(loadAppLabel(this, item.pkg)));
         return box;
     }
 
     private View buildFolderTile(final DesktopItem folder) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setGravity(Gravity.CENTER_HORIZONTAL);
-        box.setPadding(dp(4), dp(6), dp(4), dp(6));
+        box.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.TOP);
+        box.setPadding(dp(4), dp(6), dp(4), dp(4));
 
         GridLayout mini = new GridLayout(this);
         mini.setColumnCount(2);
@@ -782,10 +1074,24 @@ public class DesktopHomeActivity extends Activity {
 
         int count = Math.min(4, folder.pkgs.size());
         for (int i = 0; i < 4; i++) {
-            ImageView iv = new ImageView(this);
+            final ImageView iv = new ImageView(this);
             if (i < count) {
-                Bitmap b = loadAppBitmap(this, folder.pkgs.get(i));
-                if (b != null) iv.setImageBitmap(b);
+                final String pkg = folder.pkgs.get(i);
+                Bitmap b = peekAppBitmap(pkg);
+                if (b != null) {
+                    iv.setImageBitmap(b);
+                } else {
+                    iv.setTag(pkg);
+                    SHEET_IO.execute(() -> {
+                        final Bitmap loaded = loadAppBitmap(getApplicationContext(), pkg);
+                        if (loaded == null) return;
+                        uiHandler.post(() -> {
+                            if (!isFinishing() && !isDestroyed() && pkg.equals(iv.getTag())) {
+                                iv.setImageBitmap(loaded);
+                            }
+                        });
+                    });
+                }
             }
             GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
             glp.width = dp(17);
@@ -795,9 +1101,6 @@ public class DesktopHomeActivity extends Activity {
         }
         box.addView(mini, new LinearLayout.LayoutParams(dp(48), dp(48)));
         box.addView(styledLabel(folder.title));
-
-        box.setOnClickListener(v -> showFolderOverlay(folder));
-        box.setOnLongClickListener(v -> { showFolderContextMenu(folder); return true; });
         return box;
     }
 
@@ -883,90 +1186,366 @@ public class DesktopHomeActivity extends Activity {
                 panelW, ViewGroup.LayoutParams.WRAP_CONTENT);
         plp.gravity = Gravity.CENTER;
         folderOverlay.addView(panel, plp);
-        root.addView(folderOverlay, new FrameLayout.LayoutParams(
+        modalLayer.addView(folderOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
     private void closeFolderOverlay() {
         if (folderOverlay != null) {
-            root.removeView(folderOverlay);
+            modalLayer.removeView(folderOverlay);
             folderOverlay = null;
         }
         openFolder = null;
     }
 
-    private void showCustomizeMenu() {
-        final String[] opts = {"Add Widget…", "Arrange Widgets", "Pin Apps to Desktop…", "New Folder…",
-                "Sync from Phone Home"};
-        new AlertDialog.Builder(this)
-                .setTitle("Customize Desktop")
-                .setItems(opts, (dialog, which) -> {
-                    if (which == 0) widgets.showPicker();
-                    else if (which == 1) widgets.setArranging(true);
-                    else if (which == 2) promptPinApps();
-                    else if (which == 3) promptNewFolder();
-                    else {
-                        importFromPhoneSeed(true);
-                        renderGrid();
-                    }
-                })
-                .show();
+    /** Floating dark-glass context popover in modalLayer (zero legacy light dialogs). */
+    private void showContextPopover(float rawX, float rawY, String title, String[] labels, Runnable[] actions) {
+        clearModals();
+        final FrameLayout overlay = new FrameLayout(this);
+        overlay.setOnClickListener(v -> modalLayer.removeView(overlay));
+
+        LinearLayout menu = new LinearLayout(this);
+        menu.setOrientation(LinearLayout.VERTICAL);
+        menu.setPadding(dp(8), dp(8), dp(8), dp(8));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(14));
+        bg.setColor(0xF61E212B);
+        bg.setStroke(dp(1), 0x3AFFFFFF);
+        menu.setBackground(bg);
+        menu.setClickable(true);
+
+        if (title != null && !title.isEmpty()) {
+            TextView hdr = new TextView(this);
+            hdr.setText(title);
+            hdr.setTextColor(0xFF9EA4B3);
+            hdr.setTextSize(11);
+            hdr.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            hdr.setSingleLine(true);
+            hdr.setEllipsize(TextUtils.TruncateAt.END);
+            hdr.setPadding(dp(10), dp(4), dp(10), dp(6));
+            menu.addView(hdr);
+        }
+
+        for (int i = 0; i < labels.length; i++) {
+            final Runnable act = actions[i];
+            TextView row = new TextView(this);
+            row.setText(labels[i]);
+            row.setTextColor(Color.WHITE);
+            row.setTextSize(13.5f);
+            row.setPadding(dp(10), dp(9), dp(10), dp(9));
+            GradientDrawable rbg = new GradientDrawable();
+            rbg.setCornerRadius(dp(9));
+            rbg.setColor(0xFF282C3A);
+            row.setBackground(rbg);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.topMargin = dp(4);
+            row.setLayoutParams(rlp);
+            row.setOnClickListener(v -> {
+                modalLayer.removeView(overlay);
+                act.run();
+            });
+            menu.addView(row);
+        }
+
+        int menuW = dp(224);
+        menu.measure(
+                View.MeasureSpec.makeMeasureSpec(menuW, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int menuH = Math.max(dp(100), menu.getMeasuredHeight());
+        int wPx = getResources().getDisplayMetrics().widthPixels;
+        int hPx = getResources().getDisplayMetrics().heightPixels;
+        int left = Math.max(dp(12), Math.min(Math.round(rawX), wPx - menuW - dp(12)));
+        int top = Math.max(dp(36), Math.min(Math.round(rawY), hPx - menuH - dp(64)));
+
+        FrameLayout.LayoutParams mlp = new FrameLayout.LayoutParams(menuW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mlp.leftMargin = left;
+        mlp.topMargin = top;
+        overlay.addView(menu, mlp);
+        modalLayer.addView(overlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
-    private void showAppContextMenu(final DesktopItem appItem) {
-        final String[] opts = {"Open", "Move into Folder…", "Remove from Desktop"};
-        new AlertDialog.Builder(this)
-                .setTitle(loadAppLabel(this, appItem.pkg))
-                .setItems(opts, (dialog, which) -> {
-                    if (which == 0) {
-                        launchApp(appItem.pkg);
-                    } else if (which == 1) {
-                        promptMoveAppToFolder(appItem);
-                    } else {
-                        items.remove(appItem);
-                        saveLayout();
-                        renderGrid();
-                    }
-                })
-                .show();
+    private void showInputSheet(String title, String initialText, String hint, String positiveLabel,
+                                final Consumer<String> onConfirm) {
+        clearModals();
+        final FrameLayout overlay = new FrameLayout(this);
+        overlay.setBackgroundColor(0x72000000);
+        overlay.setOnClickListener(v -> modalLayer.removeView(overlay));
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(18));
+        bg.setColor(0xF41B1D24);
+        bg.setStroke(dp(1), 0x38FFFFFF);
+        card.setBackground(bg);
+        card.setPadding(dp(18), dp(16), dp(18), dp(16));
+        card.setClickable(true);
+
+        TextView tv = new TextView(this);
+        tv.setText(title);
+        tv.setTextColor(Color.WHITE);
+        tv.setTextSize(16.5f);
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        card.addView(tv);
+
+        final EditText et = new EditText(this);
+        if (initialText != null) et.setText(initialText);
+        if (hint != null) et.setHint(hint);
+        et.setHintTextColor(0xFF9096A6);
+        et.setTextColor(Color.WHITE);
+        et.setTextSize(14);
+        et.setSingleLine(true);
+        et.setPadding(dp(12), dp(9), dp(12), dp(9));
+        GradientDrawable ebg = new GradientDrawable();
+        ebg.setCornerRadius(dp(12));
+        ebg.setColor(0xFF282B36);
+        ebg.setStroke(dp(1), 0x33FFFFFF);
+        et.setBackground(ebg);
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        elp.topMargin = dp(12);
+        elp.bottomMargin = dp(16);
+        card.addView(et, elp);
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        btns.setGravity(Gravity.END);
+        TextView cancel = panelPill("Cancel", 0xFF2D313D, v -> modalLayer.removeView(overlay));
+        TextView ok = panelPill(positiveLabel, 0xFF2E5BCE, v -> {
+            String val = et.getText() != null ? et.getText().toString().trim() : "";
+            modalLayer.removeView(overlay);
+            onConfirm.accept(val);
+        });
+        ((LinearLayout.LayoutParams) ok.getLayoutParams()).leftMargin = dp(8);
+        btns.addView(cancel);
+        btns.addView(ok);
+        card.addView(btns);
+
+        int wPx = getResources().getDisplayMetrics().widthPixels;
+        int cardW = Math.min(dp(380), Math.max(dp(280), wPx - dp(48)));
+        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.gravity = Gravity.CENTER;
+        overlay.addView(card, clp);
+        modalLayer.addView(overlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        et.requestFocus();
     }
 
-    private void showFolderContextMenu(final DesktopItem folder) {
-        final String[] opts = {"Open Folder", "Rename Folder", "Edit Folder Apps…", "Delete Folder"};
-        new AlertDialog.Builder(this)
-                .setTitle(folder.title)
-                .setItems(opts, (dialog, which) -> {
-                    if (which == 0) showFolderOverlay(folder);
-                    else if (which == 1) promptRenameFolder(folder);
-                    else if (which == 2) promptEditFolderApps(folder);
-                    else {
-                        items.remove(folder);
-                        closeFolderOverlay();
-                        saveLayout();
-                        renderGrid();
+    private void showAppMultiSelectSheet(String title, Set<String> preselected, final Consumer<Set<String>> onApply) {
+        clearModals();
+        final Set<String> selected = new LinkedHashSet<>(preselected);
+        final List<AppOption> all = installedApps();
+
+        final FrameLayout overlay = new FrameLayout(this);
+        overlay.setBackgroundColor(0x72000000);
+        overlay.setOnClickListener(v -> modalLayer.removeView(overlay));
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(20));
+        bg.setColor(0xF41B1D24);
+        bg.setStroke(dp(1), 0x38FFFFFF);
+        card.setBackground(bg);
+        card.setPadding(dp(18), dp(14), dp(18), dp(16));
+        card.setClickable(true);
+
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        TextView tv = new TextView(this);
+        tv.setText(title);
+        tv.setTextColor(Color.WHITE);
+        tv.setTextSize(16.5f);
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        tv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        hdr.addView(tv);
+        hdr.addView(smallBtn("✕", v -> modalLayer.removeView(overlay)));
+        card.addView(hdr);
+
+        final EditText search = new EditText(this);
+        search.setHint("Search apps…");
+        search.setHintTextColor(0xFF9096A6);
+        search.setTextColor(Color.WHITE);
+        search.setTextSize(13.5f);
+        search.setSingleLine(true);
+        search.setPadding(dp(12), dp(8), dp(12), dp(8));
+        GradientDrawable sbg = new GradientDrawable();
+        sbg.setCornerRadius(dp(12));
+        sbg.setColor(0xFF282B36);
+        sbg.setStroke(dp(1), 0x33FFFFFF);
+        search.setBackground(sbg);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = dp(10);
+        slp.bottomMargin = dp(10);
+        card.addView(search, slp);
+
+        ScrollView sv = new ScrollView(this);
+        final LinearLayout listBox = new LinearLayout(this);
+        listBox.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(listBox, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        int listH = Math.min(dp(380), Math.round(getResources().getDisplayMetrics().heightPixels * 0.52f));
+        card.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, listH));
+
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.END);
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        flp.topMargin = dp(12);
+        footer.setLayoutParams(flp);
+        TextView cancel = panelPill("Cancel", 0xFF2D313D, v -> modalLayer.removeView(overlay));
+        TextView apply = panelPill("Apply", 0xFF2E5BCE, v -> {
+            modalLayer.removeView(overlay);
+            onApply.accept(selected);
+        });
+        ((LinearLayout.LayoutParams) apply.getLayoutParams()).leftMargin = dp(8);
+        footer.addView(cancel);
+        footer.addView(apply);
+        card.addView(footer);
+
+        final Runnable renderRows = new Runnable() {
+            @Override
+            public void run() {
+                String q = search.getText() != null ? search.getText().toString().trim().toLowerCase(Locale.ROOT) : "";
+                listBox.removeAllViews();
+                for (final AppOption opt : all) {
+                    if (!q.isEmpty()
+                            && !opt.label.toLowerCase(Locale.ROOT).contains(q)
+                            && !opt.pkg.toLowerCase(Locale.ROOT).contains(q)) {
+                        continue;
                     }
-                })
-                .show();
+                    final LinearLayout row = new LinearLayout(DesktopHomeActivity.this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setPadding(dp(10), dp(8), dp(10), dp(8));
+                    boolean isSel = selected.contains(opt.pkg);
+                    final GradientDrawable rbg = new GradientDrawable();
+                    rbg.setCornerRadius(dp(10));
+                    rbg.setColor(isSel ? 0xFF253252 : 0xFF252834);
+                    rbg.setStroke(dp(1), isSel ? 0xFF5C8AFF : 0x20FFFFFF);
+                    row.setBackground(rbg);
+                    LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    rlp.bottomMargin = dp(5);
+                    row.setLayoutParams(rlp);
+
+                    final ImageView iv = new ImageView(DesktopHomeActivity.this);
+                    Bitmap bmp = peekAppBitmap(opt.pkg);
+                    if (bmp != null) iv.setImageBitmap(bmp);
+                    else {
+                        iv.setImageResource(android.R.drawable.sym_def_app_icon);
+                        iv.setTag(opt.pkg);
+                        SHEET_IO.execute(() -> {
+                            Bitmap b = loadAppBitmap(getApplicationContext(), opt.pkg);
+                            if (b != null) runOnUiThread(() -> {
+                                if (opt.pkg.equals(iv.getTag())) iv.setImageBitmap(b);
+                            });
+                        });
+                    }
+                    row.addView(iv, new LinearLayout.LayoutParams(dp(28), dp(28)));
+
+                    TextView name = new TextView(DesktopHomeActivity.this);
+                    name.setText(opt.label);
+                    name.setTextColor(Color.WHITE);
+                    name.setTextSize(13.5f);
+                    name.setSingleLine(true);
+                    name.setEllipsize(TextUtils.TruncateAt.END);
+                    LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    nlp.leftMargin = dp(10);
+                    row.addView(name, nlp);
+
+                    final TextView checkPill = new TextView(DesktopHomeActivity.this);
+                    checkPill.setText(isSel ? "✓" : "");
+                    checkPill.setTextColor(Color.WHITE);
+                    checkPill.setTextSize(12);
+                    checkPill.setGravity(Gravity.CENTER);
+                    final GradientDrawable chkBg = new GradientDrawable();
+                    chkBg.setCornerRadius(dp(7));
+                    chkBg.setColor(isSel ? 0xFF2E5BCE : 0xFF343846);
+                    checkPill.setBackground(chkBg);
+                    row.addView(checkPill, new LinearLayout.LayoutParams(dp(24), dp(24)));
+
+                    row.setOnClickListener(v -> {
+                        boolean nowSel;
+                        if (selected.contains(opt.pkg)) {
+                            selected.remove(opt.pkg);
+                            nowSel = false;
+                        } else {
+                            selected.add(opt.pkg);
+                            nowSel = true;
+                        }
+                        rbg.setColor(nowSel ? 0xFF253252 : 0xFF252834);
+                        rbg.setStroke(dp(1), nowSel ? 0xFF5C8AFF : 0x20FFFFFF);
+                        checkPill.setText(nowSel ? "✓" : "");
+                        chkBg.setColor(nowSel ? 0xFF2E5BCE : 0xFF343846);
+                    });
+                    listBox.addView(row);
+                }
+            }
+        };
+        renderRows.run();
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) { renderRows.run(); }
+        });
+
+        int wPx = getResources().getDisplayMetrics().widthPixels;
+        int cardW = Math.min(dp(500), Math.max(dp(320), wPx - dp(48)));
+        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.gravity = Gravity.CENTER;
+        overlay.addView(card, clp);
+        modalLayer.addView(overlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private void showCustomizeMenu(float rawX, float rawY) {
+        showContextPopover(rawX, rawY, "Desktop",
+                new String[]{"Add Widget…", "All Apps", "New Folder…", "Pin Apps to Desktop…", "Sync from Phone Home"},
+                new Runnable[]{
+                        () -> widgets.showPicker(),
+                        this::openAppsDrawer,
+                        this::promptNewFolder,
+                        this::promptPinApps,
+                        () -> { importFromPhoneSeed(true); renderGrid(); }
+                });
+    }
+
+    private void showAppContextMenu(final DesktopItem appItem, float rawX, float rawY) {
+        showContextPopover(rawX, rawY, loadAppLabel(this, appItem.pkg),
+                new String[]{"Open", "Move into Folder…", "Remove from Desktop"},
+                new Runnable[]{
+                        () -> launchApp(appItem.pkg),
+                        () -> promptMoveAppToFolder(appItem),
+                        () -> { items.remove(appItem); saveLayout(); renderGrid(); }
+                });
+    }
+
+    private void showFolderContextMenu(final DesktopItem folder, float rawX, float rawY) {
+        showContextPopover(rawX, rawY, folder.title,
+                new String[]{"Open Folder", "Rename Folder", "Edit Folder Apps…", "Delete Folder"},
+                new Runnable[]{
+                        () -> showFolderOverlay(folder),
+                        () -> promptRenameFolder(folder),
+                        () -> promptEditFolderApps(folder),
+                        () -> { items.remove(folder); closeFolderOverlay(); saveLayout(); renderGrid(); }
+                });
     }
 
     private void promptRenameFolder(final DesktopItem folder) {
-        final EditText et = new EditText(this);
-        et.setText(folder.title);
-        et.setSingleLine(true);
-        new AlertDialog.Builder(this)
-                .setTitle("Rename Folder")
-                .setView(et)
-                .setPositiveButton("Save", (dialog, which) -> {
-                    String t = et.getText().toString().trim();
-                    if (!t.isEmpty()) {
-                        folder.title = t;
-                        saveLayout();
-                        renderGrid();
-                        if (openFolder == folder) showFolderOverlay(folder);
-                    }
-                })
-                .setNegativeButton("Cancel", null)
-                .show();
+        showInputSheet("Rename Folder", folder.title, "Folder name", "Save", t -> {
+            if (!t.isEmpty()) {
+                folder.title = t;
+                saveLayout();
+                renderGrid();
+                if (openFolder == folder) showFolderOverlay(folder);
+            }
+        });
     }
 
     private void promptMoveAppToFolder(final DesktopItem appItem) {
@@ -979,89 +1558,60 @@ public class DesktopHomeActivity extends Activity {
             }
         }
         names.add("+ New Folder…");
-        new AlertDialog.Builder(this)
-                .setTitle("Move " + loadAppLabel(this, appItem.pkg) + " to Folder")
-                .setItems(names.toArray(new String[0]), (dialog, which) -> {
-                    if (which < folders.size()) {
-                        DesktopItem f = folders.get(which);
-                        if (!f.pkgs.contains(appItem.pkg)) f.pkgs.add(appItem.pkg);
-                        items.remove(appItem);
-                        saveLayout();
-                        renderGrid();
-                    } else {
-                        final EditText et = new EditText(DesktopHomeActivity.this);
-                        et.setHint("Folder name");
-                        et.setSingleLine(true);
-                        new AlertDialog.Builder(DesktopHomeActivity.this)
-                                .setTitle("New Folder")
-                                .setView(et)
-                                .setPositiveButton("Create", (d2, w2) -> {
-                                    List<String> ps = new ArrayList<>();
-                                    ps.add(appItem.pkg);
-                                    items.remove(appItem);
-                                    items.add(0, DesktopItem.folder(et.getText().toString(), ps));
-                                    saveLayout();
-                                    renderGrid();
-                                })
-                                .setNegativeButton("Cancel", null)
-                                .show();
-                    }
-                })
-                .show();
+        Runnable[] acts = new Runnable[names.size()];
+        for (int i = 0; i < folders.size(); i++) {
+            final DesktopItem f = folders.get(i);
+            acts[i] = () -> {
+                if (!f.pkgs.contains(appItem.pkg)) f.pkgs.add(appItem.pkg);
+                items.remove(appItem);
+                saveLayout();
+                renderGrid();
+            };
+        }
+        acts[acts.length - 1] = () -> showInputSheet("New Folder", "", "Folder name", "Create", title -> {
+            List<String> ps = new ArrayList<>();
+            ps.add(appItem.pkg);
+            items.remove(appItem);
+            DesktopItem nf = DesktopItem.folder(title.isEmpty() ? "Folder" : title, ps);
+            nf.col = appItem.col;
+            nf.row = appItem.row;
+            items.add(0, nf);
+            saveLayout();
+            renderGrid();
+        });
+
+        int wPx = getResources().getDisplayMetrics().widthPixels;
+        int hPx = getResources().getDisplayMetrics().heightPixels;
+        showContextPopover(wPx * 0.5f - dp(112), hPx * 0.35f,
+                "Move " + loadAppLabel(this, appItem.pkg),
+                names.toArray(new String[0]), acts);
     }
 
     private void promptPinApps() {
-        final List<AppOption> all = installedApps();
         final Set<String> pinned = new HashSet<>();
         for (DesktopItem it : items) if (!it.isFolder) pinned.add(it.pkg);
-
-        final CharSequence[] labels = new CharSequence[all.size()];
-        final boolean[] checked = new boolean[all.size()];
-        for (int i = 0; i < all.size(); i++) {
-            labels[i] = all.get(i).label;
-            checked[i] = pinned.contains(all.get(i).pkg);
-        }
-
-        new AlertDialog.Builder(this)
-                .setTitle("Pin Apps to Desktop")
-                .setMultiChoiceItems(labels, checked, (d, which, isChecked) -> checked[which] = isChecked)
-                .setPositiveButton("Apply", (d, w) -> {
-                    Set<String> keep = new LinkedHashSet<>();
-                    for (int i = 0; i < all.size(); i++) {
-                        if (checked[i]) keep.add(all.get(i).pkg);
-                    }
-                    List<DesktopItem> next = new ArrayList<>();
-                    Set<String> already = new HashSet<>();
-                    for (DesktopItem it : items) {
-                        if (it.isFolder) next.add(it);
-                        else if (keep.contains(it.pkg) && already.add(it.pkg)) next.add(it);
-                    }
-                    for (String p : keep) {
-                        if (already.add(p)) next.add(DesktopItem.app(p));
-                    }
-                    items.clear();
-                    items.addAll(next);
-                    saveLayout();
-                    renderGrid();
-                })
-                .setNegativeButton("Cancel", null)
-                .show();
+        showAppMultiSelectSheet("Pin Apps to Desktop", pinned, keep -> {
+            List<DesktopItem> next = new ArrayList<>();
+            Set<String> already = new HashSet<>();
+            for (DesktopItem it : items) {
+                if (it.isFolder) next.add(it);
+                else if (keep.contains(it.pkg) && already.add(it.pkg)) next.add(it);
+            }
+            for (String p : keep) {
+                if (already.add(p)) next.add(DesktopItem.app(p));
+            }
+            items.clear();
+            items.addAll(next);
+            saveLayout();
+            renderGrid();
+        });
     }
 
     private void promptNewFolder() {
-        final EditText et = new EditText(this);
-        et.setHint("Folder name");
-        et.setSingleLine(true);
-        new AlertDialog.Builder(this)
-                .setTitle("New Folder")
-                .setView(et)
-                .setPositiveButton("Pick Apps", (d, w) -> {
-                    final String title = et.getText().toString().trim();
-                    final DesktopItem f = DesktopItem.folder(title.isEmpty() ? "Folder" : title, null);
-                    promptEditFolderApps(f, true);
-                })
-                .setNegativeButton("Cancel", null)
-                .show();
+        showInputSheet("New Folder", "", "Folder name", "Pick Apps", title -> {
+            final DesktopItem f = DesktopItem.folder(title.isEmpty() ? "Folder" : title, null);
+            promptEditFolderApps(f, true);
+        });
     }
 
     private void promptEditFolderApps(DesktopItem folder) {
@@ -1069,34 +1619,19 @@ public class DesktopHomeActivity extends Activity {
     }
 
     private void promptEditFolderApps(final DesktopItem folder, final boolean addIfNonEmpty) {
-        final List<AppOption> all = installedApps();
-        final Set<String> cur = new HashSet<>(folder.pkgs);
-        final CharSequence[] labels = new CharSequence[all.size()];
-        final boolean[] checked = new boolean[all.size()];
-        for (int i = 0; i < all.size(); i++) {
-            labels[i] = all.get(i).label;
-            checked[i] = cur.contains(all.get(i).pkg);
-        }
-        new AlertDialog.Builder(this)
-                .setTitle(folder.title + " — Select Apps")
-                .setMultiChoiceItems(labels, checked, (d, which, isChecked) -> checked[which] = isChecked)
-                .setPositiveButton("Save", (d, w) -> {
-                    folder.pkgs.clear();
-                    for (int i = 0; i < all.size(); i++) {
-                        if (checked[i]) folder.pkgs.add(all.get(i).pkg);
-                    }
-                    if (addIfNonEmpty && !folder.pkgs.isEmpty() && !items.contains(folder)) {
-                        items.add(0, folder);
-                    } else if (!addIfNonEmpty && folder.pkgs.isEmpty()) {
-                        items.remove(folder);
-                        closeFolderOverlay();
-                    }
-                    saveLayout();
-                    renderGrid();
-                    if (openFolder == folder && items.contains(folder)) showFolderOverlay(folder);
-                })
-                .setNegativeButton("Cancel", null)
-                .show();
+        showAppMultiSelectSheet(folder.title + " — Select Apps", new HashSet<>(folder.pkgs), keep -> {
+            folder.pkgs.clear();
+            folder.pkgs.addAll(keep);
+            if (addIfNonEmpty && !folder.pkgs.isEmpty() && !items.contains(folder)) {
+                items.add(0, folder);
+            } else if (!addIfNonEmpty && folder.pkgs.isEmpty()) {
+                items.remove(folder);
+                closeFolderOverlay();
+            }
+            saveLayout();
+            renderGrid();
+            if (openFolder == folder && items.contains(folder)) showFolderOverlay(folder);
+        });
     }
 
     private List<AppOption> installedApps() {
@@ -1192,11 +1727,11 @@ public class DesktopHomeActivity extends Activity {
         Bitmap cached = ICON_CACHE.get(pkg);
         if (cached != null) return cached;
         try {
-            android.graphics.drawable.Drawable d = ctx.getPackageManager().getApplicationIcon(pkg);
+            Drawable d = ctx.getPackageManager().getApplicationIcon(pkg);
             if (d == null) return null;
             int sz = 96;
             Bitmap b = Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888);
-            android.graphics.Canvas c = new android.graphics.Canvas(b);
+            Canvas c = new Canvas(b);
             d.setBounds(0, 0, sz, sz);
             d.draw(c);
             ICON_CACHE.put(pkg, b);

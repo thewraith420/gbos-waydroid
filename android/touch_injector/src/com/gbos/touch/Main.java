@@ -364,6 +364,8 @@ public class Main {
 
     static void serve(Socket s, java.io.InputStream raw, String token) {
         CONN_PEER_IP.set(s.getInetAddress().getHostAddress());
+        boolean usedTouch = false;
+        boolean usedKeys = false;
         try {
             s.setTcpNoDelay(true);
             BufferedReader in = new BufferedReader(new InputStreamReader(raw));
@@ -396,7 +398,7 @@ public class Main {
                 ShellCast.updateHost(s.getInetAddress().getHostAddress(), false);
                 String v = p[1];
                 try {
-                    if (v.equals("ping")) { out.write("pong v54 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol applocal multipc appspull multipcnotifs offstagenotif offstagetakeover offstagephonetakeover netmove peerfind offstagemovetask desktopwindows widgetbind desktop300 desktopnav\n".getBytes()); out.flush(); }
+                    if (v.equals("ping")) { out.write("pong v55 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol applocal multipc appspull multipcnotifs offstagenotif offstagetakeover offstagephonetakeover netmove peerfind offstagemovetask desktopwindows widgetbind desktop300 desktopnav rightclick\n".getBytes()); out.flush(); }
                     else if (v.equals("target") && p.length >= 3) {
                         if ("mirror".equals(p[2])) {
                             CONN_TARGET.set(1);
@@ -525,13 +527,14 @@ public class Main {
                         out.flush();
                     }
                     else if (v.equals("close") && p.length >= 3) { closePackage(p[2]); out.write("ok\n".getBytes()); out.flush(); }
-                    else if (v.equals("D") && p.length >= 5 && offstageInputAllowed() && wakeIfDozing()) down(Integer.parseInt(p[2]), f(p[3]), f(p[4]));
-                    else if (v.equals("M") && p.length >= 5 && offstageInputAllowed()) move(Integer.parseInt(p[2]), f(p[3]), f(p[4]));
-                    else if (v.equals("U") && p.length >= 5 && offstageInputAllowed()) up(Integer.parseInt(p[2]), f(p[3]), f(p[4]));
+                    else if (v.equals("D") && p.length >= 5 && offstageInputAllowed() && wakeIfDozing()) { usedTouch = true; down(Integer.parseInt(p[2]), f(p[3]), f(p[4])); }
+                    else if (v.equals("M") && p.length >= 5 && offstageInputAllowed()) { usedTouch = true; move(Integer.parseInt(p[2]), f(p[3]), f(p[4])); }
+                    else if (v.equals("U") && p.length >= 5 && offstageInputAllowed()) { usedTouch = true; up(Integer.parseInt(p[2]), f(p[3]), f(p[4])); }
                     else if (v.equals("S") && p.length >= 6 && offstageInputAllowed() && wakeIfDozing()) injectScroll(f(p[2]), f(p[3]), f(p[4]), f(p[5]));
-                    else if (v.equals("C") && offstageInputAllowed()) synchronized (fingers) { cancelAll(); }
-                    else if (v.equals("K") && p.length >= 5 && offstageInputAllowed() && ("1".equals(p[2]) || wakeIfDozing())) injectKey(Integer.parseInt(p[2]), Integer.parseInt(p[3]), Integer.parseInt(p[4]), p.length >= 6 ? Integer.parseInt(p[5]) : 0);
-                    else if (v.equals("KC") && offstageInputAllowed()) synchronized (heldKeys) { cancelAllKeys(); }
+                    else if (v.equals("R") && p.length >= 4 && offstageInputAllowed() && wakeIfDozing()) { usedTouch = true; injectRightClick(f(p[2]), f(p[3])); }
+                    else if (v.equals("C") && offstageInputAllowed()) { usedTouch = true; synchronized (fingers) { cancelAll(); } }
+                    else if (v.equals("K") && p.length >= 5 && offstageInputAllowed() && ("1".equals(p[2]) || wakeIfDozing())) { usedKeys = true; injectKey(Integer.parseInt(p[2]), Integer.parseInt(p[3]), Integer.parseInt(p[4]), p.length >= 6 ? Integer.parseInt(p[5]) : 0); }
+                    else if (v.equals("KC") && offstageInputAllowed()) { usedKeys = true; synchronized (heldKeys) { cancelAllKeys(); } }
                 } catch (Throwable t) {
                     System.out.println("bad line '" + line + "': " + t);
                 }
@@ -541,8 +544,10 @@ public class Main {
         } finally {
             // The laptop went away mid-gesture or mid-key: never leave a finger or modifier down (unless taken over).
             boolean ownInput = offstageInputAllowed();
-            if (ownInput) {
+            if (ownInput && usedTouch) {
                 synchronized (fingers) { cancelAll(); }
+            }
+            if (ownInput && usedKeys) {
                 synchronized (heldKeys) { cancelAllKeys(); }
             }
             CONN_TARGET.remove();
@@ -779,11 +784,14 @@ public class Main {
                     desktopNavDownY = scaledY;
                     return;
                 }
-                boolean checkDeskLauncher = ShellCast.desktopLauncherFocused();
-                if (!checkDeskLauncher && isDesk && deskD >= 0) {
-                    String dTop = topPackageOnDisplay(deskD);
-                    checkDeskLauncher = (dTop == null || "com.google.android.apps.nexuslauncher".equals(dTop)
-                            || "com.android.launcher3".equals(dTop));
+                boolean checkDeskLauncher = false;
+                if (new java.io.File(DesktopSupport.STOCK_HOME_FLAG).exists()) {
+                    checkDeskLauncher = ShellCast.desktopLauncherFocused();
+                    if (!checkDeskLauncher && isDesk && deskD >= 0) {
+                        String dTop = topPackageOnDisplay(deskD);
+                        checkDeskLauncher = (dTop == null || "com.google.android.apps.nexuslauncher".equals(dTop)
+                                || "com.android.launcher3".equals(dTop));
+                    }
                 }
                 if (checkDeskLauncher && vh > 0 && scaledY < vh * 0.81f) {
                     desktopWallpaperDownY = scaledY;
@@ -941,6 +949,56 @@ public class Main {
         }
     }
 
+    private static void injectRightClick(float x, float y) {
+        synchronized (fingers) {
+            if (!fingers.isEmpty()) cancelAll();
+        }
+        float k = resolvedScale();
+        float sx = x * k, sy = y * k;
+        PointerProperties[] props = new PointerProperties[1];
+        PointerProperties pp = new PointerProperties();
+        pp.id = 0;
+        pp.toolType = MotionEvent.TOOL_TYPE_MOUSE;
+        props[0] = pp;
+        PointerCoords[] coords = new PointerCoords[1];
+        PointerCoords pc = new PointerCoords();
+        pc.x = sx;
+        pc.y = sy;
+        pc.pressure = 1f;
+        pc.size = 1f;
+        coords[0] = pc;
+        long downT = SystemClock.uptimeMillis();
+        MotionEvent[] evs = new MotionEvent[4];
+        evs[0] = MotionEvent.obtain(downT, downT, MotionEvent.ACTION_DOWN, 1, props, coords,
+                0, MotionEvent.BUTTON_SECONDARY, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+        evs[1] = MotionEvent.obtain(downT, downT, MotionEvent.ACTION_BUTTON_PRESS, 1, props, coords,
+                0, MotionEvent.BUTTON_SECONDARY, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+        evs[1].setActionButton(MotionEvent.BUTTON_SECONDARY);
+        PointerCoords[] upCoords = new PointerCoords[1];
+        PointerCoords upPc = new PointerCoords();
+        upPc.x = sx;
+        upPc.y = sy;
+        upPc.pressure = 0f;
+        upPc.size = 1f;
+        upCoords[0] = upPc;
+        evs[2] = MotionEvent.obtain(downT, downT + 10, MotionEvent.ACTION_BUTTON_RELEASE, 1, props, upCoords,
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+        evs[2].setActionButton(MotionEvent.BUTTON_SECONDARY);
+        evs[3] = MotionEvent.obtain(downT, downT + 10, MotionEvent.ACTION_UP, 1, props, upCoords,
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+        for (MotionEvent ev : evs) {
+            target(ev, 0);
+            try {
+                inject.invoke(inputManager, ev, 0 /* INJECT_INPUT_EVENT_MODE_ASYNC */);
+                injected++;
+            } catch (Throwable t) {
+                System.out.println("right-click inject failed: " + t);
+            } finally {
+                ev.recycle();
+            }
+        }
+    }
+
     /** Caller holds the fingers lock. Builds one MotionEvent holding every active finger. */
     private static void send(int action, long eventTime) {
         int n = fingers.size();
@@ -961,6 +1019,9 @@ public class Main {
         MotionEvent ev = MotionEvent.obtain(downTime, eventTime, action, n, props, coords,
                 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
         target(ev, 0);
+        if (resolvedDisplayId() < 0 && action == MotionEvent.ACTION_CANCEL && activeFingerDisplay >= 0 && setDisplayId != null) {
+            try { setDisplayId.invoke(ev, activeFingerDisplay); } catch (Throwable ignored) {}
+        }
         try {
             inject.invoke(inputManager, ev, 0 /* INJECT_INPUT_EVENT_MODE_ASYNC */);
             injected++;

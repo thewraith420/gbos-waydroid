@@ -655,11 +655,15 @@ class OffstageViewerApp(Adw.Application):
         drag.connect("cancel", self._on_drag_cancel)
         self.picture.add_controller(drag)
 
-        for back_btn in (3, 8):
-            back_click = Gtk.GestureClick.new()
-            back_click.set_button(back_btn)
-            back_click.connect("pressed", self._on_back_press)
-            self.picture.add_controller(back_click)
+        back_btn_click = Gtk.GestureClick.new()
+        back_btn_click.set_button(8)
+        back_btn_click.connect("pressed", self._on_back_press)
+        self.picture.add_controller(back_btn_click)
+
+        right_click = Gtk.GestureClick.new()
+        right_click.set_button(3)
+        right_click.connect("pressed", self._on_right_click if self.mode == "desktop" else self._on_back_press)
+        self.picture.add_controller(right_click)
 
         motion = Gtk.EventControllerMotion.new()
         motion.connect("enter", self._on_motion)
@@ -750,6 +754,14 @@ class OffstageViewerApp(Adw.Application):
     def _on_back_press(self, gesture, _n, _x, _y):
         gesture.set_state(Gtk.EventSequenceState.CLAIMED)
         self._send_back()
+
+    def _on_right_click(self, gesture, _n, x, y):
+        pt = self._widget_to_stream(x, y, clamp=False)
+        if pt is None:
+            return
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        self.picture.grab_focus()
+        self.offstage_conn.send(f"R {pt[0]} {pt[1]}")
 
     def _stream_scale(self):
         aw = self.picture.get_width()
