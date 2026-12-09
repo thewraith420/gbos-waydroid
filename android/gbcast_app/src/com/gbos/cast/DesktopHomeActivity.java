@@ -116,6 +116,18 @@ public class DesktopHomeActivity extends Activity {
         }
     }
 
+    private static final class TileBox extends LinearLayout {
+        TileBox(Context ctx) {
+            super(ctx);
+            setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent ev) {
+            return true;
+        }
+    }
+
     private FrameLayout root;
     private LinearLayout mainCol;
     private FrameLayout workspaceCanvas;
@@ -909,20 +921,25 @@ public class DesktopHomeActivity extends Activity {
                         else showAppContextMenu(item, e.getRawX(), e.getRawY());
                         return true;
                     }
+                    if (tile.getParent() != null) tile.getParent().requestDisallowInterceptTouchEvent(true);
                     flags[0] = false;
                     flags[1] = false;
                     flags[2] = false;
                     state[0] = e.getRawX();
                     state[1] = e.getRawY();
                     workspaceCanvas.getLocationOnScreen(canvasOrigin);
-                    uiHandler.postDelayed(longPress, 420);
+                    uiHandler.postDelayed(longPress, 500);
                     return true;
                 case MotionEvent.ACTION_MOVE:
                     if (flags[2]) return true;
                     float dx = e.getRawX() - state[0];
                     float dy = e.getRawY() - state[1];
-                    if (!flags[0] && !flags[1] && Math.hypot(dx, dy) > dp(8)) {
+                    if (!flags[0] && Math.hypot(dx, dy) > dp(6)) {
                         uiHandler.removeCallbacks(longPress);
+                        if (flags[1]) {
+                            clearModals();
+                            flags[1] = false;
+                        }
                         flags[0] = true;
                         tile.bringToFront();
                         tile.setScaleX(1.06f);
@@ -1027,7 +1044,7 @@ public class DesktopHomeActivity extends Activity {
     }
 
     private View buildAppTile(final DesktopItem item) {
-        LinearLayout box = new LinearLayout(this);
+        TileBox box = new TileBox(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.TOP);
         box.setPadding(dp(4), dp(6), dp(4), dp(4));
@@ -1057,7 +1074,7 @@ public class DesktopHomeActivity extends Activity {
     }
 
     private View buildFolderTile(final DesktopItem folder) {
-        LinearLayout box = new LinearLayout(this);
+        TileBox box = new TileBox(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.TOP);
         box.setPadding(dp(4), dp(6), dp(4), dp(4));
