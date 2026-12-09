@@ -17,11 +17,35 @@ import threading
 from pathlib import Path
 
 DESKTOP_ID = "gbos-continue.desktop"
-_BADGE_SVG = b"""<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
-<circle cx="32" cy="32" r="30" fill="#3584e4" stroke="#ffffff" stroke-width="4"/>
-<rect x="22" y="13" width="20" height="38" rx="4" fill="none" stroke="#ffffff" stroke-width="4"/>
-<line x1="29" y1="44" x2="35" y2="44" stroke="#ffffff" stroke-width="4" stroke-linecap="round"/>
-</svg>"""
+
+
+def _ring_colour(pb):
+    """A light shade of the icon's main colour, "#rrggbb", or None for an icon without one (grey, black and white).
+    The main colour is the hue that most strongly coloured pixels share; the shade keeps that hue at the lightness and
+    saturation of GBOS's ring for the Play Store (#f0d279 from its yellow)."""
+    import colorsys
+    from gi.repository import GdkPixbuf
+    small = pb.scale_simple(48, 48, GdkPixbuf.InterpType.BILINEAR)
+    px, n, rs = small.get_pixels(), small.get_n_channels(), small.get_rowstride()
+    bins = [0.0] * 36
+    hues = [[] for _ in range(36)]
+    for y in range(48):
+        for x in range(48):
+            i = y * rs + x * n
+            if n == 4 and px[i + 3] < 128:
+                continue
+            h, l, sat = colorsys.rgb_to_hls(px[i] / 255, px[i + 1] / 255, px[i + 2] / 255)
+            if sat < 0.35 or not 0.2 < l < 0.85:
+                continue
+            b = int(h * 36) % 36
+            bins[b] += sat
+            hues[b].append(h)
+    best = max(range(36), key=lambda b: bins[b])
+    if bins[best] < 20:                               # under ~1% of the icon really coloured
+        return None
+    h = sum(hues[best]) / len(hues[best])
+    r, g, b = colorsys.hls_to_rgb(h, 0.71, 0.8)
+    return "#%02x%02x%02x" % (round(r * 255), round(g * 255), round(b * 255))
 
 
 class ContinueDock:
@@ -91,30 +115,50 @@ class ContinueDock:
         return pkg.rsplit(".", 1)[-1]
 
     def _badged_icon(self, pkg):
-        """The app's icon with the blue phone badge in its bottom-right corner, as a PNG; falls back to the badge."""
+        """The Continue icon, drawn like GBOS's own Continue On in its taskbar (MEASURED 2026-12-09 from a GBOS
+        screenshot): the app's icon cut to a circle inside a ring in a light shade of the app's own colour (Play Store:
+        #f0d279, its yellow), and a blue phone badge on the ring at the bottom right. A PNG; just the ring and badge when the app has no icon. The ring sets it apart from GBOS's own
+        app launchers, which carry a corner badge too."""
+        import base64
         import gi
         gi.require_version("GdkPixbuf", "2.0")
         from gi.repository import GdkPixbuf
         self._icon_dir.mkdir(parents=True, exist_ok=True)
-        out = self._icon_dir / f"{pkg}.png"
+        out = self._icon_dir / f"{pkg}.ring.png"       # .ring: the earlier corner-badge PNGs are not reused
         src = self._apps_dir / "icons" / f"{pkg}.png"
         if out.exists() and src.exists() and out.stat().st_mtime >= src.stat().st_mtime:
             return out
         size = 128
-        canvas = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, size, size)
-        canvas.fill(0x00000000)
+        app = ""
+        ring = "#d8d8dc"                                 # no colour to take: a neutral light grey
         if src.exists():
-            app = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(src), size, size, True)
-            app.composite(canvas, 0, 0, size, size, 0, 0, 1, 1, GdkPixbuf.InterpType.BILINEAR, 255)
+            pb = GdkPixbuf.Pixbuf.new_from_file(str(src))
+            ring = _ring_colour(pb) or ring
+            # A full square (most phone icons) fills the inner circle like on the phone; an icon with its own shape
+            # (transparent corners) sits a little smaller on white so its edges are not cut.
+            full = not pb.get_has_alpha() or all(
+                pb.get_pixels()[y * pb.get_rowstride() + x * pb.get_n_channels() + 3] > 200
+                for x, y in ((0, 0), (pb.get_width() - 1, 0), (0, pb.get_height() - 1),
+                             (pb.get_width() - 1, pb.get_height() - 1)))
+            data = base64.b64encode(src.read_bytes()).decode()
+            d, o = (102, 13) if full else (80, 24)
+            app = (f'<image x="{o}" y="{o}" width="{d}" height="{d}" clip-path="url(#in)" '
+                   f'preserveAspectRatio="xMidYMid slice" href="data:image/png;base64,{data}"/>')
+        svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 128 128">
+<defs><clipPath id="in"><circle cx="64" cy="64" r="51"/></clipPath></defs>
+<circle cx="64" cy="64" r="63" fill="{ring}"/>
+<circle cx="64" cy="64" r="51" fill="#ffffff"/>
+{app}
+<circle cx="98" cy="94" r="23" fill="#1a73e8"/>
+<rect x="91" y="81.5" width="14" height="25" rx="3" fill="none" stroke="#ffffff" stroke-width="3"/>
+<line x1="96" y1="101" x2="100" y2="101" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round"/>
+</svg>""".encode()
         loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
-        loader.set_size(52, 52)
-        loader.write(_BADGE_SVG)
+        loader.set_size(size, size)
+        loader.write(svg)
         loader.close()
-        badge = loader.get_pixbuf()
-        bx = by = size - 52
-        badge.composite(canvas, bx, by, 52, 52, bx, by, 1, 1, GdkPixbuf.InterpType.BILINEAR, 255)
         tmp = out.with_suffix(".tmp")
-        canvas.savev(str(tmp), "png", [], [])
+        loader.get_pixbuf().savev(str(tmp), "png", [], [])
         os.replace(tmp, out)
         return out
 
