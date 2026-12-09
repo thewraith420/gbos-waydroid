@@ -536,6 +536,9 @@ class OffstageViewerApp(Adw.Application):
             Gtk.StyleContext.add_provider_for_display(
                 display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
             )
+            # Our own icons (icons/), so they look the same whatever icon theme the desktop has.
+            Gtk.IconTheme.get_for_display(display).add_search_path(
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons"))
 
         title = app_label(self.pkg, self.mode)
         self.win = Adw.ApplicationWindow(application=self)
@@ -574,7 +577,7 @@ class OffstageViewerApp(Adw.Application):
             hb.pack_end(self.size_btn)
             # The window's close button only closes the window (the app keeps running on the phone, background work
             # included); this one quits the app as well.
-            quit_btn = Gtk.Button.new_from_icon_name("application-exit-symbolic")
+            quit_btn = Gtk.Button.new_from_icon_name("gbos-quit-app-symbolic")
             quit_btn.set_tooltip_text("Quit app (closes the window and stops the app on the phone)")
             quit_btn.connect("clicked", lambda _b: self._quit_app())
             hb.pack_end(quit_btn)
