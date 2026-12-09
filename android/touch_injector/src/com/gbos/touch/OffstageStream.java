@@ -88,6 +88,15 @@ final class OffstageStream {
         return false;
     }
 
+    static int widthForDisplay(int d) {
+        if (d >= 0) {
+            for (Session s : SESSIONS.values()) {
+                if (s.active && s.displayId == d && s.curCapW > 0) return s.curCapW;
+            }
+        }
+        return VirtualScreen.width();
+    }
+
     static int heightForDisplay(int d) {
         if (d >= 0) {
             for (Session s : SESSIONS.values()) {
@@ -233,6 +242,17 @@ final class OffstageStream {
         if (s != null && !ownsSession(s, peerIp)) return;
         int d = (s != null && s.active && s.displayId >= 0) ? s.displayId : desktopDisplayId();
         if (d >= 0) DesktopSupport.openShadeAsync(d, true);
+    }
+
+    static void desktopActionIfOwner(String sid, String peerIp, String act) {
+        Session s = (sid != null && !sid.isEmpty()) ? SESSIONS.get(sanitizeSid(sid)) : null;
+        if (s != null && !ownsSession(s, peerIp)) return;
+        int d = (s != null && s.active && s.displayId >= 0) ? s.displayId : desktopDisplayId();
+        if (d < 0) return;
+        if ("back".equals(act)) DesktopWindows.backOnDesktopAsync(d);
+        else if ("home".equals(act)) DesktopWindows.homeOnDesktopAsync(d);
+        else if ("recents".equals(act)) DesktopWindows.recentsOnDesktopAsync(d);
+        else if ("apps".equals(act)) DesktopSupport.openAppsAsync(d, true);
     }
 
     static synchronized void stop(String sid) {
@@ -433,7 +453,10 @@ final class OffstageStream {
         }
 
         private int[] captureDims() {
-            if ("desktop".equals(mode) || "app".equals(mode)) {
+            if ("desktop".equals(mode)) {
+                int[] hd = ShellCast.desktopDensityDims(reqW, reqH, reqDpi, align16);
+                if (hd != null) return hd;
+            } else if ("app".equals(mode)) {
                 int[] hd = ShellCast.phoneDensityDims(reqW, reqH, reqDpi, align16);
                 if (hd != null) return hd;
             }

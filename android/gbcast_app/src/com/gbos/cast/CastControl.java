@@ -32,13 +32,24 @@ final class CastControl {
      * the pairing's link secret, so the secret itself never goes to whatever is listening on the port.
      */
     static String helper(Context c, String cmd) {
+        String reply = helperRaw(c, cmd, 6000);
+        return reply != null && reply.startsWith("cast ") ? reply : null;
+    }
+
+    /** Send a desktop window/task command ("desktop tasks <d>", "desktop focus <d> <id>", ...) over local HMAC. */
+    static String helperDesktop(Context c, String cmd) {
+        String reply = helperRaw(c, cmd, 1500);
+        return reply != null && reply.startsWith("desktop ") ? reply : null;
+    }
+
+    private static String helperRaw(Context c, String cmd, int timeoutMs) {
         String secret = c.getSharedPreferences(Link.PREFS, Context.MODE_PRIVATE).getString("secret", "");
         if (secret.isEmpty()) return null;
         try (Socket s = new Socket()) {
             s.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), Discovery.HELPER_PORT), 500);
-            s.setSoTimeout(6000);      // "cast start" may search the network first
+            s.setSoTimeout(timeoutMs);
             s.getOutputStream().write("local\n".getBytes(StandardCharsets.US_ASCII));
-            BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
+            BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
             String hello = in.readLine();
             if (hello == null || !hello.matches("nonce [0-9a-f]{32}")) return null;
             Mac m = Mac.getInstance("HmacSHA256");
@@ -48,7 +59,7 @@ final class CastControl {
                 mac.append(Character.forDigit((b >> 4) & 15, 16)).append(Character.forDigit(b & 15, 16));
             s.getOutputStream().write((cmd + " " + mac + "\n").getBytes(StandardCharsets.US_ASCII));
             String reply = in.readLine();
-            return reply != null && reply.startsWith("cast ") ? reply.trim() : null;
+            return reply != null ? reply.trim() : null;
         } catch (Exception e) {
             return null;
         }

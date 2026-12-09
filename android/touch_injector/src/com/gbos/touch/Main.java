@@ -318,6 +318,41 @@ public class Main {
             ShellCast.setPrivacy(cmd.endsWith(" on"));
         } else if ("cast audio laptop".equals(cmd) || "cast audio phone".equals(cmd)) {
             ShellCast.setCastAudio(cmd.endsWith(" laptop"));
+        } else if (cmd.startsWith("desktop ")) {
+            String[] dp = cmd.split("\\s+");
+            int d = dp.length >= 3 ? parseIntSafe(dp[2], -1) : -1;
+            int tid = dp.length >= 4 ? parseIntSafe(dp[3], -1) : -1;
+            if (d < 0) d = OffstageStream.desktopDisplayId();
+            if (d < 0 && ShellCast.isDesktopMode()) d = VirtualScreen.id();
+            if ("tasks".equals(dp.length >= 2 ? dp[1] : "")) {
+                out.write(("desktop tasks " + DesktopWindows.tasksJson(d) + "\n").getBytes("UTF-8"));
+                out.flush();
+                return;
+            }
+            if (dp.length >= 2) {
+                String op = dp[1];
+                if ("focus".equals(op) && tid >= 0) DesktopWindows.focusTask(d, tid);
+                else if ("toggle".equals(op) && tid >= 0) DesktopWindows.toggleTask(d, tid);
+                else if ("minimize".equals(op) && tid >= 0) DesktopWindows.minimizeTask(d, tid);
+                else if ("close".equals(op) && tid >= 0) DesktopWindows.closeTask(d, tid);
+                else if ("closeall".equals(op)) DesktopWindows.closeAllTasks(d);
+                else if ("home".equals(op)) DesktopWindows.homeOnDesktopAsync(d);
+                else if ("back".equals(op)) DesktopWindows.backOnDesktopAsync(d);
+                else if ("recents".equals(op)) DesktopSupport.openRecentsAsync(d, true);
+                else if ("apps".equals(op)) DesktopSupport.openAppsAsync(d, true);
+                else if ("shade".equals(op)) DesktopSupport.openShadeAsync(d, true);
+                else {
+                    out.write("denied\n".getBytes("US-ASCII"));
+                    out.flush();
+                    return;
+                }
+                out.write("desktop ok\n".getBytes("US-ASCII"));
+                out.flush();
+                return;
+            }
+            out.write("denied\n".getBytes("US-ASCII"));
+            out.flush();
+            return;
         } else if (!"cast status".equals(cmd)) {
             out.write("denied\n".getBytes("US-ASCII"));
             out.flush();
@@ -361,7 +396,7 @@ public class Main {
                 ShellCast.updateHost(s.getInetAddress().getHostAddress(), false);
                 String v = p[1];
                 try {
-                    if (v.equals("ping")) { out.write("pong v53 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol applocal multipc appspull multipcnotifs offstagenotif offstagetakeover offstagephonetakeover netmove peerfind offstagemovetask desktopwindows widgetbind\n".getBytes()); out.flush(); }
+                    if (v.equals("ping")) { out.write("pong v54 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol applocal multipc appspull multipcnotifs offstagenotif offstagetakeover offstagephonetakeover netmove peerfind offstagemovetask desktopwindows widgetbind desktop300 desktopnav\n".getBytes()); out.flush(); }
                     else if (v.equals("target") && p.length >= 3) {
                         if ("mirror".equals(p[2])) {
                             CONN_TARGET.set(1);
@@ -474,6 +509,9 @@ public class Main {
                                 OffstageStream.stopIfOwner(p[4], peerIp);
                             } else if ("shade".equals(act) && p.length >= 5) {
                                 OffstageStream.toggleShadeIfOwner(p[4], peerIp);
+                            } else if (("back".equals(act) || "home".equals(act) || "recents".equals(act) || "apps".equals(act))
+                                    && p.length >= 5) {
+                                OffstageStream.desktopActionIfOwner(p[4], peerIp, act);
                             }
                             out.write((OffstageStream.statusLine() + "\n").getBytes());
                             out.flush();
@@ -589,6 +627,20 @@ public class Main {
 
     private static void injectKey(int action, int keyCode, int metaState, int repeat) {
         if ((action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) || keyCode <= 0) return;
+        int targetD = resolvedDisplayId();
+        boolean isDeskKeyTarget = targetD >= 0
+                && (OffstageStream.isDesktopDisplay(targetD)
+                || (targetD == VirtualScreen.id() && ShellCast.isDesktopMode()));
+        if (isDeskKeyTarget && (keyCode == KeyEvent.KEYCODE_BACK
+                || keyCode == KeyEvent.KEYCODE_HOME
+                || keyCode == KeyEvent.KEYCODE_APP_SWITCH)) {
+            if (action == KeyEvent.ACTION_DOWN && repeat == 0) {
+                if (keyCode == KeyEvent.KEYCODE_BACK) DesktopWindows.backOnDesktopAsync(targetD);
+                else if (keyCode == KeyEvent.KEYCODE_HOME) DesktopWindows.homeOnDesktopAsync(targetD);
+                else DesktopWindows.recentsOnDesktopAsync(targetD);
+            }
+            return;
+        }
         LockPrompt.beforeKey(action, keyCode, metaState);
         synchronized (heldKeys) {
             long now = SystemClock.uptimeMillis();
@@ -638,6 +690,27 @@ public class Main {
         heldKeys.clear();
     }
 
+    static void injectRawKeyToDisplay(int displayId, int keyCode) {
+        if (displayId < 0 || keyCode <= 0 || inputManager == null || inject == null) return;
+        long now = SystemClock.uptimeMillis();
+        for (int action : new int[]{KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP}) {
+            KeyEvent ev = new KeyEvent(now, SystemClock.uptimeMillis(), action, keyCode, 0, 0,
+                    KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+            try {
+                if (setDisplayId == null) setDisplayId = android.view.InputEvent.class.getMethod("setDisplayId", int.class);
+                setDisplayId.invoke(ev, displayId);
+                inject.invoke(inputManager, ev, 0 /* INJECT_INPUT_EVENT_MODE_ASYNC */);
+                injected++;
+            } catch (Throwable t) {
+                System.out.println("raw desktop key inject failed: " + t);
+            }
+        }
+    }
+
+    private static int parseIntSafe(String s, int def) {
+        try { return Integer.parseInt(s); } catch (Exception e) { return def; }
+    }
+
     private static float f(String s) { return Float.parseFloat(s); }
 
     private static int indexOf(int id) {
@@ -663,6 +736,8 @@ public class Main {
     private static boolean desktopStatusBarTouch;
     private static float desktopStatusBarDownY;
     private static boolean desktopShadeTriggered;
+    private static int desktopNavTouch;      // 1=Back, 2=Home, 3=Recents
+    private static float desktopNavDownX, desktopNavDownY;
     private static int activeDesktopDisplay = -1;
 
     private static void down(int id, float x, float y) {
@@ -677,11 +752,14 @@ public class Main {
                 desktopWallpaperSuppressed = false;
                 desktopStatusBarTouch = false;
                 desktopShadeTriggered = false;
+                desktopNavTouch = 0;
                 boolean isDesk = ShellCast.isDesktopMode() || OffstageStream.isDesktopDisplay(targetD);
                 int deskD = isDesk ? (targetD >= 0 ? targetD : VirtualScreen.id()) : -1;
                 activeDesktopDisplay = deskD;
+                float scaledX = isDesk ? x : (x * vscreenScale());
                 float scaledY = isDesk ? y : (y * vscreenScale());
                 int vd = isDesk ? OffstageStream.dpiForDisplay(deskD) : VirtualScreen.dpi();
+                float dpUnit = (vd > 0 ? vd : 300) / 160f;
                 float sbH = Math.max(30f, 32f * (vd > 0 ? vd : 180) / 160f);
                 if (isDesk && scaledY >= 0f && scaledY <= sbH) {
                     // Intercept top status-bar touches/pulldowns so SystemUI never opens NotificationShade on display 0.
@@ -689,7 +767,18 @@ public class Main {
                     desktopStatusBarDownY = scaledY;
                     return;
                 }
+                int vw = isDesk ? OffstageStream.widthForDisplay(deskD) : VirtualScreen.width();
                 int vh = isDesk ? OffstageStream.heightForDisplay(deskD) : VirtualScreen.height();
+                if (isDesk && vw > 0 && vh > 0
+                        && scaledY >= vh - 56f * dpUnit
+                        && scaledX >= vw - 226f * dpUnit) {
+                    if (scaledX < vw - 160f * dpUnit) desktopNavTouch = 1;
+                    else if (scaledX < vw - 96f * dpUnit) desktopNavTouch = 2;
+                    else desktopNavTouch = 3;
+                    desktopNavDownX = scaledX;
+                    desktopNavDownY = scaledY;
+                    return;
+                }
                 boolean checkDeskLauncher = ShellCast.desktopLauncherFocused();
                 if (!checkDeskLauncher && isDesk && deskD >= 0) {
                     String dTop = topPackageOnDisplay(deskD);
@@ -702,7 +791,7 @@ public class Main {
                     desktopWallpaperDownY = -1f;
                 }
             }
-            if (desktopStatusBarTouch || desktopWallpaperSuppressed) return;
+            if (desktopStatusBarTouch || desktopNavTouch != 0 || desktopWallpaperSuppressed) return;
             fingers.add(new float[]{id, x, y});
             int idx = fingers.size() - 1;
             int action;
@@ -730,6 +819,7 @@ public class Main {
                 }
                 return;
             }
+            if (desktopNavTouch != 0) return;
             if (desktopWallpaperSuppressed) return;
             if (desktopWallpaperDownY >= 0f) {
                 float scaledY = activeDesktopDisplay >= 0 ? y : (y * vscreenScale());
@@ -762,6 +852,21 @@ public class Main {
                 if (!wasTriggered && dy <= 24f) {
                     int dd = activeDesktopDisplay >= 0 ? activeDesktopDisplay : VirtualScreen.id();
                     DesktopSupport.openShadeAsync(dd, true);
+                }
+                return;
+            }
+            if (desktopNavTouch != 0) {
+                int nav = desktopNavTouch;
+                desktopNavTouch = 0;
+                int dd = activeDesktopDisplay >= 0 ? activeDesktopDisplay : VirtualScreen.id();
+                float sx = activeDesktopDisplay >= 0 ? x : (x * vscreenScale());
+                float sy = activeDesktopDisplay >= 0 ? y : (y * vscreenScale());
+                int vd = dd >= 0 ? OffstageStream.dpiForDisplay(dd) : 300;
+                float dpUnit = (vd > 0 ? vd : 300) / 160f;
+                if (dd >= 0 && Math.hypot(sx - desktopNavDownX, sy - desktopNavDownY) <= 32f * dpUnit) {
+                    if (nav == 1) DesktopWindows.backOnDesktopAsync(dd);
+                    else if (nav == 2) DesktopWindows.homeOnDesktopAsync(dd);
+                    else DesktopWindows.recentsOnDesktopAsync(dd);
                 }
                 return;
             }
@@ -799,6 +904,7 @@ public class Main {
     private static void cancelAll() {
         desktopStatusBarTouch = false;
         desktopShadeTriggered = false;
+        desktopNavTouch = 0;
         if (fingers.isEmpty()) return;
         send(MotionEvent.ACTION_CANCEL, resolveEventTime(false));
         fingers.clear();

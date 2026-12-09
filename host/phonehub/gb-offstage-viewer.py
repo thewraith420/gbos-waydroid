@@ -554,9 +554,15 @@ class OffstageViewerApp(Adw.Application):
 
         if self.mode in ("mirror", "desktop"):
             home_btn = Gtk.Button.new_from_icon_name("go-home-symbolic")
-            home_btn.set_tooltip_text("Home (Android Home)")
+            home_btn.set_tooltip_text("Show Desktop" if self.mode == "desktop" else "Home (Android Home)")
             home_btn.connect("clicked", lambda _b: self._send_home())
             hb.pack_start(home_btn)
+
+        if self.mode == "desktop":
+            apps_btn = Gtk.Button.new_from_icon_name("view-app-grid-symbolic")
+            apps_btn.set_tooltip_text("All phone apps")
+            apps_btn.connect("clicked", lambda _b: self._desktop_action("apps"))
+            hb.pack_start(apps_btn)
 
         if self.mode == "mirror":
             recents_btn = Gtk.Button.new_from_icon_name("view-grid-symbolic")
@@ -568,6 +574,10 @@ class OffstageViewerApp(Adw.Application):
             shade_btn.set_tooltip_text("Toggle notifications & quick settings")
             shade_btn.connect("clicked", lambda _b: self._toggle_shade())
             hb.pack_end(shade_btn)
+            win_btn = Gtk.Button.new_from_icon_name("view-grid-symbolic")
+            win_btn.set_tooltip_text("Open & minimized windows")
+            win_btn.connect("clicked", lambda _b: self._desktop_action("recents"))
+            hb.pack_end(win_btn)
         else:
             self.size_btn = Gtk.Button.new_from_icon_name(
                 "phone-symbolic" if self.is_desktop_size else "computer-symbolic"
@@ -973,8 +983,17 @@ class OffstageViewerApp(Adw.Application):
         self.offstage_conn.send("K 1 4 0 0")
 
     def _send_home(self):
+        if self.mode == "desktop":
+            self._desktop_action("home")
+            return
         self.offstage_conn.send("K 0 3 0 0")
         self.offstage_conn.send("K 1 3 0 0")
+
+    def _desktop_action(self, action):
+        threading.Thread(
+            target=lambda: self.ctl_conn.send(f"cast offstage2 {action} {self.sid}", expect_reply=True),
+            daemon=True,
+        ).start()
 
     def _send_recents(self):
         if self.recents_gesture_active or self.pressed or self.closing:

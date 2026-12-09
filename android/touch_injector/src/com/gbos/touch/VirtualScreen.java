@@ -55,6 +55,10 @@ final class VirtualScreen {
         return id;
     }
 
+    static int width() {
+        return curW;
+    }
+
     static int height() {
         return curH;
     }
@@ -113,7 +117,7 @@ final class VirtualScreen {
                                 .getMethod("asInterface", Class.forName("android.os.IBinder")).invoke(null, wb);
                         try { wm.getClass().getMethod("setShouldShowSystemDecors", int.class, boolean.class).invoke(wm, id, true); }
                         catch (Throwable t) { System.out.println("VSCREEN setShouldShowSystemDecors: " + t); }
-                        try { wm.getClass().getMethod("setDisplayImePolicy", int.class, int.class).invoke(wm, id, 0 /* DISPLAY_IME_POLICY_LOCAL */); }
+                        try { wm.getClass().getMethod("setDisplayImePolicy", int.class, int.class).invoke(wm, id, 2 /* DISPLAY_IME_POLICY_HIDE */); }
                         catch (Throwable t) { System.out.println("VSCREEN setDisplayImePolicy: " + t); }
                     }
                 } catch (Throwable t) {
@@ -198,7 +202,7 @@ final class VirtualScreen {
                             .getMethod("asInterface", Class.forName("android.os.IBinder")).invoke(null, wb);
                     try { wm.getClass().getMethod("setShouldShowSystemDecors", int.class, boolean.class).invoke(wm, newId, true); }
                     catch (Throwable t) { System.out.println("VSCREEN setShouldShowSystemDecors: " + t); }
-                    try { wm.getClass().getMethod("setDisplayImePolicy", int.class, int.class).invoke(wm, newId, 0); }
+                    try { wm.getClass().getMethod("setDisplayImePolicy", int.class, int.class).invoke(wm, newId, 2); }
                     catch (Throwable t) { System.out.println("VSCREEN setDisplayImePolicy: " + t); }
                 }
             } catch (Throwable t) {

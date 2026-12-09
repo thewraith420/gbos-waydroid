@@ -395,6 +395,21 @@ final class ShellCast {
         return new int[]{Math.max(160, w), Math.max(160, h), phoneDpi};
     }
 
+    static int[] desktopDensityDims(int reqW, int reqH, int reqDpi, boolean align16) {
+        int[] ph = phoneDisplay();
+        if (ph == null || ph[2] <= 0 || reqW <= 0 || reqH <= 0 || reqDpi <= 0) return null;
+        int phoneDpi = ph[2];
+        float s = phoneDpi / (float) reqDpi;
+        int lg = Math.max(reqW, reqH), sh = Math.min(reqW, reqH);
+        s = Math.min(s, Math.min(2880f / lg, 1920f / sh));
+        int w = Math.round(reqW * s);
+        int h = Math.round(reqH * s);
+        w = align16 ? (w & ~15) : (w & ~1);
+        h = align16 ? (h & ~15) : (h & ~1);
+        int deskDpi = Math.min(300, phoneDpi);
+        return new int[]{Math.max(160, w), Math.max(160, h), deskDpi};
+    }
+
     private static synchronized int[] phoneSizeFor() {
         if (vscreenDesktop) return null;
         long now = System.currentTimeMillis();

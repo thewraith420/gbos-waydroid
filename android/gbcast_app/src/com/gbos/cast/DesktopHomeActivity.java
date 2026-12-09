@@ -3,6 +3,7 @@ package com.gbos.cast;
 import android.app.Activity;
 import android.app.ActivityOptions;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -12,9 +13,13 @@ import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.BatteryManager;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.service.notification.StatusBarNotification;
 import android.text.TextUtils;
 import android.util.Base64;
@@ -25,9 +30,11 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.GridLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -40,19 +47,26 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
- * Customizable Offstage Desktop Workspace (wallpaper, folders, pinned app icons, shade shortcut).
- * Runs inside the decorated Offstage VirtualDisplay without modifying Display 0's grid or density.
+ * Specialized DeX-style Offstage Desktop Workspace:
+ * - Persistent 40dp top panel (All Apps, Open Windows, live running/minimized window chips,
+ *   Widget/Customize tools, Notifications/Battery/Clock status pill) sitting above maximized windows.
+ * - Left-aligned desktop icon & folder workspace leaving an open right-side Widget Canvas.
  */
 public class DesktopHomeActivity extends Activity {
     private static final String TAG = "GBDesktopHome";
@@ -61,7 +75,15 @@ public class DesktopHomeActivity extends Activity {
     private static final String KEY_SEED_CACHE = "phone_seed_cache";
     private static final String SEED_FILE = "/data/local/tmp/gb-launcher-seed.json";
 
-    private static final Map<String, Bitmap> ICON_CACHE = new HashMap<>();
+    private static final Map<String, Bitmap> ICON_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final ExecutorService HELPER_IO = Executors.newSingleThreadExecutor();
+    private static volatile DesktopHomeActivity activeInstance;
+    private static int windowsOpened;
+
+    static final class AppOption {
+        final String pkg, label;
+        AppOption(String pkg, String label) { this.pkg = pkg; this.label = label; }
+    }
 
     private static final class DesktopItem {
         final boolean isFolder;
@@ -89,79 +111,92 @@ public class DesktopHomeActivity extends Activity {
 
     private FrameLayout root;
     private LinearLayout mainCol;
-    private TextView notifBtn;
+    private LinearLayout iconZone;
     private GridLayout grid;
+    private LinearLayout taskChipsRow;
+    private TextView notifBtn;
+    private TextView arrangeDoneBtn;
     private FrameLayout folderOverlay;
     private DesktopWidgets widgets;
-    private TextView arrangeDoneBtn;
-    private static int windowsOpened;      // where the next app window goes (cascade)
+
     private final List<DesktopItem> items = new ArrayList<>();
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private DesktopItem openFolder;
     private int lastCols = -1;
+    private String lastTasksJson = "";
+    private boolean pollingStarted;
+
+    private final Runnable pollTasksRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!pollingStarted || isFinishing() || isDestroyed()) return;
+            refreshRunningTasksAsync();
+            uiHandler.postDelayed(this, 1500);
+        }
+    };
+
+    private final Runnable pollStatusRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!pollingStarted || isFinishing() || isDestroyed()) return;
+            updateNotifButton();
+            uiHandler.postDelayed(this, 15_000);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        overridePendingTransition(0, 0);
+        activeInstance = this;
 
         root = new FrameLayout(this);
         mainCol = new LinearLayout(this);
         mainCol.setOrientation(LinearLayout.VERTICAL);
-        mainCol.setPadding(dp(20), dp(36), dp(20), dp(66));
+        mainCol.setPadding(dp(14), dp(28), dp(14), dp(58));
         root.addView(mainCol, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        mainCol.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
-            @Override
-            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
-                android.graphics.Insets sys = insets.getInsets(WindowInsets.Type.systemBars());
-                int top = Math.max(sys.top + dp(8), dp(36));
-                int bottom = Math.max(sys.bottom + dp(8), dp(66));
-                v.setPadding(dp(20), top, dp(20), bottom);
-                return insets;
-            }
+        mainCol.setOnApplyWindowInsetsListener((v, insets) -> {
+            android.graphics.Insets sys = insets.getInsets(WindowInsets.Type.systemBars());
+            int top = Math.max(sys.top + dp(2), dp(28));
+            int bottom = Math.max(sys.bottom + dp(2), dp(58));
+            v.setPadding(dp(14), top, dp(14), bottom);
+            return insets;
         });
 
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        blp.bottomMargin = dp(12);
-        bar.setLayoutParams(blp);
+        mainCol.addView(buildTopPanel());
 
-        arrangeDoneBtn = topPill("Done arranging", new View.OnClickListener() {
-            @Override public void onClick(View v) { widgets.setArranging(false); }
-        });
-        arrangeDoneBtn.setVisibility(View.GONE);
-        LinearLayout.LayoutParams dlp = (LinearLayout.LayoutParams) arrangeDoneBtn.getLayoutParams();
-        dlp.rightMargin = dp(8);
-        arrangeDoneBtn.setLayoutParams(dlp);
-        bar.addView(arrangeDoneBtn);
-
-        notifBtn = topPill("Notifications", new View.OnClickListener() {
-            @Override public void onClick(View v) { openShade(); }
-        });
-        bar.addView(notifBtn);
-
-        TextView customBtn = topPill("+ Customize", new View.OnClickListener() {
-            @Override public void onClick(View v) { showCustomizeMenu(); }
-        });
-        LinearLayout.LayoutParams clp = (LinearLayout.LayoutParams) customBtn.getLayoutParams();
-        clp.leftMargin = dp(8);
-        customBtn.setLayoutParams(clp);
-        bar.addView(customBtn);
-        mainCol.addView(bar);
-
-        ScrollView scroll = new ScrollView(this);
-        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+        LinearLayout canvasRow = new LinearLayout(this);
+        canvasRow.setOrientation(LinearLayout.HORIZONTAL);
+        canvasRow.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        iconZone = new LinearLayout(this);
+        iconZone.setOrientation(LinearLayout.VERTICAL);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         grid = new GridLayout(this);
         grid.setAlignmentMode(GridLayout.ALIGN_BOUNDS);
         scroll.addView(grid, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        mainCol.addView(scroll);
+        iconZone.addView(scroll);
+        canvasRow.addView(iconZone, new LinearLayout.LayoutParams(
+                iconZoneWidthPx(), ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // The phone's widgets float above the icons (DesktopWidgets); empty parts of the layer pass touches through.
+        View rightSpacer = new View(this);
+        rightSpacer.setClickable(true);
+        rightSpacer.setOnLongClickListener(v -> { showCustomizeMenu(); return true; });
+        scroll.setOnLongClickListener(v -> { showCustomizeMenu(); return true; });
+        grid.setOnLongClickListener(v -> { showCustomizeMenu(); return true; });
+        canvasRow.addView(rightSpacer, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+
+        mainCol.addView(canvasRow);
+
+        // The phone's widgets float above the canvas (DesktopWidgets); empty parts of the layer pass touches through.
         FrameLayout widgetLayer = new FrameLayout(this);
         root.addView(widgetLayer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -171,24 +206,91 @@ public class DesktopHomeActivity extends Activity {
         loadOrSeedLayout();
         renderGrid();
         widgets = new DesktopWidgets(this, widgetLayer);
-        widgets.setOnArrangeChanged(new Runnable() {
-            @Override public void run() {
-                arrangeDoneBtn.setVisibility(widgets.isArranging() ? View.VISIBLE : View.GONE);
-            }
-        });
+        widgets.setOnArrangeChanged(() ->
+                arrangeDoneBtn.setVisibility(widgets.isArranging() ? View.VISIBLE : View.GONE));
         widgets.restore();
+    }
+
+    private View buildTopPanel() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.HORIZONTAL);
+        panel.setGravity(Gravity.CENTER_VERTICAL);
+        panel.setPadding(dp(10), dp(4), dp(10), dp(4));
+        GradientDrawable pbg = new GradientDrawable();
+        pbg.setCornerRadius(dp(14));
+        pbg.setColor(0xCC171922);
+        pbg.setStroke(dp(1), 0x38FFFFFF);
+        panel.setBackground(pbg);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
+        plp.bottomMargin = dp(8);
+        panel.setLayoutParams(plp);
+
+        TextView appsBtn = panelPill("⁘ Apps", 0xFF2E5BCE, v -> openAppsDrawer());
+        panel.addView(appsBtn);
+
+        TextView winBtn = panelPill("▢ Windows", 0xFF282C3A, v -> openRecentsOverlay());
+        ((LinearLayout.LayoutParams) winBtn.getLayoutParams()).leftMargin = dp(6);
+        panel.addView(winBtn);
+
+        HorizontalScrollView chipsScroll = new HorizontalScrollView(this);
+        chipsScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout.LayoutParams cslp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        cslp.leftMargin = dp(8);
+        cslp.rightMargin = dp(8);
+        chipsScroll.setLayoutParams(cslp);
+        taskChipsRow = new LinearLayout(this);
+        taskChipsRow.setOrientation(LinearLayout.HORIZONTAL);
+        taskChipsRow.setGravity(Gravity.CENTER_VERTICAL);
+        chipsScroll.addView(taskChipsRow, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        panel.addView(chipsScroll);
+
+        arrangeDoneBtn = panelPill("Done arranging", 0xFF2E5BCE, v -> widgets.setArranging(false));
+        arrangeDoneBtn.setVisibility(View.GONE);
+        ((LinearLayout.LayoutParams) arrangeDoneBtn.getLayoutParams()).rightMargin = dp(6);
+        panel.addView(arrangeDoneBtn);
+
+        TextView widgetBtn = panelPill("+ Widget", 0xFF282C3A, v -> widgets.showPicker());
+        ((LinearLayout.LayoutParams) widgetBtn.getLayoutParams()).rightMargin = dp(6);
+        panel.addView(widgetBtn);
+
+        TextView customBtn = panelPill("⚙ Customize", 0xFF282C3A, v -> showCustomizeMenu());
+        ((LinearLayout.LayoutParams) customBtn.getLayoutParams()).rightMargin = dp(6);
+        panel.addView(customBtn);
+
+        notifBtn = panelPill("Notifications", 0xFF282C3A, v -> openShade());
+        panel.addView(notifBtn);
+
+        return panel;
     }
 
     @Override
     protected void onStart() {
         super.onStart();
+        activeInstance = this;
         if (widgets != null) widgets.start();
+        pollingStarted = true;
+        uiHandler.removeCallbacks(pollTasksRunnable);
+        uiHandler.removeCallbacks(pollStatusRunnable);
+        uiHandler.post(pollTasksRunnable);
+        uiHandler.post(pollStatusRunnable);
     }
 
     @Override
     protected void onStop() {
         super.onStop();
+        pollingStarted = false;
+        uiHandler.removeCallbacks(pollTasksRunnable);
+        uiHandler.removeCallbacks(pollStatusRunnable);
         if (widgets != null) widgets.stop();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (activeInstance == this) activeInstance = null;
+        super.onDestroy();
     }
 
     @Override
@@ -202,19 +304,28 @@ public class DesktopHomeActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         cacheSeedExtra(intent);
+        refreshRunningTasksAsync();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        activeInstance = this;
         updateNotifButton();
+        loadOrSeedLayout();
         renderGrid();
+        refreshRunningTasksAsync();
     }
 
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         lastCols = -1;
+        if (iconZone != null && iconZone.getLayoutParams() != null) {
+            ViewGroup.LayoutParams lp = iconZone.getLayoutParams();
+            lp.width = iconZoneWidthPx();
+            iconZone.setLayoutParams(lp);
+        }
         renderGrid();
         if (openFolder != null) showFolderOverlay(openFolder);
     }
@@ -231,6 +342,111 @@ public class DesktopHomeActivity extends Activity {
             return true;
         }
         return super.onKeyDown(keyCode, event);
+    }
+
+    static void notifyLayoutChanged() {
+        DesktopHomeActivity inst = activeInstance;
+        if (inst == null || inst.isFinishing() || inst.isDestroyed()) return;
+        inst.runOnUiThread(() -> {
+            inst.loadOrSeedLayout();
+            inst.renderGrid();
+        });
+    }
+
+    private void refreshRunningTasksAsync() {
+        final int did = currentDisplayId();
+        HELPER_IO.execute(() -> {
+            String rep = CastControl.helperDesktop(getApplicationContext(), "desktop tasks " + did);
+            if (rep == null || !rep.startsWith("desktop tasks ")) return;
+            final String json = rep.substring("desktop tasks ".length()).trim();
+            if (json.equals(lastTasksJson)) return;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                lastTasksJson = json;
+                renderTaskChips(json);
+            });
+        });
+    }
+
+    private void renderTaskChips(String json) {
+        if (taskChipsRow == null) return;
+        taskChipsRow.removeAllViews();
+        try {
+            JSONArray arr = new JSONArray(json);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                final int id = o.optInt("id", -1);
+                final String pkg = o.optString("pkg", "");
+                final boolean vis = o.optBoolean("visible", true);
+                final boolean top = o.optBoolean("top", false);
+                if (id < 0 || pkg.isEmpty()) continue;
+
+                LinearLayout chip = new LinearLayout(this);
+                chip.setOrientation(LinearLayout.HORIZONTAL);
+                chip.setGravity(Gravity.CENTER_VERTICAL);
+                chip.setPadding(dp(8), dp(4), dp(10), dp(4));
+                GradientDrawable bg = new GradientDrawable();
+                bg.setCornerRadius(dp(10));
+                bg.setColor(top ? 0xE6263A66 : (vis ? 0xCC282C3A : 0x8820232E));
+                bg.setStroke(dp(1), top ? 0xFF5C8AFF : (vis ? 0x38FFFFFF : 0x22FFFFFF));
+                chip.setBackground(bg);
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(28));
+                clp.rightMargin = dp(6);
+                chip.setLayoutParams(clp);
+
+                ImageView iv = new ImageView(this);
+                Bitmap bmp = loadAppBitmap(this, pkg);
+                if (bmp != null) iv.setImageBitmap(bmp);
+                else iv.setImageResource(android.R.drawable.sym_def_app_icon);
+                iv.setAlpha(vis ? 1f : 0.65f);
+                chip.addView(iv, new LinearLayout.LayoutParams(dp(18), dp(18)));
+
+                TextView tv = new TextView(this);
+                String lbl = loadAppLabel(this, pkg);
+                if (lbl.length() > 16) lbl = lbl.substring(0, 15) + "…";
+                tv.setText(lbl);
+                tv.setTextColor(vis ? Color.WHITE : 0xFF9EA4B3);
+                tv.setTextSize(11);
+                tv.setTypeface(Typeface.create("sans-serif-medium", top ? Typeface.BOLD : Typeface.NORMAL));
+                tv.setSingleLine(true);
+                LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                tlp.leftMargin = dp(6);
+                chip.addView(tv, tlp);
+
+                chip.setOnClickListener(v -> {
+                    final int did = currentDisplayId();
+                    HELPER_IO.execute(() -> {
+                        CastControl.helperDesktop(getApplicationContext(), "desktop toggle " + did + " " + id);
+                        try { Thread.sleep(80); } catch (InterruptedException ignored) {}
+                        refreshRunningTasksAsync();
+                    });
+                });
+                chip.setOnLongClickListener(v -> {
+                    showTaskChipMenu(id, pkg, vis);
+                    return true;
+                });
+                taskChipsRow.addView(chip);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void showTaskChipMenu(final int taskId, final String pkg, final boolean vis) {
+        final int did = currentDisplayId();
+        final String[] opts = {vis ? "Focus" : "Restore", "Minimize", "Close Window"};
+        new AlertDialog.Builder(this)
+                .setTitle(loadAppLabel(this, pkg))
+                .setItems(opts, (d, which) -> HELPER_IO.execute(() -> {
+                    String cmd = which == 0 ? ("desktop focus " + did + " " + taskId)
+                            : (which == 1 ? ("desktop minimize " + did + " " + taskId)
+                            : ("desktop close " + did + " " + taskId));
+                    CastControl.helperDesktop(getApplicationContext(), cmd);
+                    try { Thread.sleep(80); } catch (InterruptedException ignored) {}
+                    refreshRunningTasksAsync();
+                }))
+                .show();
     }
 
     private void cacheSeedExtra(Intent intent) {
@@ -316,7 +532,6 @@ public class DesktopHomeActivity extends Activity {
             if (saveAfter) saveLayout();
             return;
         }
-        // Fallback: populate top launcher apps if seed has not arrived yet.
         items.clear();
         List<AppOption> all = installedApps();
         int cap = Math.min(20, all.size());
@@ -325,9 +540,13 @@ public class DesktopHomeActivity extends Activity {
     }
 
     private void saveLayout() {
+        saveLayoutList(this, items);
+    }
+
+    private static void saveLayoutList(Context ctx, List<DesktopItem> list) {
         try {
             JSONArray arr = new JSONArray();
-            for (DesktopItem it : items) {
+            for (DesktopItem it : list) {
                 JSONObject o = new JSONObject();
                 if (it.isFolder) {
                     o.put("type", "folder");
@@ -342,10 +561,57 @@ public class DesktopHomeActivity extends Activity {
                 arr.put(o);
             }
             String s = new JSONObject().put("items", arr).toString();
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_LAYOUT, s).apply();
+            ctx.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_LAYOUT, s).apply();
         } catch (Exception e) {
             Log.w(TAG, "saveLayout failed: " + e);
         }
+    }
+
+    static boolean isPinnedApp(Context ctx, String pkg) {
+        String saved = ctx.getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_LAYOUT, null);
+        if (saved == null) return false;
+        try {
+            JSONArray arr = new JSONObject(saved).optJSONArray("items");
+            if (arr == null) return false;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o != null && "app".equals(o.optString("type")) && pkg.equals(o.optString("pkg"))) return true;
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    static boolean togglePinnedApp(Context ctx, String pkg) {
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, MODE_PRIVATE);
+        String saved = sp.getString(KEY_LAYOUT, null);
+        List<DesktopItem> list = new ArrayList<>();
+        boolean removed = false;
+        if (saved != null) {
+            try {
+                JSONArray arr = new JSONObject(saved).optJSONArray("items");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject o = arr.optJSONObject(i);
+                        if (o == null) continue;
+                        String type = o.optString("type");
+                        if ("folder".equals(type)) {
+                            JSONArray pa = o.optJSONArray("pkgs");
+                            List<String> ps = new ArrayList<>();
+                            if (pa != null) for (int j = 0; j < pa.length(); j++) ps.add(pa.optString(j));
+                            list.add(DesktopItem.folder(o.optString("title"), ps));
+                        } else if ("app".equals(type)) {
+                            String p = o.optString("pkg");
+                            if (pkg.equals(p)) removed = true;
+                            else if (!p.isEmpty()) list.add(DesktopItem.app(p));
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        if (!removed) list.add(DesktopItem.app(pkg));
+        saveLayoutList(ctx, list);
+        notifyLayoutChanged();
+        return !removed;
     }
 
     private int currentDisplayId() {
@@ -368,16 +634,50 @@ public class DesktopHomeActivity extends Activity {
                 }
             } catch (Exception ignored) {}
         }
-        notifBtn.setText(count > 0 ? ("Notifications (" + count + ")") : "Notifications");
+        BatteryManager bm = getSystemService(BatteryManager.class);
+        int pct = bm != null ? bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) : -1;
+        String now = new SimpleDateFormat("h:mm a", Locale.getDefault()).format(new Date());
+        StringBuilder sb = new StringBuilder();
+        sb.append(count > 0 ? ("🔔 " + count) : "🔔");
+        if (pct >= 0) sb.append("  •  ").append(pct).append("%");
+        sb.append("  •  ").append(now);
+        notifBtn.setText(sb.toString());
     }
 
     private void openShade() {
-        Intent i = new Intent(this, DesktopShadeActivity.class);
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        final int did = currentDisplayId();
+        HELPER_IO.execute(() -> {
+            if (CastControl.helperDesktop(getApplicationContext(), "desktop shade " + did) == null) {
+                runOnUiThread(() -> startOverlayFallback(DesktopShadeActivity.class));
+            }
+        });
+    }
+
+    private void openAppsDrawer() {
+        final int did = currentDisplayId();
+        HELPER_IO.execute(() -> {
+            if (CastControl.helperDesktop(getApplicationContext(), "desktop apps " + did) == null) {
+                runOnUiThread(() -> startOverlayFallback(DesktopAppsActivity.class));
+            }
+        });
+    }
+
+    private void openRecentsOverlay() {
+        final int did = currentDisplayId();
+        HELPER_IO.execute(() -> {
+            if (CastControl.helperDesktop(getApplicationContext(), "desktop recents " + did) == null) {
+                runOnUiThread(() -> startOverlayFallback(DesktopRecentsActivity.class));
+            }
+        });
+    }
+
+    private void startOverlayFallback(Class<?> cls) {
+        Intent i = new Intent(this, cls);
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
         ActivityOptions ao = ActivityOptions.makeBasic();
         int did = currentDisplayId();
         if (did != Display.DEFAULT_DISPLAY) ao.setLaunchDisplayId(did);
-        startActivity(i, ao.toBundle());
+        try { startActivity(i, ao.toBundle()); } catch (Exception ignored) {}
     }
 
     private void launchApp(String pkg) {
@@ -388,9 +688,7 @@ public class DesktopHomeActivity extends Activity {
         int did = currentDisplayId();
         if (did != Display.DEFAULT_DISPLAY) {
             ao.setLaunchDisplayId(did);
-            // A window, not the whole desktop (the phone helper makes this display default to windows): phone-like
-            // width, most of the height, each one a step down-right. The same layout as the helper's DesktopWindows.
-            ao.setLaunchBounds(nextWindowBounds());
+            ao.setLaunchBounds(computeNextWindowBounds(this));
         }
         try {
             startActivity(launch, ao.toBundle());
@@ -399,26 +697,37 @@ public class DesktopHomeActivity extends Activity {
         }
     }
 
-    private android.graphics.Rect nextWindowBounds() {
-        android.graphics.Rect all = getWindowManager().getCurrentWindowMetrics().getBounds();
-        android.graphics.Rect work = new android.graphics.Rect(0, dp(28), all.width(), all.height() - dp(60));
-        int w = Math.min(dp(430), Math.round(work.width() * 0.6f));
+    static Rect computeNextWindowBounds(Context ctx) {
+        Rect all;
+        try {
+            WindowManager wm = ctx.getSystemService(WindowManager.class);
+            all = wm.getCurrentWindowMetrics().getBounds();
+        } catch (Exception e) {
+            android.util.DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+            all = new Rect(0, 0, dm.widthPixels, dm.heightPixels);
+        }
+        float dens = ctx.getResources().getDisplayMetrics().density;
+        Rect work = new Rect(0, Math.round(70 * dens), all.width(), all.height() - Math.round(58 * dens));
+        int w = Math.min(Math.round(430 * dens), Math.round(work.width() * 0.6f));
         int h = Math.round(work.height() * 0.88f);
-        int step = dp(40);
-        int span = Math.max(1, Math.min(8, (work.width() - w - dp(120)) / step));
+        int step = Math.round(40 * dens);
+        int span = Math.max(1, Math.min(8, (work.width() - w - Math.round(120 * dens)) / step));
         int k = windowsOpened++ % span;
-        int x = work.left + dp(120) + k * step;
-        int y = work.top + dp(16) + Math.max(0, Math.min(k * step, work.height() - h - dp(16)));
-        return new android.graphics.Rect(x, y, x + w, Math.min(y + h, work.bottom));
+        int x = work.left + Math.round(120 * dens) + k * step;
+        int y = work.top + Math.round(16 * dens) + Math.max(0, Math.min(k * step, work.height() - h - Math.round(16 * dens)));
+        return new Rect(x, y, x + w, Math.min(y + h, work.bottom));
+    }
+
+    private int iconZoneWidthPx() {
+        int totalW = getResources().getDisplayMetrics().widthPixels - dp(28);
+        return Math.max(dp(280), Math.min(dp(800), Math.round(totalW * 0.54f)));
     }
 
     private void renderGrid() {
         if (grid == null) return;
         float density = getResources().getDisplayMetrics().density;
-        int widthDp = Math.round(getResources().getDisplayMetrics().widthPixels / density);
-        int cols = Math.max(5, Math.min(10, (widthDp - 40) / 104));
-        // Children first: GridLayout throws if the column count drops below a child's column (FOUND 2026-12-09: the
-        // Desktop crashed when its window got narrower).
+        int zoneDp = Math.round(iconZoneWidthPx() / density);
+        int cols = Math.max(4, Math.min(6, zoneDp / 96));
         grid.removeAllViews();
         if (cols != lastCols) {
             grid.setColumnCount(cols);
@@ -430,7 +739,7 @@ public class DesktopHomeActivity extends Activity {
             GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
             glp.width = 0;
             glp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
-            glp.setMargins(dp(4), dp(6), dp(4), dp(10));
+            glp.setMargins(dp(4), dp(6), dp(4), dp(8));
             grid.addView(tile, glp);
         }
     }
@@ -442,20 +751,16 @@ public class DesktopHomeActivity extends Activity {
         box.setPadding(dp(4), dp(6), dp(4), dp(6));
 
         ImageView iv = new ImageView(this);
-        Bitmap bmp = appBitmap(item.pkg);
+        Bitmap bmp = loadAppBitmap(this, item.pkg);
         if (bmp != null) iv.setImageBitmap(bmp);
         else iv.setImageResource(android.R.drawable.sym_def_app_icon);
-        box.addView(iv, new LinearLayout.LayoutParams(dp(52), dp(52)));
+        box.addView(iv, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
-        TextView lbl = styledLabel(appLabel(item.pkg));
+        TextView lbl = styledLabel(loadAppLabel(this, item.pkg));
         box.addView(lbl);
 
-        box.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { launchApp(item.pkg); }
-        });
-        box.setOnLongClickListener(new View.OnLongClickListener() {
-            @Override public boolean onLongClick(View v) { showAppContextMenu(item); return true; }
-        });
+        box.setOnClickListener(v -> launchApp(item.pkg));
+        box.setOnLongClickListener(v -> { showAppContextMenu(item); return true; });
         return box;
     }
 
@@ -468,7 +773,7 @@ public class DesktopHomeActivity extends Activity {
         GridLayout mini = new GridLayout(this);
         mini.setColumnCount(2);
         mini.setRowCount(2);
-        mini.setPadding(dp(6), dp(6), dp(6), dp(6));
+        mini.setPadding(dp(5), dp(5), dp(5), dp(5));
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(14));
         bg.setColor(0x55222530);
@@ -479,24 +784,20 @@ public class DesktopHomeActivity extends Activity {
         for (int i = 0; i < 4; i++) {
             ImageView iv = new ImageView(this);
             if (i < count) {
-                Bitmap b = appBitmap(folder.pkgs.get(i));
+                Bitmap b = loadAppBitmap(this, folder.pkgs.get(i));
                 if (b != null) iv.setImageBitmap(b);
             }
             GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
-            glp.width = dp(18);
-            glp.height = dp(18);
+            glp.width = dp(17);
+            glp.height = dp(17);
             glp.setMargins(dp(1), dp(1), dp(1), dp(1));
             mini.addView(iv, glp);
         }
-        box.addView(mini, new LinearLayout.LayoutParams(dp(52), dp(52)));
+        box.addView(mini, new LinearLayout.LayoutParams(dp(48), dp(48)));
         box.addView(styledLabel(folder.title));
 
-        box.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { showFolderOverlay(folder); }
-        });
-        box.setOnLongClickListener(new View.OnLongClickListener() {
-            @Override public boolean onLongClick(View v) { showFolderContextMenu(folder); return true; }
-        });
+        box.setOnClickListener(v -> showFolderOverlay(folder));
+        box.setOnLongClickListener(v -> { showFolderContextMenu(folder); return true; });
         return box;
     }
 
@@ -506,9 +807,7 @@ public class DesktopHomeActivity extends Activity {
 
         folderOverlay = new FrameLayout(this);
         folderOverlay.setBackgroundColor(0x77000000);
-        folderOverlay.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { closeFolderOverlay(); }
-        });
+        folderOverlay.setOnClickListener(v -> closeFolderOverlay());
 
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
@@ -536,18 +835,12 @@ public class DesktopHomeActivity extends Activity {
         title.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         hdr.addView(title);
 
-        hdr.addView(smallBtn("Rename", new View.OnClickListener() {
-            @Override public void onClick(View v) { promptRenameFolder(folder); }
-        }));
-        TextView editBtn = smallBtn("Apps", new View.OnClickListener() {
-            @Override public void onClick(View v) { promptEditFolderApps(folder); }
-        });
+        hdr.addView(smallBtn("Rename", v -> promptRenameFolder(folder)));
+        TextView editBtn = smallBtn("Apps", v -> promptEditFolderApps(folder));
         ((LinearLayout.LayoutParams) editBtn.getLayoutParams()).leftMargin = dp(6);
         hdr.addView(editBtn);
 
-        TextView closeBtn = smallBtn("✕", new View.OnClickListener() {
-            @Override public void onClick(View v) { closeFolderOverlay(); }
-        });
+        TextView closeBtn = smallBtn("✕", v -> closeFolderOverlay());
         ((LinearLayout.LayoutParams) closeBtn.getLayoutParams()).leftMargin = dp(6);
         hdr.addView(closeBtn);
         panel.addView(hdr);
@@ -566,15 +859,13 @@ public class DesktopHomeActivity extends Activity {
             cell.setPadding(dp(6), dp(8), dp(6), dp(8));
 
             ImageView iv = new ImageView(this);
-            Bitmap bmp = appBitmap(pkg);
+            Bitmap bmp = loadAppBitmap(this, pkg);
             if (bmp != null) iv.setImageBitmap(bmp);
             cell.addView(iv, new LinearLayout.LayoutParams(dp(48), dp(48)));
-            cell.addView(styledLabel(appLabel(pkg)));
-            cell.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    closeFolderOverlay();
-                    launchApp(pkg);
-                }
+            cell.addView(styledLabel(loadAppLabel(this, pkg)));
+            cell.setOnClickListener(v -> {
+                closeFolderOverlay();
+                launchApp(pkg);
             });
 
             GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
@@ -605,20 +896,18 @@ public class DesktopHomeActivity extends Activity {
     }
 
     private void showCustomizeMenu() {
-        final String[] opts = {"Pin Apps to Desktop…", "New Folder…", "Sync from Phone Home", "Add Widget…",
-                "Arrange Widgets"};
+        final String[] opts = {"Add Widget…", "Arrange Widgets", "Pin Apps to Desktop…", "New Folder…",
+                "Sync from Phone Home"};
         new AlertDialog.Builder(this)
                 .setTitle("Customize Desktop")
-                .setItems(opts, new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface dialog, int which) {
-                        if (which == 0) promptPinApps();
-                        else if (which == 1) promptNewFolder();
-                        else if (which == 3) widgets.showPicker();
-                        else if (which == 4) widgets.setArranging(true);
-                        else {
-                            importFromPhoneSeed(true);
-                            renderGrid();
-                        }
+                .setItems(opts, (dialog, which) -> {
+                    if (which == 0) widgets.showPicker();
+                    else if (which == 1) widgets.setArranging(true);
+                    else if (which == 2) promptPinApps();
+                    else if (which == 3) promptNewFolder();
+                    else {
+                        importFromPhoneSeed(true);
+                        renderGrid();
                     }
                 })
                 .show();
@@ -627,18 +916,16 @@ public class DesktopHomeActivity extends Activity {
     private void showAppContextMenu(final DesktopItem appItem) {
         final String[] opts = {"Open", "Move into Folder…", "Remove from Desktop"};
         new AlertDialog.Builder(this)
-                .setTitle(appLabel(appItem.pkg))
-                .setItems(opts, new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface dialog, int which) {
-                        if (which == 0) {
-                            launchApp(appItem.pkg);
-                        } else if (which == 1) {
-                            promptMoveAppToFolder(appItem);
-                        } else {
-                            items.remove(appItem);
-                            saveLayout();
-                            renderGrid();
-                        }
+                .setTitle(loadAppLabel(this, appItem.pkg))
+                .setItems(opts, (dialog, which) -> {
+                    if (which == 0) {
+                        launchApp(appItem.pkg);
+                    } else if (which == 1) {
+                        promptMoveAppToFolder(appItem);
+                    } else {
+                        items.remove(appItem);
+                        saveLayout();
+                        renderGrid();
                     }
                 })
                 .show();
@@ -648,17 +935,15 @@ public class DesktopHomeActivity extends Activity {
         final String[] opts = {"Open Folder", "Rename Folder", "Edit Folder Apps…", "Delete Folder"};
         new AlertDialog.Builder(this)
                 .setTitle(folder.title)
-                .setItems(opts, new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface dialog, int which) {
-                        if (which == 0) showFolderOverlay(folder);
-                        else if (which == 1) promptRenameFolder(folder);
-                        else if (which == 2) promptEditFolderApps(folder);
-                        else {
-                            items.remove(folder);
-                            closeFolderOverlay();
-                            saveLayout();
-                            renderGrid();
-                        }
+                .setItems(opts, (dialog, which) -> {
+                    if (which == 0) showFolderOverlay(folder);
+                    else if (which == 1) promptRenameFolder(folder);
+                    else if (which == 2) promptEditFolderApps(folder);
+                    else {
+                        items.remove(folder);
+                        closeFolderOverlay();
+                        saveLayout();
+                        renderGrid();
                     }
                 })
                 .show();
@@ -671,15 +956,13 @@ public class DesktopHomeActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("Rename Folder")
                 .setView(et)
-                .setPositiveButton("Save", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface dialog, int which) {
-                        String t = et.getText().toString().trim();
-                        if (!t.isEmpty()) {
-                            folder.title = t;
-                            saveLayout();
-                            renderGrid();
-                            if (openFolder == folder) showFolderOverlay(folder);
-                        }
+                .setPositiveButton("Save", (dialog, which) -> {
+                    String t = et.getText().toString().trim();
+                    if (!t.isEmpty()) {
+                        folder.title = t;
+                        saveLayout();
+                        renderGrid();
+                        if (openFolder == folder) showFolderOverlay(folder);
                     }
                 })
                 .setNegativeButton("Cancel", null)
@@ -697,35 +980,31 @@ public class DesktopHomeActivity extends Activity {
         }
         names.add("+ New Folder…");
         new AlertDialog.Builder(this)
-                .setTitle("Move " + appLabel(appItem.pkg) + " to Folder")
-                .setItems(names.toArray(new String[0]), new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface dialog, int which) {
-                        if (which < folders.size()) {
-                            DesktopItem f = folders.get(which);
-                            if (!f.pkgs.contains(appItem.pkg)) f.pkgs.add(appItem.pkg);
-                            items.remove(appItem);
-                            saveLayout();
-                            renderGrid();
-                        } else {
-                            final EditText et = new EditText(DesktopHomeActivity.this);
-                            et.setHint("Folder name");
-                            et.setSingleLine(true);
-                            new AlertDialog.Builder(DesktopHomeActivity.this)
-                                    .setTitle("New Folder")
-                                    .setView(et)
-                                    .setPositiveButton("Create", new DialogInterface.OnClickListener() {
-                                        @Override public void onClick(DialogInterface d2, int w2) {
-                                            List<String> ps = new ArrayList<>();
-                                            ps.add(appItem.pkg);
-                                            items.remove(appItem);
-                                            items.add(0, DesktopItem.folder(et.getText().toString(), ps));
-                                            saveLayout();
-                                            renderGrid();
-                                        }
-                                    })
-                                    .setNegativeButton("Cancel", null)
-                                    .show();
-                        }
+                .setTitle("Move " + loadAppLabel(this, appItem.pkg) + " to Folder")
+                .setItems(names.toArray(new String[0]), (dialog, which) -> {
+                    if (which < folders.size()) {
+                        DesktopItem f = folders.get(which);
+                        if (!f.pkgs.contains(appItem.pkg)) f.pkgs.add(appItem.pkg);
+                        items.remove(appItem);
+                        saveLayout();
+                        renderGrid();
+                    } else {
+                        final EditText et = new EditText(DesktopHomeActivity.this);
+                        et.setHint("Folder name");
+                        et.setSingleLine(true);
+                        new AlertDialog.Builder(DesktopHomeActivity.this)
+                                .setTitle("New Folder")
+                                .setView(et)
+                                .setPositiveButton("Create", (d2, w2) -> {
+                                    List<String> ps = new ArrayList<>();
+                                    ps.add(appItem.pkg);
+                                    items.remove(appItem);
+                                    items.add(0, DesktopItem.folder(et.getText().toString(), ps));
+                                    saveLayout();
+                                    renderGrid();
+                                })
+                                .setNegativeButton("Cancel", null)
+                                .show();
                     }
                 })
                 .show();
@@ -745,31 +1024,25 @@ public class DesktopHomeActivity extends Activity {
 
         new AlertDialog.Builder(this)
                 .setTitle("Pin Apps to Desktop")
-                .setMultiChoiceItems(labels, checked, new DialogInterface.OnMultiChoiceClickListener() {
-                    @Override public void onClick(DialogInterface d, int which, boolean isChecked) {
-                        checked[which] = isChecked;
+                .setMultiChoiceItems(labels, checked, (d, which, isChecked) -> checked[which] = isChecked)
+                .setPositiveButton("Apply", (d, w) -> {
+                    Set<String> keep = new LinkedHashSet<>();
+                    for (int i = 0; i < all.size(); i++) {
+                        if (checked[i]) keep.add(all.get(i).pkg);
                     }
-                })
-                .setPositiveButton("Apply", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int w) {
-                        Set<String> keep = new LinkedHashSet<>();
-                        for (int i = 0; i < all.size(); i++) {
-                            if (checked[i]) keep.add(all.get(i).pkg);
-                        }
-                        List<DesktopItem> next = new ArrayList<>();
-                        Set<String> already = new HashSet<>();
-                        for (DesktopItem it : items) {
-                            if (it.isFolder) next.add(it);
-                            else if (keep.contains(it.pkg) && already.add(it.pkg)) next.add(it);
-                        }
-                        for (String p : keep) {
-                            if (already.add(p)) next.add(DesktopItem.app(p));
-                        }
-                        items.clear();
-                        items.addAll(next);
-                        saveLayout();
-                        renderGrid();
+                    List<DesktopItem> next = new ArrayList<>();
+                    Set<String> already = new HashSet<>();
+                    for (DesktopItem it : items) {
+                        if (it.isFolder) next.add(it);
+                        else if (keep.contains(it.pkg) && already.add(it.pkg)) next.add(it);
                     }
+                    for (String p : keep) {
+                        if (already.add(p)) next.add(DesktopItem.app(p));
+                    }
+                    items.clear();
+                    items.addAll(next);
+                    saveLayout();
+                    renderGrid();
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
@@ -782,12 +1055,10 @@ public class DesktopHomeActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("New Folder")
                 .setView(et)
-                .setPositiveButton("Pick Apps", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int w) {
-                        final String title = et.getText().toString().trim();
-                        final DesktopItem f = DesktopItem.folder(title.isEmpty() ? "Folder" : title, null);
-                        promptEditFolderApps(f, true);
-                    }
+                .setPositiveButton("Pick Apps", (d, w) -> {
+                    final String title = et.getText().toString().trim();
+                    final DesktopItem f = DesktopItem.folder(title.isEmpty() ? "Folder" : title, null);
+                    promptEditFolderApps(f, true);
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
@@ -808,39 +1079,32 @@ public class DesktopHomeActivity extends Activity {
         }
         new AlertDialog.Builder(this)
                 .setTitle(folder.title + " — Select Apps")
-                .setMultiChoiceItems(labels, checked, new DialogInterface.OnMultiChoiceClickListener() {
-                    @Override public void onClick(DialogInterface d, int which, boolean isChecked) {
-                        checked[which] = isChecked;
+                .setMultiChoiceItems(labels, checked, (d, which, isChecked) -> checked[which] = isChecked)
+                .setPositiveButton("Save", (d, w) -> {
+                    folder.pkgs.clear();
+                    for (int i = 0; i < all.size(); i++) {
+                        if (checked[i]) folder.pkgs.add(all.get(i).pkg);
                     }
-                })
-                .setPositiveButton("Save", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int w) {
-                        folder.pkgs.clear();
-                        for (int i = 0; i < all.size(); i++) {
-                            if (checked[i]) folder.pkgs.add(all.get(i).pkg);
-                        }
-                        if (addIfNonEmpty && !folder.pkgs.isEmpty() && !items.contains(folder)) {
-                            items.add(0, folder);
-                        } else if (!addIfNonEmpty && folder.pkgs.isEmpty()) {
-                            items.remove(folder);
-                            closeFolderOverlay();
-                        }
-                        saveLayout();
-                        renderGrid();
-                        if (openFolder == folder && items.contains(folder)) showFolderOverlay(folder);
+                    if (addIfNonEmpty && !folder.pkgs.isEmpty() && !items.contains(folder)) {
+                        items.add(0, folder);
+                    } else if (!addIfNonEmpty && folder.pkgs.isEmpty()) {
+                        items.remove(folder);
+                        closeFolderOverlay();
                     }
+                    saveLayout();
+                    renderGrid();
+                    if (openFolder == folder && items.contains(folder)) showFolderOverlay(folder);
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
     }
 
-    private static final class AppOption {
-        final String pkg, label;
-        AppOption(String pkg, String label) { this.pkg = pkg; this.label = label; }
+    private List<AppOption> installedApps() {
+        return queryInstalledApps(this);
     }
 
-    private List<AppOption> installedApps() {
-        PackageManager pm = getPackageManager();
+    static List<AppOption> queryInstalledApps(Context ctx) {
+        PackageManager pm = ctx.getPackageManager();
         Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
         List<ResolveInfo> ris = pm.queryIntentActivities(q, 0);
         Set<String> seen = new HashSet<>();
@@ -852,11 +1116,7 @@ public class DesktopHomeActivity extends Activity {
             String label = (l == null || l.length() == 0) ? pkg : l.toString();
             out.add(new AppOption(pkg, label));
         }
-        Collections.sort(out, new Comparator<AppOption>() {
-            @Override public int compare(AppOption a, AppOption b) {
-                return a.label.compareToIgnoreCase(b.label);
-            }
-        });
+        Collections.sort(out, (a, b) -> a.label.compareToIgnoreCase(b.label));
         return out;
     }
 
@@ -864,17 +1124,17 @@ public class DesktopHomeActivity extends Activity {
         return pm.getLaunchIntentForPackage(pkg) != null;
     }
 
-    private TextView topPill(String text, View.OnClickListener onClick) {
+    private TextView panelPill(String text, int bgColor, View.OnClickListener onClick) {
         TextView b = new TextView(this);
         b.setText(text);
         b.setTextColor(Color.WHITE);
         b.setTextSize(12);
         b.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        b.setPadding(dp(12), dp(6), dp(12), dp(6));
+        b.setSingleLine(true);
+        b.setPadding(dp(11), dp(5), dp(11), dp(5));
         GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(16));
-        bg.setColor(0xAA1F222B);
-        bg.setStroke(dp(1), 0x44FFFFFF);
+        bg.setCornerRadius(dp(10));
+        bg.setColor(bgColor);
         b.setBackground(bg);
         b.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -903,37 +1163,44 @@ public class DesktopHomeActivity extends Activity {
         TextView lbl = new TextView(this);
         lbl.setText(text);
         lbl.setTextColor(Color.WHITE);
-        lbl.setTextSize(12);
+        lbl.setTextSize(11.5f);
         lbl.setGravity(Gravity.CENTER);
         lbl.setMaxLines(2);
         lbl.setEllipsize(TextUtils.TruncateAt.END);
         lbl.setShadowLayer(4f, 0f, 1f, 0xDD000000);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(5);
+        lp.topMargin = dp(4);
         lbl.setLayoutParams(lp);
         return lbl;
     }
 
-    private String appLabel(String pkg) {
+    static String loadAppLabel(Context ctx, String pkg) {
         try {
-            PackageManager pm = getPackageManager();
+            PackageManager pm = ctx.getPackageManager();
             return pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString();
         } catch (Exception e) {
             return pkg;
         }
     }
 
-    private Bitmap appBitmap(String pkg) {
+    static Bitmap peekAppBitmap(String pkg) {
+        return ICON_CACHE.get(pkg);
+    }
+
+    static Bitmap loadAppBitmap(Context ctx, String pkg) {
         Bitmap cached = ICON_CACHE.get(pkg);
         if (cached != null) return cached;
         try {
-            byte[] png = AppSync.render(getPackageManager().getApplicationIcon(pkg));
-            if (png != null) {
-                Bitmap b = BitmapFactory.decodeByteArray(png, 0, png.length);
-                if (b != null) ICON_CACHE.put(pkg, b);
-                return b;
-            }
+            android.graphics.drawable.Drawable d = ctx.getPackageManager().getApplicationIcon(pkg);
+            if (d == null) return null;
+            int sz = 96;
+            Bitmap b = Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas c = new android.graphics.Canvas(b);
+            d.setBounds(0, 0, sz, sz);
+            d.draw(c);
+            ICON_CACHE.put(pkg, b);
+            return b;
         } catch (Exception ignored) {}
         return null;
     }

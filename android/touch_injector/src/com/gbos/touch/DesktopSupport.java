@@ -291,12 +291,14 @@ final class DesktopSupport {
         Thread t = new Thread(new Runnable() {
             public void run() {
                 File f = new File(SEED_FILE);
-                if (!f.exists() || System.currentTimeMillis() - f.lastModified() > 600_000L) {
-                    syncLauncherSeed();
-                }
-                try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+                boolean hasSeed = f.exists() && f.length() > 0;
+                if (!hasSeed) syncLauncherSeed();
+                try { Thread.sleep(hasSeed ? 80 : 250); } catch (InterruptedException ignored) {}
                 if (!new File(STOCK_HOME_FLAG).exists()) {
                     launchDesktopHome(displayId);
+                }
+                if (hasSeed && System.currentTimeMillis() - f.lastModified() > 600_000L) {
+                    syncLauncherSeed();
                 }
             }
         }, "gb-desktop-init");
@@ -358,14 +360,59 @@ final class DesktopSupport {
             public void run() {
                 if (toggle) {
                     exec("am", "start", "--display", String.valueOf(displayId),
-                            "-f", "0x10000000", "-n", "com.gbos.cast/.DesktopShadeActivity",
+                            "--windowingMode", "1", "-f", "0x10010000",
+                            "-n", "com.gbos.cast/.DesktopShadeActivity",
                             "--ez", "toggle", "true");
                 } else {
                     exec("am", "start", "--display", String.valueOf(displayId),
-                            "-f", "0x10000000", "-n", "com.gbos.cast/.DesktopShadeActivity");
+                            "--windowingMode", "1", "-f", "0x10010000",
+                            "-n", "com.gbos.cast/.DesktopShadeActivity");
                 }
             }
         }, "gb-desktop-shade");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    static void openRecentsAsync(final int displayId, final boolean toggle) {
+        if (displayId < 0) return;
+        Thread t = new Thread(new Runnable() {
+            public void run() {
+                String json = DesktopWindows.tasksJson(displayId);
+                String b64 = Base64.getEncoder().encodeToString(json.getBytes(StandardCharsets.UTF_8));
+                if (toggle) {
+                    exec("am", "start", "--display", String.valueOf(displayId),
+                            "--windowingMode", "1", "-f", "0x10010000",
+                            "-n", "com.gbos.cast/.DesktopRecentsActivity",
+                            "--es", "tasks_b64", b64, "--ez", "toggle", "true");
+                } else {
+                    exec("am", "start", "--display", String.valueOf(displayId),
+                            "--windowingMode", "1", "-f", "0x10010000",
+                            "-n", "com.gbos.cast/.DesktopRecentsActivity",
+                            "--es", "tasks_b64", b64);
+                }
+            }
+        }, "gb-desktop-recents");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    static void openAppsAsync(final int displayId, final boolean toggle) {
+        if (displayId < 0) return;
+        Thread t = new Thread(new Runnable() {
+            public void run() {
+                if (toggle) {
+                    exec("am", "start", "--display", String.valueOf(displayId),
+                            "--windowingMode", "1", "-f", "0x10010000",
+                            "-n", "com.gbos.cast/.DesktopAppsActivity",
+                            "--ez", "toggle", "true");
+                } else {
+                    exec("am", "start", "--display", String.valueOf(displayId),
+                            "--windowingMode", "1", "-f", "0x10010000",
+                            "-n", "com.gbos.cast/.DesktopAppsActivity");
+                }
+            }
+        }, "gb-desktop-apps");
         t.setDaemon(true);
         t.start();
     }

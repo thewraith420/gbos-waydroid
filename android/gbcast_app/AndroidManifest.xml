@@ -60,9 +60,23 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|keyboard|keyboardHidden" />
         <activity android:name=".DesktopShadeActivity" android:exported="true"
             android:permission="android.permission.DUMP"
-            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:theme="@style/Theme.GBOSDesktopOverlay"
             android:excludeFromRecents="true" android:noHistory="true"
             android:taskAffinity="com.gbos.cast.desktopshade"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|keyboard|keyboardHidden" />
+        <activity android:name=".DesktopRecentsActivity" android:exported="true"
+            android:permission="android.permission.DUMP"
+            android:theme="@style/Theme.GBOSDesktopOverlay"
+            android:excludeFromRecents="true" android:noHistory="true"
+            android:taskAffinity="com.gbos.cast.desktoprecents"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|keyboard|keyboardHidden" />
+        <activity android:name=".DesktopAppsActivity" android:exported="true"
+            android:permission="android.permission.DUMP"
+            android:theme="@style/Theme.GBOSDesktopOverlay"
+            android:excludeFromRecents="true" android:noHistory="true"
+            android:taskAffinity="com.gbos.cast.desktopapps"
             android:launchMode="singleTop"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|keyboard|keyboardHidden" />
         <service android:name=".NotifListener" android:exported="true"

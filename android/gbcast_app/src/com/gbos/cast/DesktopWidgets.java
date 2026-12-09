@@ -9,6 +9,7 @@ import android.appwidget.AppWidgetProviderInfo;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -110,12 +111,14 @@ final class DesktopWidgets {
                     return true;
                 case MotionEvent.ACTION_MOVE:
                     int dx = Math.round(e.getRawX() - x0), dy = Math.round(e.getRawY() - y0);
+                    int minTop = dp(72);
+                    int maxBot = Math.max(minTop + dp(60), layer.getHeight() - dp(58));
                     if (resize) {
                         lp.width = clamp(a0 + dx, dp(80), layer.getWidth() - lp.leftMargin);
-                        lp.height = clamp(b0 + dy, dp(60), layer.getHeight() - lp.topMargin);
+                        lp.height = clamp(b0 + dy, dp(60), maxBot - lp.topMargin);
                     } else {
                         lp.leftMargin = clamp(a0 + dx, 0, layer.getWidth() - lp.width);
-                        lp.topMargin = clamp(b0 + dy, 0, layer.getHeight() - lp.height);
+                        lp.topMargin = clamp(a0 + dy, minTop, maxBot - lp.height);
                     }
                     f.setLayoutParams(lp);
                     return true;
@@ -292,7 +295,7 @@ final class DesktopWidgets {
         if (why != null) Toast.makeText(act, why, Toast.LENGTH_SHORT).show();
     }
 
-    /** A new widget: about the size it asks for, in the right half of the desktop, each one a step down. */
+    /** A new widget: placed in the first non-overlapping slot inside the right-side Widget Canvas. */
     private void placePending() {
         AppWidgetProviderInfo info = pendingInfo;
         int id = pendingId;
@@ -302,12 +305,42 @@ final class DesktopWidgets {
         int h = info.targetCellHeight > 0 ? dp(info.targetCellHeight * 100) : Math.max(info.minHeight, dp(110));
         int lw = layer.getWidth() > 0 ? layer.getWidth() : act.getResources().getDisplayMetrics().widthPixels;
         int lh = layer.getHeight() > 0 ? layer.getHeight() : act.getResources().getDisplayMetrics().heightPixels;
-        w = clamp(w, dp(120), lw / 2);
-        h = clamp(h, dp(80), lh / 2);
-        int n = frames.size() % 6;
-        int x = lw - w - dp(32) - n * dp(24);
-        int y = dp(96) + n * dp(32);
-        add(id, info, x, y, w, h);
+        w = clamp(w, dp(120), Math.max(dp(120), lw * 42 / 100));
+        h = clamp(h, dp(80), Math.max(dp(80), lh / 2));
+
+        int xZone = Math.min(Math.max(dp(20), Math.round(lw * 0.55f)), Math.max(dp(20), lw - w - dp(20)));
+        int xMax = Math.max(xZone, lw - w - dp(20));
+        int yTop = dp(78);
+        int yMax = Math.max(yTop, lh - dp(62) - h);
+        int step = dp(24);
+        int chosenX = -1, chosenY = -1;
+
+        for (int cy = yTop; cy <= yMax && chosenX < 0; cy += step) {
+            for (int cx = xZone; cx <= xMax; cx += step) {
+                Rect cand = new Rect(cx, cy, cx + w, cy + h);
+                boolean hit = false;
+                for (Frame f : frames) {
+                    FrameLayout.LayoutParams flp = (FrameLayout.LayoutParams) f.getLayoutParams();
+                    Rect existing = new Rect(flp.leftMargin, flp.topMargin,
+                            flp.leftMargin + flp.width, flp.topMargin + flp.height);
+                    if (Rect.intersects(cand, existing)) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) {
+                    chosenX = cx;
+                    chosenY = cy;
+                    break;
+                }
+            }
+        }
+        if (chosenX < 0) {
+            int n = frames.size() % 6;
+            chosenX = clamp(xMax - n * dp(24), xZone, xMax);
+            chosenY = clamp(yTop + n * dp(28), yTop, yMax);
+        }
+        add(id, info, chosenX, chosenY, w, h);
         save();
     }
 

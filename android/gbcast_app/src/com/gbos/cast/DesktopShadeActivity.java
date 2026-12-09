@@ -69,10 +69,11 @@ public class DesktopShadeActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        overridePendingTransition(0, 0);
         openInstance = this;
 
         rootOverlay = new FrameLayout(this);
-        rootOverlay.setBackgroundColor(0x66000000);
+        rootOverlay.setBackgroundColor(0x44000000);
         rootOverlay.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { closeShade(); }
         });
@@ -80,34 +81,40 @@ public class DesktopShadeActivity extends Activity {
         card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setColor(0xF01B1C22);
-        cardBg.setCornerRadius(dp(20));
-        cardBg.setStroke(dp(1), 0x33FFFFFF);
+        cardBg.setColor(0xF21B1C22);
+        cardBg.setCornerRadius(dp(18));
+        cardBg.setStroke(dp(1), 0x38FFFFFF);
         card.setBackground(cardBg);
         card.setPadding(dp(16), dp(14), dp(16), dp(14));
         card.setClickable(true);
 
         FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
-                dp(540), ViewGroup.LayoutParams.WRAP_CONTENT);
-        clp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                dp(420), ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.gravity = Gravity.TOP | Gravity.END;
         rootOverlay.addView(card, clp);
 
         rootOverlay.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             @Override
             public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
                 android.graphics.Insets sys = insets.getInsets(WindowInsets.Type.systemBars());
-                int top = Math.max(sys.top + dp(8), dp(34));
+                int top = Math.max(sys.top + dp(46), dp(74));
                 int bottom = Math.max(sys.bottom + dp(8), dp(64));
                 v.setPadding(dp(16), top, dp(16), bottom);
                 updateCardWidth();
                 return insets;
             }
         });
-        rootOverlay.setPadding(dp(16), dp(34), dp(16), dp(64));
+        rootOverlay.setPadding(dp(16), dp(74), dp(16), dp(64));
 
         setContentView(rootOverlay);
         updateCardWidth();
         rebuildContent();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        overridePendingTransition(0, 0);
     }
 
     @Override
@@ -135,6 +142,17 @@ public class DesktopShadeActivity extends Activity {
     }
 
     @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0
+                && (event.getKeyCode() == KeyEvent.KEYCODE_BACK
+                || event.getKeyCode() == KeyEvent.KEYCODE_ESCAPE)) {
+            closeShade();
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_ESCAPE || keyCode == KeyEvent.KEYCODE_BACK) {
             closeShade();
@@ -146,7 +164,7 @@ public class DesktopShadeActivity extends Activity {
     private void updateCardWidth() {
         if (card == null) return;
         int wPx = getResources().getDisplayMetrics().widthPixels;
-        int targetW = Math.min(dp(560), Math.max(dp(300), wPx - dp(32)));
+        int targetW = Math.min(dp(420), Math.max(dp(300), wPx - dp(32)));
         ViewGroup.LayoutParams lp = card.getLayoutParams();
         if (lp != null && lp.width != targetW) {
             lp.width = targetW;
