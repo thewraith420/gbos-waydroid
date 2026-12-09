@@ -65,7 +65,8 @@ phone's Wireless debugging screen and scan it. It then runs `gb-phone-setup.sh` 
 `python3-qrcode`, which `check` lists.
 
 Then press **Re-arm touch forwarding** once in GBOS Cast on the phone. Keep **USB debugging** on: turning it off stops
-the phone helper.
+the phone helper. Restart the phone once after the first setup: that gives apps on the Phone Desktop their window
+title bars.
 
 **One phone, several PCs:** a phone already set up with another PC (full GBOS or GNOME Integration) stays paired with
 it. Setting up the phone on this PC joins that pairing, and both PCs work: each opens phone windows whenever you like,
@@ -286,7 +287,9 @@ Then:
 
    It installs the phone app GBOS Cast (built into `W/gbcast_app/build/`, signed with your key), grants
    `WRITE_SECURE_SETTINGS` (for its Re-arm button), `RECORD_AUDIO` and `POST_NOTIFICATIONS`, allows its notification
-   listener, pairs it with this PC (each gets the other's certificate fingerprint; run the script again after
+   listener, switches on windows for the Phone Desktop (`enable_freeform_support` and
+   `force_desktop_mode_on_external_displays`; restart the phone once for their title bars, and the phone's own screen
+   is unchanged), pairs it with this PC (each gets the other's certificate fingerprint; run the script again after
    reinstalling the app), opens it, and reads every change back. An existing copy signed with a different key
    is kept, not removed. Then press **Re-arm touch forwarding** once in the app, with App Cast running on the PC; it
    starts the touch agent, and is needed again only after the phone reboots. Wireless debugging can be switched off

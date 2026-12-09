@@ -186,7 +186,7 @@ def plan(stage, waydroid, data, phone):
     if stage >= 2:
         said.append("Phone link, its services and the GNOME extension: removed, with their settings and pairing")
         if phone:
-            said.append("On the phone: GBOS Cast uninstalled and the helper stopped")
+            said.append("On the phone: GBOS Cast uninstalled, the helper stopped and Desktop windows switched off")
     if stage >= 3:
         for f in st["folders"]:
             said.append("Folder %s (%s): deleted" % (f["path"], human(f["bytes"])))
@@ -331,6 +331,9 @@ def phone_cleanup():
     sh = ["adb", "-s", serial, "shell"]
     run(sh + ["pkill", "-f", "gb-touch.jar"], stderr=subprocess.DEVNULL)
     run(sh + ["rm", "-f", "/data/local/tmp/gb-touch.jar", "/data/local/tmp/gb-phone-agent.sh"])
+    # phone setup switched these on for windows on the Phone Desktop; back to Android's default
+    for key in ("enable_freeform_support", "force_desktop_mode_on_external_displays"):
+        run(sh + ["settings", "put", "global", key, "0"])
     run(["adb", "-s", serial, "uninstall", PHONE_PKG])
 
 

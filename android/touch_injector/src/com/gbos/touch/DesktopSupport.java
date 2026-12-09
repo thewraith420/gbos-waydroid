@@ -286,6 +286,7 @@ final class DesktopSupport {
 
     static void onDesktopDisplayCreated(final int displayId) {
         if (displayId < 0) return;
+        DesktopWindows.watch(displayId);    // apps on the Desktop as windows (maximize as a toggle)
         consecutiveHomeTries = 0;
         Thread t = new Thread(new Runnable() {
             public void run() {
@@ -314,6 +315,12 @@ final class DesktopSupport {
         cmd.add("start");
         cmd.add("--display");
         cmd.add(String.valueOf(displayId));
+        // As the display's home: it stays behind the app windows (DesktopWindows), where an ordinary fullscreen task
+        // came to the front and covered them all. Fullscreen: the display itself defaults to windows.
+        cmd.add("--activityType");
+        cmd.add("2");
+        cmd.add("--windowingMode");
+        cmd.add("1");
         cmd.add("-f");
         cmd.add("0x10000000");
         cmd.add("-n");

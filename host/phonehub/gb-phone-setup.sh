@@ -189,6 +189,23 @@ if listener_on; then ok "notification listener allowed"
 elif [ "$CHECK" = 1 ]; then warn "notification listener not allowed (tapping a phone notification on GBOS will not open it)"
 else bad "notification listener could not be allowed: Settings > Notifications > Device & app notifications > GBOS Cast"; fi
 
+# ---- 4b. windows on the Phone Desktop --------------------------------------------------------------------------
+# Two Android settings let apps on the Phone Desktop open as windows with a title bar (move, resize, maximize,
+# close). The phone itself keeps its normal full-screen apps. The title bars appear after one phone restart.
+# gbos_uninstall.py --phone puts both back to 0.
+say "== 4b. windows on the Phone Desktop"
+WIN_RESTART=""
+win_on() { [ "$(SH settings get global enable_freeform_support | tr -d '\r')" = 1 ] &&
+           [ "$(SH settings get global force_desktop_mode_on_external_displays | tr -d '\r')" = 1 ]; }
+if ! win_on && [ "$CHECK" = 0 ]; then
+    SH settings put global enable_freeform_support 1
+    SH settings put global force_desktop_mode_on_external_displays 1
+    win_on && WIN_RESTART=1
+fi
+if win_on; then ok "Desktop windows switched on${WIN_RESTART:+ (restart the phone once for the window title bars)}"
+elif [ "$CHECK" = 1 ]; then warn "Desktop windows are off (apps on the Phone Desktop open full screen)"
+else warn "Desktop windows could not be switched on (apps on the Phone Desktop open full screen)"; fi
+
 # ---- 5. pair with this PC --------------------------------------------------------------------------------------
 if [ "$CHECK" = 0 ]; then
     say "== 5. pairing GBOS Cast with this PC (the encrypted link)"
@@ -228,4 +245,5 @@ say "Left to do at the phone:"
 say "  7. in GBOS Cast press \"Re-arm touch forwarding\" once, while App Cast runs on the PC (needed again only after"
 say "     the phone reboots)."
 say "  8. turn on Cross-device services for the account GBOS is signed in with, and scan the QR code GBOS shows."
+[ -n "$WIN_RESTART" ] && say "  9. restart the phone once, so apps on the Phone Desktop get window title bars."
 exit 0

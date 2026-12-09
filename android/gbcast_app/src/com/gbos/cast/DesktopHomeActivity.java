@@ -92,6 +92,9 @@ public class DesktopHomeActivity extends Activity {
     private TextView notifBtn;
     private GridLayout grid;
     private FrameLayout folderOverlay;
+    private DesktopWidgets widgets;
+    private TextView arrangeDoneBtn;
+    private static int windowsOpened;      // where the next app window goes (cascade)
     private final List<DesktopItem> items = new ArrayList<>();
     private DesktopItem openFolder;
     private int lastCols = -1;
@@ -126,6 +129,15 @@ public class DesktopHomeActivity extends Activity {
         blp.bottomMargin = dp(12);
         bar.setLayoutParams(blp);
 
+        arrangeDoneBtn = topPill("Done arranging", new View.OnClickListener() {
+            @Override public void onClick(View v) { widgets.setArranging(false); }
+        });
+        arrangeDoneBtn.setVisibility(View.GONE);
+        LinearLayout.LayoutParams dlp = (LinearLayout.LayoutParams) arrangeDoneBtn.getLayoutParams();
+        dlp.rightMargin = dp(8);
+        arrangeDoneBtn.setLayoutParams(dlp);
+        bar.addView(arrangeDoneBtn);
+
         notifBtn = topPill("Notifications", new View.OnClickListener() {
             @Override public void onClick(View v) { openShade(); }
         });
@@ -149,10 +161,40 @@ public class DesktopHomeActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         mainCol.addView(scroll);
 
+        // The phone's widgets float above the icons (DesktopWidgets); empty parts of the layer pass touches through.
+        FrameLayout widgetLayer = new FrameLayout(this);
+        root.addView(widgetLayer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         setContentView(root);
         cacheSeedExtra(getIntent());
         loadOrSeedLayout();
         renderGrid();
+        widgets = new DesktopWidgets(this, widgetLayer);
+        widgets.setOnArrangeChanged(new Runnable() {
+            @Override public void run() {
+                arrangeDoneBtn.setVisibility(widgets.isArranging() ? View.VISIBLE : View.GONE);
+            }
+        });
+        widgets.restore();
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (widgets != null) widgets.start();
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (widgets != null) widgets.stop();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (widgets != null && widgets.onActivityResult(requestCode, resultCode)) return;
+        super.onActivityResult(requestCode, resultCode, data);
     }
 
     @Override
@@ -181,6 +223,11 @@ public class DesktopHomeActivity extends Activity {
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if ((keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE) && folderOverlay != null) {
             closeFolderOverlay();
+            return true;
+        }
+        if ((keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE)
+                && widgets != null && widgets.isArranging()) {
+            widgets.setArranging(false);
             return true;
         }
         return super.onKeyDown(keyCode, event);
@@ -339,7 +386,12 @@ public class DesktopHomeActivity extends Activity {
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         ActivityOptions ao = ActivityOptions.makeBasic();
         int did = currentDisplayId();
-        if (did != Display.DEFAULT_DISPLAY) ao.setLaunchDisplayId(did);
+        if (did != Display.DEFAULT_DISPLAY) {
+            ao.setLaunchDisplayId(did);
+            // A window, not the whole desktop (the phone helper makes this display default to windows): phone-like
+            // width, most of the height, each one a step down-right. The same layout as the helper's DesktopWindows.
+            ao.setLaunchBounds(nextWindowBounds());
+        }
         try {
             startActivity(launch, ao.toBundle());
         } catch (Exception e) {
@@ -347,16 +399,31 @@ public class DesktopHomeActivity extends Activity {
         }
     }
 
+    private android.graphics.Rect nextWindowBounds() {
+        android.graphics.Rect all = getWindowManager().getCurrentWindowMetrics().getBounds();
+        android.graphics.Rect work = new android.graphics.Rect(0, dp(28), all.width(), all.height() - dp(60));
+        int w = Math.min(dp(430), Math.round(work.width() * 0.6f));
+        int h = Math.round(work.height() * 0.88f);
+        int step = dp(40);
+        int span = Math.max(1, Math.min(8, (work.width() - w - dp(120)) / step));
+        int k = windowsOpened++ % span;
+        int x = work.left + dp(120) + k * step;
+        int y = work.top + dp(16) + Math.max(0, Math.min(k * step, work.height() - h - dp(16)));
+        return new android.graphics.Rect(x, y, x + w, Math.min(y + h, work.bottom));
+    }
+
     private void renderGrid() {
         if (grid == null) return;
         float density = getResources().getDisplayMetrics().density;
         int widthDp = Math.round(getResources().getDisplayMetrics().widthPixels / density);
         int cols = Math.max(5, Math.min(10, (widthDp - 40) / 104));
+        // Children first: GridLayout throws if the column count drops below a child's column (FOUND 2026-12-09: the
+        // Desktop crashed when its window got narrower).
+        grid.removeAllViews();
         if (cols != lastCols) {
             grid.setColumnCount(cols);
             lastCols = cols;
         }
-        grid.removeAllViews();
 
         for (final DesktopItem item : items) {
             View tile = item.isFolder ? buildFolderTile(item) : buildAppTile(item);
@@ -538,13 +605,16 @@ public class DesktopHomeActivity extends Activity {
     }
 
     private void showCustomizeMenu() {
-        final String[] opts = {"Pin Apps to Desktop…", "New Folder…", "Sync from Phone Home"};
+        final String[] opts = {"Pin Apps to Desktop…", "New Folder…", "Sync from Phone Home", "Add Widget…",
+                "Arrange Widgets"};
         new AlertDialog.Builder(this)
                 .setTitle("Customize Desktop")
                 .setItems(opts, new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface dialog, int which) {
                         if (which == 0) promptPinApps();
                         else if (which == 1) promptNewFolder();
+                        else if (which == 3) widgets.showPicker();
+                        else if (which == 4) widgets.setArranging(true);
                         else {
                             importFromPhoneSeed(true);
                             renderGrid();
