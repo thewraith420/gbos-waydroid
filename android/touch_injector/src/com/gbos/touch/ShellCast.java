@@ -399,14 +399,17 @@ final class ShellCast {
         int[] ph = phoneDisplay();
         if (ph == null || ph[2] <= 0 || reqW <= 0 || reqH <= 0 || reqDpi <= 0) return null;
         int phoneDpi = ph[2];
-        float s = phoneDpi / (float) reqDpi;
         int lg = Math.max(reqW, reqH), sh = Math.min(reqW, reqH);
-        s = Math.min(s, Math.min(2880f / lg, 1920f / sh));
+        float fullS = Math.min(phoneDpi / (float) reqDpi, Math.min(2880f / lg, 1920f / sh));
+        float s = Math.min(fullS, Math.min(1920f / lg, 1200f / sh));
         int w = Math.round(reqW * s);
         int h = Math.round(reqH * s);
         w = align16 ? (w & ~15) : (w & ~1);
         h = align16 ? (h & ~15) : (h & ~1);
-        int deskDpi = Math.min(300, phoneDpi);
+        int baseDpi = Math.min(300, phoneDpi);
+        int deskDpi = fullS > 0f
+                ? Math.max(120, Math.min(baseDpi, Math.round(baseDpi * (s / fullS))))
+                : baseDpi;
         return new int[]{Math.max(160, w), Math.max(160, h), deskDpi};
     }
 

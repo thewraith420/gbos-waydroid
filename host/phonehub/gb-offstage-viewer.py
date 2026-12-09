@@ -10,6 +10,7 @@ accepting `SWITCH <pkg>` and `HOME` so tapping another app on the Portrait Mirro
 switches the active Offstage window in place instead of spawning duplicates.
 """
 import argparse
+import collections
 import hashlib
 import json
 import math
@@ -361,6 +362,14 @@ def app_label(pkg, mode="app"):
     return pkg
 
 
+def _coalesce_touch_queue(q, rest):
+    """Append an input command to deque q, replacing a trailing queued 'M 0 ' move in-place."""
+    if rest.startswith("M 0 ") and q and q[-1].startswith("M 0 "):
+        q[-1] = rest
+    else:
+        q.append(rest)
+
+
 class TouchConn:
     """Persistent TCP client to the Pixel's gb-touch.jar helper with explicit target routing."""
 
@@ -370,6 +379,11 @@ class TouchConn:
         self.target = target
         self._lock = threading.Lock()
         self._sock = None
+        self._cv = threading.Condition()
+        self._q = collections.deque()
+        self._sending_async = False
+        self._closed = False
+        self._worker = None
 
     def _connect_locked(self):
         if not self.phone_ip or not self.token:
@@ -400,16 +414,65 @@ class TouchConn:
                 pass
             self._sock = None
 
+    def _send_batch_locked(self, batch):
+        payload = "".join(f"{self.token} {cmd}\n" for cmd in batch).encode()
+        for _ in range(2):
+            s = self._connect_locked()
+            if s is None:
+                return False
+            try:
+                s.sendall(payload)
+                return True
+            except OSError:
+                self._close_locked()
+        return False
+
+    def _async_loop(self):
+        while True:
+            with self._cv:
+                while not self._q and not self._closed:
+                    self._cv.wait()
+                if not self._q and self._closed:
+                    self._sending_async = False
+                    self._cv.notify_all()
+                    return
+                batch = list(self._q)
+                self._q.clear()
+                self._sending_async = True
+            with self._lock:
+                self._send_batch_locked(batch)
+            with self._cv:
+                self._sending_async = False
+                if not self._q:
+                    self._cv.notify_all()
+
+    def _ensure_worker_locked(self):
+        if self._worker is None and not self._closed:
+            self._worker = threading.Thread(target=self._async_loop, daemon=True, name="gb-touch-tx")
+            self._worker.start()
+
     def send(self, rest, expect_reply=False):
+        if not expect_reply:
+            with self._cv:
+                if self._closed:
+                    return False
+                self._ensure_worker_locked()
+                _coalesce_touch_queue(self._q, rest)
+                self._cv.notify_all()
+            return True
+
+        with self._cv:
+            while self._q or self._sending_async:
+                if self._closed:
+                    return None
+                self._cv.wait()
         with self._lock:
             for _ in range(2):
                 s = self._connect_locked()
                 if s is None:
-                    return None if expect_reply else False
+                    return None
                 try:
                     s.sendall(f"{self.token} {rest}\n".encode())
-                    if not expect_reply:
-                        return True
                     data = b""
                     while b"\n" not in data:
                         chunk = s.recv(512)
@@ -419,9 +482,15 @@ class TouchConn:
                     return data.decode("utf-8", "replace").strip()
                 except OSError:
                     self._close_locked()
-            return None if expect_reply else False
+            return None
 
     def close(self):
+        with self._cv:
+            self._closed = True
+            w = self._worker
+            self._cv.notify_all()
+        if w is not None and w is not threading.current_thread():
+            w.join(timeout=0.3)
         with self._lock:
             self._close_locked()
 
@@ -445,7 +514,8 @@ def build_gst_pipeline():
     appsrc.set_property("format", Gst.Format.TIME)
     parse.set_property("config-interval", -1)
     dec.set_property("max-threads", 2)
-    queue.set_property("max-size-buffers", 2)
+    Gst.util_set_object_arg(dec, "thread-type", "slice")
+    queue.set_property("max-size-buffers", 1)
     queue.set_property("max-size-bytes", 0)
     queue.set_property("max-size-time", 0)
     queue.set_property("leaky", 2)
@@ -1114,6 +1184,12 @@ class OffstageViewerApp(Adw.Application):
                 conn.close()
                 continue
             try:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if hasattr(socket, "TCP_QUICKACK"):
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 1)
+            except OSError:
+                pass
+            try:
                 conn = gbos_files_tls.accept_link(conn, self.token)
             except OSError as e:
                 print(f"[gb-offstage-viewer] video refused from {addr[0]}: {e}", flush=True)
@@ -1122,7 +1198,7 @@ class OffstageViewerApp(Adw.Application):
             conn.settimeout(2.0)
             while not self.closing:
                 try:
-                    data = conn.recv(65536)
+                    data = conn.recv(131072)
                 except socket.timeout:
                     continue
                 except OSError:
@@ -1314,7 +1390,14 @@ def run_self_test():
         assert loader.get_pixbuf() is not None
     pipe, _src, sink = build_gst_pipeline()
     assert sink.get_property("paintable") is not None
+    assert "Slice" in str(pipe.get_by_name("dec").get_property("thread-type"))
+    assert pipe.get_by_name("q").get_property("max-size-buffers") == 1
     pipe.set_state(Gst.State.NULL)
+
+    tq = collections.deque()
+    for cmd in ("D 0 1 2", "M 0 3 4", "M 0 5 6", "M 0 7 8", "U 0 7 8"):
+        _coalesce_touch_queue(tq, cmd)
+    assert list(tq) == ["D 0 1 2", "M 0 7 8", "U 0 7 8"]
 
     pt = map_coords(575, 410, 1150, 820, 1150, 820)
     assert pt == (575.0, 410.0), f"unexpected center pt: {pt}"

@@ -223,12 +223,13 @@ def _pump(tls, plain):
     """Copy between the TLS socket and the local one until either side ends. One thread for both directions: an SSL
     object must not be used from two at once. Reads from a side only while nothing is waiting to go to the other."""
     to_plain = to_tls = b""
+    quickack = getattr(socket, "TCP_QUICKACK", 0)
     try:
         tls.setblocking(False)
         plain.setblocking(False)
         while True:
             if not to_plain and tls.pending():
-                to_plain = tls.recv(65536)
+                to_plain = tls.recv(131072)
             reads = ([] if to_plain else [tls]) + ([] if to_tls else [plain])
             writes = ([plain] if to_plain else []) + ([tls] if to_tls else [])
             ready_r, ready_w, _ = select.select(reads, writes, [], 30.0)
@@ -236,13 +237,18 @@ def _pump(tls, plain):
                 return          # the phone has taken nothing for 30 s: gone, and nothing else would tell us
             if tls in ready_r:
                 try:
-                    to_plain = tls.recv(65536)
+                    to_plain = tls.recv(131072)
                     if not to_plain:
                         return
+                    if quickack:
+                        try:
+                            tls.setsockopt(socket.IPPROTO_TCP, quickack, 1)
+                        except OSError:
+                            pass
                 except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
                     pass
             if plain in ready_r:
-                to_tls = plain.recv(65536)
+                to_tls = plain.recv(131072)
                 if not to_tls:
                     return
             if to_plain:
