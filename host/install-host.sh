@@ -239,6 +239,7 @@ do_gnome_extension() {
     install -D -m 644 "$src/metadata.json" "$dst/metadata.json"
     install -D -m 644 "$src/stylesheet.css" "$dst/stylesheet.css"
     install -D -m 644 "$src/extension.js" "$dst/extension.js"
+    install -D -m 644 "$src"/icons/*.svg -t "$dst/icons"
     say "installed GNOME extension to $dst"
 
     if [ -z "$STAGE" ] && [ "$START" = 1 ] && command -v gnome-extensions >/dev/null; then

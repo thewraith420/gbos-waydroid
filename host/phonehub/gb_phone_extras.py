@@ -7,6 +7,8 @@ with GBOS shut down, like the notifications:
 * Battery: polled once a minute while the phone is connected; written to $GB_RUN/gb-phone-battery ("82 charging" /
   "15 discharging") for the GNOME extension and link daemon, and a GNOME notification when it drops to
   GB_LOW_BATTERY % (default 15) while not charging, once per discharge.
+* Bluetooth devices: the battery of whatever is connected to the phone (watch, earbuds...), polled every 30 s and
+  written as JSON to $GB_RUN/gb-phone-devices for the battery panel in the Phone Hub menu (helper v59 "btdevices").
 * Do Not Disturb sync (the "Sync Do Not Disturb" switch in the Phone Hub menu, i.e. no ~/.config/gbos/dnd-sync-off;
   GB_DND_SYNC=0 turns it off for good): GNOME's Do Not Disturb (org.gnome.desktop.notifications
   show-banners = false) and the phone's (zen mode) follow each other. Whichever side changed since the last sync wins.
@@ -15,6 +17,7 @@ with GBOS shut down, like the notifications:
 
 Needs phone helper v17 (battery / dnd verbs); an older helper simply doesn't answer and this backs off.
 """
+import json
 import os
 import subprocess
 import threading
@@ -38,6 +41,7 @@ try:
 except ValueError:
     LOCK_AWAY_S = 0
 BATTERY_FILE = gbos_env.run_path("gb-phone-battery")
+DEVICES_FILE = gbos_env.run_path("gb-phone-devices")
 
 
 def helper(ip, cmd, timeout=3.0):
@@ -71,6 +75,7 @@ class PhoneExtras:
         self.log = log
         self.low_warned = False
         self.unsupported_until = 0.0
+        self.devices_unsupported_until = 0.0
         self.gnome = Gio.Settings.new("org.gnome.desktop.notifications") if DND_SYNC else None
         self.synced_dnd = None          # the value both sides had at the last sync (None = not synced yet)
         if self.gnome is not None:
@@ -132,6 +137,8 @@ class PhoneExtras:
                 if not self._battery(ip):
                     self.unsupported_until = time.time() + 600
                     continue
+            if time.time() >= self.devices_unsupported_until and not self._devices(ip):
+                self.devices_unsupported_until = time.time() + 600     # a helper older than v59 never answers
             if self.gnome is not None:
                 if dnd_sync_on():
                     self._dnd_poll(ip)
@@ -164,6 +171,22 @@ class PhoneExtras:
             subprocess.run(["notify-send", "-a", "Phone", "-i", "battery-caution-symbolic", "-u", "critical",
                             "Phone battery low", f"Your phone is at {level}%."], capture_output=True)
             self.log(f"phone battery low: {level}%")
+        return True
+
+    def _devices(self, ip):
+        rep = helper(ip, "btdevices")
+        if not rep.startswith("btdevices "):
+            return False
+        try:
+            devices = json.loads(rep.split(" ", 1)[1])
+            if not isinstance(devices, list):
+                return True
+            tmp = DEVICES_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(devices, f)
+            os.replace(tmp, DEVICES_FILE)
+        except (ValueError, OSError):
+            pass
         return True
 
     def _dnd_poll(self, ip):

@@ -52,6 +52,20 @@ def _phone_battery():
         return None
 
 
+def _phone_devices():
+    """The Bluetooth devices connected to the phone that report a battery (gb-phone-bridge's last poll, see
+    gb_phone_extras), or None if that is older than 3 minutes (phone gone, or a helper older than v59)."""
+    f = gbos_env.run_path("gb-phone-devices")
+    try:
+        if time.time() - os.path.getmtime(f) > 180:
+            return None
+        with open(f) as fh:
+            devices = json.load(fh)
+        return devices if isinstance(devices, list) else None
+    except (OSError, ValueError):
+        return None
+
+
 _wd_cache = {"t": 0.0, "v": False}
 
 
@@ -108,6 +122,9 @@ def get_status():
     batt = _phone_battery()
     if batt:
         status["battery"] = batt
+        devices = _phone_devices()
+        if devices is not None:
+            status["devices"] = devices
 
     if wd_up:
         # Check CDS: the keeper publishes the state it checks every 15 s (gb-cds-state); ask the container only when that

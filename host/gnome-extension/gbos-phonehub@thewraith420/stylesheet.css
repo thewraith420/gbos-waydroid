@@ -275,3 +275,60 @@
     font-size: 0.76em;
     text-align: center;
 }
+
+/* battery panel: the phone, then each Bluetooth device connected to it (one row each, so it grows and shrinks) */
+.gbos-batt-wrap {
+    padding: 0 12px 2px 12px;
+    width: 344px;
+}
+
+.gbos-batt {
+    padding: 6px 14px;
+    border-radius: 16px;
+    background-color: rgba(128, 128, 128, 0.12);
+}
+
+.gbos-batt-row {
+    padding: 4px 0;
+    spacing: 10px;
+}
+
+.gbos-batt-icon {
+    icon-size: 16px;
+}
+
+.gbos-batt-name {
+    font-size: 0.88em;
+    font-weight: bold;
+}
+
+.gbos-batt-detail {
+    font-size: 0.75em;
+}
+
+.gbos-batt-track {
+    width: 56px;
+    height: 6px;
+    border-radius: 3px;
+    background-color: rgba(128, 128, 128, 0.30);
+}
+
+.gbos-batt-fill {
+    height: 6px;
+    border-radius: 3px;
+    background-color: -st-accent-color;
+}
+
+.gbos-batt-fill-low {
+    background-color: #e66100;
+}
+
+.gbos-batt-fill-charging {
+    background-color: #2ec27e;
+}
+
+.gbos-batt-pct {
+    font-size: 0.85em;
+    min-width: 48px;
+    text-align: right;
+}

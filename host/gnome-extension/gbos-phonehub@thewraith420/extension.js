@@ -31,6 +31,18 @@ const POLL_SECONDS = 5;
 const GRID_COLUMNS = 4;
 const MAX_RECENT = 4;
 const DOT_CLASSES = ['gbos-dot-connected', 'gbos-dot-live', 'gbos-dot-direct', 'gbos-dot-paused', 'gbos-dot-offline'];
+const EXT_DIR = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
+
+// battery panel: icon per device kind (the phone helper's "btdevices" kinds); Adwaita has no watch icon, so one ships
+// with the extension (with the Bluetooth icon in its place if it is missing)
+const BATT_ICONS = {
+    phone: 'phone-symbolic', earbuds: 'audio-headphones-symbolic', headset: 'audio-headset-symbolic',
+    speaker: 'audio-speakers-symbolic', keyboard: 'input-keyboard-symbolic', mouse: 'input-mouse-symbolic',
+    stylus: 'input-tablet-symbolic',
+};
+const BATT_TRACK_PX = 56;       // .gbos-batt-track width
+const BATT_LOW = 20;
+const BATT_EASE_MS = 200;
 
 const VERTICAL_BOX_PROPS = Clutter.Orientation?.VERTICAL !== undefined
     ? {orientation: Clutter.Orientation.VERTICAL}
@@ -410,6 +422,17 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         cardItem.add_child(card);
         this.menu.addMenuItem(cardItem);
 
+        // 1b) Battery: the phone, then each Bluetooth device connected to it that reports a battery (watch, earbuds...),
+        // one row each, so the panel grows and shrinks as devices connect and go; hidden while no battery is known.
+        this._battRows = new Map();
+        this._battItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        const battWrap = new St.BoxLayout({style_class: 'gbos-batt-wrap', x_expand: true, ...VERTICAL_BOX_PROPS});
+        this._battBox = new St.BoxLayout({style_class: 'gbos-batt', x_expand: true, ...VERTICAL_BOX_PROPS});
+        battWrap.add_child(this._battBox);
+        this._battItem.add_child(battWrap);
+        this._battItem.visible = false;
+        this.menu.addMenuItem(this._battItem);
+
         // Pocket mode: the phone's screen dark and its touchscreen ignored (as during a mirrored cast), phone kept awake
         // so it can still be used from here. The helper holds it as a lease that this switch renews every 30 s.
         this._pocketKeepId = 0;
@@ -621,6 +644,123 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             this._refreshStatus();
             return GLib.SOURCE_CONTINUE;
         });
+    }
+
+    // ---- battery panel
+
+    _makeBatteryRow() {
+        const row = new St.BoxLayout({style_class: 'gbos-batt-row', x_expand: true});
+        row.clip_to_allocation = true;
+        row._icon = new St.Icon({style_class: 'gbos-batt-icon', y_align: Clutter.ActorAlign.CENTER});
+        const text = new St.BoxLayout({x_expand: true, y_align: Clutter.ActorAlign.CENTER, ...VERTICAL_BOX_PROPS});
+        row._name = new St.Label({style_class: 'gbos-batt-name'});
+        row._name.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+        row._detail = new St.Label({style_class: 'gbos-batt-detail', opacity: 200, visible: false});
+        row._detail.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+        text.add_child(row._name);
+        text.add_child(row._detail);
+        const track = new St.Widget({style_class: 'gbos-batt-track', y_align: Clutter.ActorAlign.CENTER});
+        row._fill = new St.Widget({style_class: 'gbos-batt-fill'});
+        track.add_child(row._fill);
+        row._pct = new St.Label({style_class: 'gbos-batt-pct', y_align: Clutter.ActorAlign.CENTER});
+        row.add_child(row._icon);
+        row.add_child(text);
+        row.add_child(track);
+        row.add_child(row._pct);
+        return row;
+    }
+
+    _fillBatteryRow(row, item) {
+        if (item.kind === 'watch') {
+            const f = Gio.File.new_for_path(GLib.build_filenamev([EXT_DIR, 'icons', 'gbos-watch-symbolic.svg']));
+            if (f.query_exists(null))
+                row._icon.gicon = new Gio.FileIcon({file: f});
+            else
+                row._icon.icon_name = 'bluetooth-symbolic';
+        } else {
+            row._icon.icon_name = BATT_ICONS[item.kind] ?? 'bluetooth-symbolic';
+        }
+        row._name.text = item.name;
+        row._detail.text = item.detail ?? '';
+        row._detail.visible = !!item.detail;
+        const level = Math.max(0, Math.min(100, item.level));
+        row._fill.style = `width: ${Math.round(BATT_TRACK_PX * level / 100)}px;`;
+        row._fill.set_style_class_name(item.charging ? 'gbos-batt-fill gbos-batt-fill-charging'
+            : level <= BATT_LOW ? 'gbos-batt-fill gbos-batt-fill-low' : 'gbos-batt-fill');
+        row._pct.text = `${item.charging ? '\u26A1 ' : ''}${level}%`;
+    }
+
+    // data: the link daemon's status. battery = "82 charging" (the phone), devices = [{name, kind, level, charging,
+    // left, right, case, ...Charging}] (Bluetooth devices connected to the phone; phone helper v59 and later).
+    _updateBatteryPanel(data) {
+        const items = [];
+        const [lv, st] = String(data.battery ?? '').split(' ');
+        const phoneLevel = parseInt(lv, 10);
+        if (Number.isFinite(phoneLevel) && phoneLevel >= 0)
+            items.push({key: 'phone', kind: 'phone', name: 'Phone', level: phoneLevel, charging: st === 'charging'});
+        const devices = items.length && Array.isArray(data.devices) ? [...data.devices] : [];
+        devices.sort((a, b) => String(a?.name ?? '').localeCompare(String(b?.name ?? '')));
+        const pctOf = v => Number.isFinite(v) && v >= 0 ? v : null;
+        for (const d of devices) {
+            const left = pctOf(d?.left), right = pctOf(d?.right), box = pctOf(d?.case);
+            const buds = [left, right].filter(v => v !== null);
+            const level = pctOf(d?.level) ?? (buds.length ? Math.min(...buds) : box);
+            if (level === null)
+                continue;
+            const bolt = on => on ? '\u26A1' : '';
+            const parts = [];
+            if (left !== null)
+                parts.push(`L ${left}%${bolt(d.leftCharging)}`);
+            if (right !== null)
+                parts.push(`R ${right}%${bolt(d.rightCharging)}`);
+            if (box !== null)
+                parts.push(`Case ${box}%${bolt(d.caseCharging)}`);
+            const name = String(d.name ?? 'Device');
+            const kind = String(d.kind ?? 'device');
+            let key = `${kind}:${name}`;
+            while (items.some(i => i.key === key))
+                key += '+';
+            items.push({key, kind, name, level, charging: !!d.charging, detail: parts.join(' \u2022 ')});
+        }
+
+        // rows are kept by key, so an update changes them in place and only arrivals and departures animate
+        const animate = this.menu.isOpen;
+        const keep = new Set(items.map(i => i.key));
+        for (const [key, row] of this._battRows) {
+            if (keep.has(key))
+                continue;
+            this._battRows.delete(key);
+            if (animate && items.length) {
+                row.remove_all_transitions();
+                row.ease({
+                    height: 0, opacity: 0, duration: BATT_EASE_MS, mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+                    onComplete: () => row.destroy(),
+                });
+            } else {
+                row.destroy();
+            }
+        }
+        items.forEach((item, i) => {
+            let row = this._battRows.get(item.key);
+            const isNew = !row;
+            if (isNew) {
+                row = this._makeBatteryRow();
+                this._battRows.set(item.key, row);
+                this._battBox.add_child(row);
+            }
+            this._battBox.set_child_at_index(row, i);
+            this._fillBatteryRow(row, item);
+            if (isNew && animate && this._battItem.visible) {
+                const [, natural] = row.get_preferred_height(-1);
+                row.opacity = 0;
+                row.height = 0;
+                row.ease({
+                    height: natural, opacity: 255, duration: BATT_EASE_MS, mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+                    onComplete: () => row.set_height(-1),
+                });
+            }
+        });
+        this._battItem.visible = items.length > 0;
     }
 
     _setDotClass(cssClass) {
@@ -879,6 +1019,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                 return;
 
             if (!reply) {
+                this._updateBatteryPanel({});
                 this._setDotClass('gbos-dot-offline');
                 this._titleLabel.text = 'Phone Hub \u2022 Offline';
                 this._subLabel.text = 'Link daemon unreachable';
@@ -889,6 +1030,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             try {
                 data = JSON.parse(reply);
             } catch (_e) {
+                this._updateBatteryPanel({});
                 this._setDotClass('gbos-dot-offline');
                 this._titleLabel.text = 'Phone Hub \u2022 Error';
                 this._subLabel.text = 'Unexpected response from link daemon';
@@ -902,9 +1044,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             const appcast = String(data.appcast ?? 'inactive').toLowerCase();
             const cast = String(data.cast ?? (appcast === 'off' ? 'off' : 'on')).toLowerCase();
             const rawPhone = String(data.phone ?? '').trim();
-            // Phone battery from gb-phone-bridge: "82 charging" / "15 discharging".
-            const [battLevel, battState] = String(data.battery ?? '').split(' ');
-            const battSuffix = battLevel ? ` \u2022 ${battLevel}%${battState === 'charging' ? ' \u26A1' : ''}` : '';
+            this._updateBatteryPanel(data);
             const phoneSuffix = rawPhone && rawPhone !== 'none' ? ` (${rawPhone})` : '';
             // 'absent': a GNOME Integration install (phone link only, no GBOS): its GBOS items are hidden.
             const gbosAbsent = waydroid === 'absent';
@@ -923,11 +1063,11 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                 if (cast === 'on' && offstage > 0) {
                     this._setDotClass('gbos-dot-live');
                     this._titleLabel.text = 'Phone \u2022 Direct Live';
-                    this._subLabel.text = `Offstage: ${offstage} ${offstage === 1 ? 'app' : 'apps'}${gbosOff}${phoneSuffix}${battSuffix}`;
+                    this._subLabel.text = `Offstage: ${offstage} ${offstage === 1 ? 'app' : 'apps'}${gbosOff}${phoneSuffix}`;
                 } else if (cast === 'on') {
                     this._setDotClass('gbos-dot-direct');
                     this._titleLabel.text = 'Phone \u2022 Direct Mode';
-                    this._subLabel.text = `Offstage Ready${gbosOff}${phoneSuffix}${battSuffix}`;
+                    this._subLabel.text = `Offstage Ready${gbosOff}${phoneSuffix}`;
                 } else {
                     this._setDotClass('gbos-dot-offline');
                     this._titleLabel.text = 'Phone \u2022 Offline';
@@ -941,11 +1081,11 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                 } else if (appcast === 'live') {
                     this._setDotClass('gbos-dot-live');
                     this._titleLabel.text = 'Phone \u2022 Connected';
-                    this._subLabel.text = `AppCast: Live${phoneSuffix}${battSuffix}`;
+                    this._subLabel.text = `AppCast: Live${phoneSuffix}`;
                 } else {
                     this._setDotClass('gbos-dot-connected');
                     this._titleLabel.text = 'Phone \u2022 Connected';
-                    this._subLabel.text = `AppCast: Ready${phoneSuffix}${battSuffix}`;
+                    this._subLabel.text = `AppCast: Ready${phoneSuffix}`;
                 }
             } else if (cast === 'on') {
                 // GBOS runs but its own Phone Hub link (CDS) is not up, which takes a while after GBOS starts. The
@@ -954,15 +1094,15 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                 if (appcast === 'live') {
                     this._setDotClass('gbos-dot-live');
                     this._titleLabel.text = 'Phone \u2022 Cast Live';
-                    this._subLabel.text = `AppCast: Live${noHub}${phoneSuffix}${battSuffix}`;
+                    this._subLabel.text = `AppCast: Live${noHub}${phoneSuffix}`;
                 } else if (offstage > 0) {
                     this._setDotClass('gbos-dot-live');
                     this._titleLabel.text = 'Phone \u2022 Direct Live';
-                    this._subLabel.text = `Offstage: ${offstage} ${offstage === 1 ? 'app' : 'apps'}${noHub}${phoneSuffix}${battSuffix}`;
+                    this._subLabel.text = `Offstage: ${offstage} ${offstage === 1 ? 'app' : 'apps'}${noHub}${phoneSuffix}`;
                 } else {
                     this._setDotClass('gbos-dot-direct');
                     this._titleLabel.text = 'Phone \u2022 Direct Mode';
-                    this._subLabel.text = `Offstage Ready${noHub}${phoneSuffix}${battSuffix}`;
+                    this._subLabel.text = `Offstage Ready${noHub}${phoneSuffix}`;
                 }
             } else {
                 // (data.phone is the last known address, so it cannot tell an unreachable phone from Cast being off)
