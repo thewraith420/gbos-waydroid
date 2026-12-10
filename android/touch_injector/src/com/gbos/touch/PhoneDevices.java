@@ -70,7 +70,7 @@ final class PhoneDevices {
     private static final Map<String, Long> seen = new ConcurrentHashMap<>();  // bonded address -> last broadcast
     private static volatile long lastFastPairAd = -NEARBY_MS;   // any Fast Pair broadcast at all, ours or not
     private static long lastGmsRead = -GMS_READ_MS;
-    // last two address bytes ("D2:2D") -> {time of last broadcast, left, left charging, right, ..., case, ...}
+    // last two address bytes ("AB:CD") -> {time of last broadcast, left, left charging, right, ..., case, ...}
     private static volatile Map<String, long[]> gmsBattery = new HashMap<>();
 
     private static final String GMS_DISCOVERY = "com.google.android.gms/.nearby.discovery.service.DiscoveryService";
