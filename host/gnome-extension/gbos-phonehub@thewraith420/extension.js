@@ -649,24 +649,25 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
     // ---- battery panel
 
     _makeBatteryRow() {
-        const row = new St.BoxLayout({style_class: 'gbos-batt-row', x_expand: true});
+        // [icon] name ........ [bar] 91%, and under it (only when there is one) a full-width detail line
+        const row = new St.BoxLayout({style_class: 'gbos-batt-row', x_expand: true, ...VERTICAL_BOX_PROPS});
         row.clip_to_allocation = true;
+        const top = new St.BoxLayout({style_class: 'gbos-batt-top', x_expand: true});
         row._icon = new St.Icon({style_class: 'gbos-batt-icon', y_align: Clutter.ActorAlign.CENTER});
-        const text = new St.BoxLayout({x_expand: true, y_align: Clutter.ActorAlign.CENTER, ...VERTICAL_BOX_PROPS});
-        row._name = new St.Label({style_class: 'gbos-batt-name'});
+        row._name = new St.Label({style_class: 'gbos-batt-name', x_expand: true, y_align: Clutter.ActorAlign.CENTER});
         row._name.clutter_text.ellipsize = Pango.EllipsizeMode.END;
-        row._detail = new St.Label({style_class: 'gbos-batt-detail', opacity: 200, visible: false});
-        row._detail.clutter_text.ellipsize = Pango.EllipsizeMode.END;
-        text.add_child(row._name);
-        text.add_child(row._detail);
         const track = new St.Widget({style_class: 'gbos-batt-track', y_align: Clutter.ActorAlign.CENTER});
         row._fill = new St.Widget({style_class: 'gbos-batt-fill'});
         track.add_child(row._fill);
         row._pct = new St.Label({style_class: 'gbos-batt-pct', y_align: Clutter.ActorAlign.CENTER});
-        row.add_child(row._icon);
-        row.add_child(text);
-        row.add_child(track);
-        row.add_child(row._pct);
+        top.add_child(row._icon);
+        top.add_child(row._name);
+        top.add_child(track);
+        top.add_child(row._pct);
+        row._detail = new St.Label({style_class: 'gbos-batt-detail', opacity: 200, visible: false});
+        row._detail.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+        row.add_child(top);
+        row.add_child(row._detail);
         return row;
     }
 
@@ -691,7 +692,9 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
     }
 
     // data: the link daemon's status. battery = "82 charging" (the phone), devices = [{name, kind, level, charging,
-    // left, right, case, ...Charging}] (Bluetooth devices connected to the phone; phone helper v59 and later).
+    // left, right, case, ...Charging, nearby}] (Bluetooth devices connected to the phone, phone helper v59 and later;
+    // nearby = not connected, but broadcasting near the phone: Fast Pair earbuds with the case open (caseOpen, v60) or,
+    // on newer buds, closed (v61)).
     _updateBatteryPanel(data) {
         const items = [];
         const [lv, st] = String(data.battery ?? '').split(' ');
@@ -708,19 +711,23 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             if (level === null)
                 continue;
             const bolt = on => on ? '\u26A1' : '';
+            const name = String(d.name ?? 'Device');
+            const kind = String(d.kind ?? 'device');
             const parts = [];
+            if (d.nearby)
+                parts.push(d.caseOpen && kind === 'earbuds' ? 'Case open' : 'Nearby');
             if (left !== null)
                 parts.push(`L ${left}%${bolt(d.leftCharging)}`);
             if (right !== null)
                 parts.push(`R ${right}%${bolt(d.rightCharging)}`);
             if (box !== null)
                 parts.push(`Case ${box}%${bolt(d.caseCharging)}`);
-            const name = String(d.name ?? 'Device');
-            const kind = String(d.kind ?? 'device');
             let key = `${kind}:${name}`;
             while (items.some(i => i.key === key))
                 key += '+';
-            items.push({key, kind, name, level, charging: !!d.charging, detail: parts.join(' \u2022 ')});
+            // earbuds in their case report each bud charging, not the device as a whole
+            const budsCharging = (left === null || d.leftCharging) && (right === null || d.rightCharging) && buds.length > 0;
+            items.push({key, kind, name, level, charging: !!d.charging || budsCharging, detail: parts.join(' \u2022 ')});
         }
 
         // rows are kept by key, so an update changes them in place and only arrivals and departures animate

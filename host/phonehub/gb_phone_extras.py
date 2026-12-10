@@ -7,8 +7,9 @@ with GBOS shut down, like the notifications:
 * Battery: polled once a minute while the phone is connected; written to $GB_RUN/gb-phone-battery ("82 charging" /
   "15 discharging") for the GNOME extension and link daemon, and a GNOME notification when it drops to
   GB_LOW_BATTERY % (default 15) while not charging, once per discharge.
-* Bluetooth devices: the battery of whatever is connected to the phone (watch, earbuds...), polled every 30 s and
-  written as JSON to $GB_RUN/gb-phone-devices for the battery panel in the Phone Hub menu (helper v59 "btdevices").
+* Bluetooth devices: the battery of whatever is connected to the phone (watch, earbuds...), and of Fast Pair earbuds
+  whose case is near it, open (helper v60) or closed (v61), polled every 10 s (a case is not open for long) and written as JSON to
+  $GB_RUN/gb-phone-devices for the battery panel in the Phone Hub menu (helper v59 "btdevices").
 * Do Not Disturb sync (the "Sync Do Not Disturb" switch in the Phone Hub menu, i.e. no ~/.config/gbos/dnd-sync-off;
   GB_DND_SYNC=0 turns it off for good): GNOME's Do Not Disturb (org.gnome.desktop.notifications
   show-banners = false) and the phone's (zen mode) follow each other. Whichever side changed since the last sync wins.
@@ -115,11 +116,11 @@ class PhoneExtras:
 
     # ---- poll loop (worker thread)
     def _loop(self):
-        last_battery = 0.0
+        last_battery = last_dnd = 0.0
         seen = time.time()          # treat start-up as "just seen", so a laptop booted without the phone isn't locked
         locked_for_absence = False
         while True:
-            time.sleep(30)
+            time.sleep(10)
             ip = self.phone_ip()
             if not ip:
                 self.synced_dnd = None              # resync from scratch on the next connection
@@ -139,7 +140,8 @@ class PhoneExtras:
                     continue
             if time.time() >= self.devices_unsupported_until and not self._devices(ip):
                 self.devices_unsupported_until = time.time() + 600     # a helper older than v59 never answers
-            if self.gnome is not None:
+            if self.gnome is not None and time.time() - last_dnd >= 30:
+                last_dnd = time.time()
                 if dnd_sync_on():
                     self._dnd_poll(ip)
                 else:

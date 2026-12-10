@@ -290,6 +290,10 @@
 
 .gbos-batt-row {
     padding: 4px 0;
+    spacing: 1px;
+}
+
+.gbos-batt-top {
     spacing: 10px;
 }
 
@@ -304,6 +308,7 @@
 
 .gbos-batt-detail {
     font-size: 0.75em;
+    padding-left: 26px;     /* under the name: icon 16px + spacing 10px */
 }
 
 .gbos-batt-track {
@@ -329,6 +334,6 @@
 
 .gbos-batt-pct {
     font-size: 0.85em;
-    min-width: 48px;
+    min-width: 60px;        /* fits a charging bolt and "100%", so every bar lines up */
     text-align: right;
 }

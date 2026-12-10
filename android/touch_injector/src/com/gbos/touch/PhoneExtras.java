@@ -19,7 +19,7 @@ final class PhoneExtras {
     }
 
     /** Run a shell command as this (shell) user and return its output. */
-    private static String exec(String... cmd) {
+    static String exec(String... cmd) {
         try {
             java.lang.Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
             StringBuilder sb = new StringBuilder();
