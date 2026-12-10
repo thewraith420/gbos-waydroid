@@ -361,6 +361,13 @@ def _helper_supports(cap):
     return bool(pong and cap in pong.split())
 
 
+def _spawn_window(args):
+    """Start a viewer window on its own, and reap it when it closes (otherwise it stays a zombie until the next
+    window starts)."""
+    p = subprocess.Popen(args, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    threading.Thread(target=p.wait, daemon=True, name="gb-reap-window").start()
+
+
 def _open_offstage_mode(mode, width, height):
     """Open (or raise if already open) a native libadwaita Mirror or Desktop window."""
     pkg = f"gbos.phone.{mode}"
@@ -385,7 +392,7 @@ def _open_offstage_mode(mode, width, height):
         "--width", str(width),
         "--height", str(height),
     ]
-    subprocess.Popen(args, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _spawn_window(args)
 
 
 def _open_offstage_popout(pkg, return_home=False, notif_key=None):
@@ -412,7 +419,7 @@ def _open_offstage_popout(pkg, return_home=False, notif_key=None):
         args.append("--return-home")
     if key_hex:
         args.extend(["--notif-key", key_hex])
-    subprocess.Popen(args, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _spawn_window(args)
 
 
 def _open_app_in_cast(pkg, force_standalone=False):

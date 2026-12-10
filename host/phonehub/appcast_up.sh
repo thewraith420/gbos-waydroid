@@ -81,7 +81,9 @@ session_pids() {
 # ---------------------------------------------------------------- prerequisites
 
 wait_boot() {
-    local deadline=$(( SECONDS + BOOT_TIMEOUT )) said=""
+    # The timeout counts awake time only: each pass adds the time since the last one, at most 60 s, so a suspend
+    # (lid closed, laptop in a bag) does not use it up.
+    local waited=0 last=$SECONDS step said=""
     while :; do
         CONT=$(gb_container)        # the container's address is DHCP-assigned; follow it across Waydroid restarts
         if ! adb devices | awk -v c="$CONT" '$1==c && $2=="device" {found=1} END {exit !found}'; then
@@ -97,8 +99,10 @@ wait_boot() {
             fi
             [ "$said" != "boot" ] && { log "container reachable; waiting for boot_completed/user 10 (boot=$booted user=$user)"; said="boot"; }
         fi
-        if [ "$SECONDS" -ge "$deadline" ]; then
-            log "FATAL: container not ready after ${BOOT_TIMEOUT}s — is Waydroid running?"
+        step=$(( SECONDS - last )); last=$SECONDS
+        waited=$(( waited + (step > 60 ? 60 : step) ))
+        if [ "$waited" -ge "$BOOT_TIMEOUT" ]; then
+            log "FATAL: container not ready after ${BOOT_TIMEOUT}s awake — is Waydroid running?"
             return 1
         fi
         sleep 3
@@ -194,8 +198,8 @@ wait_cds() {
     # mid-repair with jdb attached to ambient, the notification briefly read Connected, the supervisor
     # attached a session to that process, and ambient died 0 frames in. Three samples 6 s apart means
     # the keeper has finished its gate kick (it detaches jdb) and the link stayed up.
-    local deadline=$(( SECONDS + CDS_TIMEOUT )) said="" stable=0
-    while [ "$SECONDS" -lt "$deadline" ]; do
+    local waited=0 last=$SECONDS step said="" stable=0      # awake time only, as in wait_boot
+    while [ "$waited" -lt "$CDS_TIMEOUT" ]; do
         if ! pgrep -f "jdb -attach" >/dev/null 2>&1 && cds_connected; then
             stable=$((stable + 1))
             if [ "$stable" -ge 3 ]; then
@@ -209,6 +213,8 @@ wait_cds() {
             log "waiting up to ${CDS_TIMEOUT}s for Cross Device Services (gb-hub-link owns it until we hold $LOCK)"
             said="cds"; }
         sleep 4
+        step=$(( SECONDS - last )); last=$SECONDS
+        waited=$(( waited + (step > 60 ? 60 : step) ))
     done
     log "WARN: CDS did not hold Connected for ~18s yet."
     log "      Leaving keeper unlocked; supervisor will retry until CDS connects."

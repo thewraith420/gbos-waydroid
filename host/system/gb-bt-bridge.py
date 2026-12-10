@@ -254,15 +254,21 @@ def _split(buf):
 def run_bridge(args, make_hci):
     net = ipaddress.ip_network(args.allow)
     srv = None
+    said = None
     while srv is None:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind((args.listen, args.port))
             s.listen(1)
             srv = s
         except OSError as e:
-            log.info("waiting to listen on %s:%d (%s)", args.listen, args.port, e)
+            s.close()
+            # The address only exists while the Waydroid session is up, which can be hours: say so once (and again
+            # only if the reason changes), then keep trying quietly every 2 s so the bridge is there soon after.
+            if str(e) != said:
+                log.info("waiting to listen on %s:%d (%s); retrying quietly", args.listen, args.port, e)
+                said = str(e)
             time.sleep(2)
     log.info("listening on %s:%d (adapter is only taken while a client is connected)", args.listen, args.port)
     while True:
