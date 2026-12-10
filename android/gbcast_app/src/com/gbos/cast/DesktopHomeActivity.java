@@ -65,7 +65,7 @@ import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
 /**
- * Specialized DeX-style Offstage Desktop Workspace:
+ * The Offstage Phone Desktop workspace:
  * - Persistent 40dp top panel (All Apps, Open Windows, live clickable/minimizable running-window chips,
  *   + Widget, Customize, Notifications/Battery/Clock pill) visible above maximized windows.
  * - Full-workspace 2D desktop grid with direct 1-finger click-and-drag icons/folders (drop app onto folder to merge).

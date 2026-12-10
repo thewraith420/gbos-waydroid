@@ -495,6 +495,182 @@ class TouchConn:
             self._close_locked()
 
 
+LATENCY_FLAG = os.path.expanduser("~/.config/gbos/latency-stats")
+LATENCY_LOG = os.path.join(gbos_env.STATE, "latency.log")
+NOTE_ID = b"GBOS-FRAME-TIME1"      # the phone's timing note after each frame (OffstageStream.timingNote)
+
+
+def _mono_us():
+    return time.monotonic_ns() // 1000
+
+
+class LatencyStats:
+    """Times each frame from the phone's capture to the decoded picture, and logs a summary every 5 s.
+
+    On while ~/.config/gbos/latency-stats exists. The phone (helper v56+) sends a timing note right after every frame:
+    "<seq> <capture us> <send us> <bytes> <key>" on its monotonic clock. The "clock" command, sampled a few times
+    over the control link, gives the offset between that clock and ours (the sample with the shortest round trip is
+    kept; its error is at most half that round trip). Per frame:
+      encode   capture -> sent, on the phone (composition + hardware encoder)
+      wifi     sent -> its last byte here (latency plus the time to carry the frame's bytes)
+      parser   here -> into the decoder (h264parse holding the frame)
+      decode   into -> out of avdec_h264
+      convert  videoconvert, just before the frame goes to GTK (GTK then shows it at its next screen refresh)
+      total    capture -> decoded, on one clock
+    """
+
+    def __init__(self, sid, ctl_conn):
+        self.sid = sid
+        self.ctl = ctl_conn
+        self.lock = threading.Lock()
+        self.offset_us = None          # phone clock minus ours
+        self.ping_us = None
+        self.tail = b""
+        self.arrived = collections.deque()      # (arrive, capture, send, bytes, key)
+        self.decoding = collections.deque()     # (arrive, capture, send, bytes, key, into decoder)
+        self.conv_in = {}
+        self._new_window()
+        self.closed = False
+        threading.Thread(target=self._loop, daemon=True, name="gb-latency").start()
+
+    @staticmethod
+    def wanted():
+        return os.path.exists(LATENCY_FLAG) or os.environ.get("GB_LATENCY") == "1"
+
+    def _new_window(self):
+        self.win = {k: [] for k in ("encode", "wifi", "parser", "decode", "convert", "total")}
+        self.win_bytes = 0
+        self.win_frames = 0
+        self.win_keys = 0
+        self.win_drawn = 0
+        self.win_start = _mono_us()
+
+    def new_stream(self):
+        with self.lock:
+            self.tail = b""
+            self.arrived.clear()
+            self.decoding.clear()
+
+    def feed(self, data):
+        """The receive thread: note when each frame's timing note (so the whole frame) got here."""
+        now = _mono_us()
+        buf = self.tail + data
+        pos, keep = 0, None
+        while True:
+            i = buf.find(NOTE_ID, pos)
+            if i < 0:
+                break
+            j = buf.find(b"\x80", i + len(NOTE_ID))
+            if j < 0:
+                keep = buf[i:i + 256]          # the note continues in the next read
+                break
+            try:
+                _seq, cap, snd, nbytes, key = (int(x) for x in buf[i + len(NOTE_ID):j].split())
+                with self.lock:
+                    self.arrived.append((now, cap, snd, nbytes, key))
+                    while len(self.arrived) > 30:
+                        self.arrived.popleft()
+            except ValueError:
+                pass
+            pos = j + 1
+        self.tail = keep if keep is not None else buf[max(pos, len(buf) - len(NOTE_ID) + 1):]
+
+    def on_decoder_in(self, *_a):
+        now = _mono_us()
+        with self.lock:
+            if self.arrived:
+                self.decoding.append(self.arrived.popleft() + (now,))
+                while len(self.decoding) > 30:
+                    self.decoding.popleft()
+        return Gst.PadProbeReturn.OK
+
+    def on_decoder_out(self, *_a):
+        now = _mono_us()
+        with self.lock:
+            if not self.decoding:
+                return Gst.PadProbeReturn.OK
+            arrive, cap, snd, nbytes, key, dec_in = self.decoding.popleft()
+            w = self.win
+            w["encode"].append(snd - cap)
+            w["parser"].append(dec_in - arrive)
+            w["decode"].append(now - dec_in)
+            if self.offset_us is not None:
+                w["wifi"].append(arrive + self.offset_us - snd)
+                w["total"].append(now + self.offset_us - cap)
+            self.win_frames += 1
+            self.win_bytes += nbytes
+            self.win_keys += key
+        return Gst.PadProbeReturn.OK
+
+    def on_convert_in(self, _pad, _info):
+        self.conv_in[threading.get_ident()] = _mono_us()
+        return Gst.PadProbeReturn.OK
+
+    def on_sink_in(self, _pad, _info):
+        t = self.conv_in.pop(threading.get_ident(), None)
+        if t is not None:
+            with self.lock:
+                self.win["convert"].append(_mono_us() - t)
+                self.win_drawn += 1
+        return Gst.PadProbeReturn.OK
+
+    def _sync_clock(self):
+        best = None
+        for _ in range(8):
+            t0 = _mono_us()
+            rep = self.ctl.send("clock", expect_reply=True)
+            t1 = _mono_us()
+            if not isinstance(rep, str) or not rep.startswith("clock "):
+                return                          # a helper before v56: no wifi/total figures
+            try:
+                phone = int(rep.split()[1])
+            except (IndexError, ValueError):
+                return
+            if best is None or t1 - t0 < best[0]:
+                best = (t1 - t0, phone - (t0 + t1) // 2)
+            time.sleep(0.05)
+        if best is not None:
+            with self.lock:
+                self.ping_us, self.offset_us = best
+
+    def _loop(self):
+        last_sync = 0
+        while not self.closed:
+            if time.monotonic() - last_sync > 30:
+                last_sync = time.monotonic()
+                self._sync_clock()
+            time.sleep(5)
+            self._write()
+
+    def _write(self):
+        with self.lock:
+            w, frames, nbytes, keys, drawn = self.win, self.win_frames, self.win_bytes, self.win_keys, self.win_drawn
+            secs = max(0.001, (_mono_us() - self.win_start) / 1e6)
+            ping = self.ping_us
+            self._new_window()
+        if frames == 0:
+            return
+
+        def stat(vals):
+            if not vals:
+                return "-"
+            v = sorted(vals)
+            return "%d/%d" % (round(v[len(v) // 2] / 1000), round(v[min(len(v) - 1, int(len(v) * 0.9))] / 1000))
+
+        line = "%s %s fps=%.1f Mbps=%.1f ping=%s keyframes=%d not-drawn=%d | %s ms (median/p90)" % (
+            time.strftime("%H:%M:%S"), self.sid, frames / secs, nbytes * 8 / secs / 1e6,
+            "%dms" % round(ping / 1000) if ping is not None else "-", keys, max(0, frames - drawn),
+            " ".join("%s %s" % (k, stat(w[k])) for k in ("encode", "wifi", "parser", "decode", "convert", "total")))
+        try:
+            with open(LATENCY_LOG, "a") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+    def close(self):
+        self.closed = True
+
+
 def build_gst_pipeline():
     """Create the GStreamer pipeline feeding GTK4's Paintable sink."""
     pipeline = Gst.Pipeline.new("gb-offstage")
@@ -557,6 +733,7 @@ class OffstageViewerApp(Adw.Application):
         self.size_btn = None
         self.pipeline = None
         self.appsrc = None
+        self.lat = None             # LatencyStats while ~/.config/gbos/latency-stats exists
         self.srv_sock = None
         self.peer_sock = None
         self.ctrl_srv = None
@@ -597,6 +774,14 @@ class OffstageViewerApp(Adw.Application):
     def do_activate(self):
         self.pipeline, self.appsrc, sink = build_gst_pipeline()
         self.paintable = sink.get_property("paintable")
+        if LatencyStats.wanted():
+            self.lat = LatencyStats(self.sid, self.ctl_conn)
+            dec = self.pipeline.get_by_name("dec")
+            conv = self.pipeline.get_by_name("conv")
+            for el, pad, cb in ((dec, "sink", self.lat.on_decoder_in), (dec, "src", self.lat.on_decoder_out),
+                                (conv, "sink", self.lat.on_convert_in), (sink, "sink", self.lat.on_sink_in)):
+                el.get_static_pad(pad).add_probe(Gst.PadProbeType.BUFFER, cb)
+            print(f"[gb-offstage-viewer] latency stats on: {LATENCY_LOG}", flush=True)
 
         Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.DEFAULT)
         display = Gdk.Display.get_default()
@@ -1196,6 +1381,8 @@ class OffstageViewerApp(Adw.Application):
                 continue
             self.peer_sock = conn
             conn.settimeout(2.0)
+            if self.lat is not None:
+                self.lat.new_stream()
             while not self.closing:
                 try:
                     data = conn.recv(131072)
@@ -1205,6 +1392,8 @@ class OffstageViewerApp(Adw.Application):
                     break
                 if not data:
                     break
+                if self.lat is not None:
+                    self.lat.feed(data)
                 buf = Gst.Buffer.new_wrapped(data)
                 if self.appsrc is not None:
                     self.appsrc.emit("push-buffer", buf)
@@ -1316,6 +1505,8 @@ class OffstageViewerApp(Adw.Application):
         if self.closing:
             return
         self.closing = True
+        if self.lat is not None:
+            self.lat.close()
         if self.resize_timer:
             GLib.Source.remove(self.resize_timer)
             self.resize_timer = 0

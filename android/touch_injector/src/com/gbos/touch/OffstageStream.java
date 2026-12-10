@@ -565,6 +565,7 @@ final class OffstageStream {
                     MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
                     byte[] csd = null;
                     byte[] frameBuf = new byte[256 * 1024];
+                    int noteSeq = 0;
                     long lastCheckMs = System.currentTimeMillis();
 
                     while (active && generation == gen && !s.isClosed()) {
@@ -620,14 +621,23 @@ final class OffstageStream {
                                     if (buf != null) {
                                         buf.position(info.offset);
                                         buf.limit(info.offset + info.size);
-                                        if (frameBuf.length < info.size) frameBuf = new byte[info.size + (info.size >> 2)];
+                                        if (frameBuf.length < info.size + NOTE_MAX) {
+                                            frameBuf = new byte[info.size + (info.size >> 2) + NOTE_MAX];
+                                        }
                                         buf.get(frameBuf, 0, info.size);
                                         boolean key = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+                                        long sendUs = System.nanoTime() / 1000;
                                         if (key && csd != null) out.write(csd);
                                         if (ShellCast.isAnnexB(frameBuf)) {
-                                            out.write(frameBuf, 0, info.size);
+                                            // the frame and its timing note in one write
+                                            int n = timingNote(frameBuf, info.size, ++noteSeq,
+                                                    info.presentationTimeUs, sendUs, info.size, key);
+                                            out.write(frameBuf, 0, n);
                                         } else {
                                             out.write(ShellCast.avccToAnnexB(Arrays.copyOf(frameBuf, info.size)));
+                                            byte[] note = new byte[NOTE_MAX];
+                                            out.write(note, 0, timingNote(note, 0, ++noteSeq,
+                                                    info.presentationTimeUs, sendUs, info.size, key));
                                         }
                                         out.flush();
                                     }
@@ -674,5 +684,36 @@ final class OffstageStream {
                 if (!keepSocket) ShellCast.sleepMs(100);
             }
         }
+    }
+
+    // Timing note sent right after every frame: an access unit delimiter, then an H.264 SEI "user data
+    // unregistered" NAL that decoders skip.
+    //  - The delimiter ends the frame for the PC's parser. A byte stream has no frame lengths, so without it the
+    //    parser holds each frame until the next one starts: up to 33 ms at 30 fps, and up to 100 ms on a still
+    //    screen, where frames only repeat every 100 ms. (The SEI alone does not do it: the parser cannot see where
+    //    the SEI ends until the next start code arrives, but the delimiter's end is the SEI's start code.)
+    //  - It carries "<seq> <capture us> <send us> <bytes> <key>" on the phone's monotonic clock (System.nanoTime,
+    //    which the "clock" command reports), so the viewer can time each frame's trip.
+    // All ASCII after a 16-byte ASCII id: no zero bytes, so no emulation-prevention escaping is needed.
+    static final int NOTE_MAX = 128;
+    private static final byte[] NOTE_ID = "GBOS-FRAME-TIME1".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+
+    static int timingNote(byte[] dst, int off, int seq, long captureUs, long sendUs, int bytes, boolean key) {
+        byte[] text = (seq + " " + captureUs + " " + sendUs + " " + bytes + " " + (key ? 1 : 0))
+                .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        int i = off;
+        dst[i++] = 0; dst[i++] = 0; dst[i++] = 0; dst[i++] = 1;
+        dst[i++] = 0x09;                                // NAL: access unit delimiter
+        dst[i++] = (byte) 0xF0;                         // primary_pic_type 7 (any), rbsp trailing bits
+        dst[i++] = 0; dst[i++] = 0; dst[i++] = 0; dst[i++] = 1;
+        dst[i++] = 0x06;                                // NAL: SEI
+        dst[i++] = 0x05;                                // payload: user data unregistered
+        dst[i++] = (byte) (NOTE_ID.length + text.length);
+        System.arraycopy(NOTE_ID, 0, dst, i, NOTE_ID.length);
+        i += NOTE_ID.length;
+        System.arraycopy(text, 0, dst, i, text.length);
+        i += text.length;
+        dst[i++] = (byte) 0x80;                         // rbsp trailing bits
+        return i;
     }
 }

@@ -369,7 +369,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         }));
 
         this._desktopBtn = new St.Button({
-            style_class: 'gbos-open-btn',
+            style_class: 'gbos-open-btn-secondary',     // blue once the status shows the phone reachable
             can_focus: true,
             x_expand: true,
             child: desktopBtnBox,
@@ -629,6 +629,11 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                 dot.remove_style_class_name(c);
             dot.add_style_class_name(cssClass);
         }
+        // Desktop and Mirror are both blue while the phone can be reached, both grey when it is unreachable or
+        // GBOS Cast is off on it (they stay clickable: the status can lag behind a phone that just came back)
+        const up = cssClass !== 'gbos-dot-offline' && cssClass !== 'gbos-dot-paused';
+        for (const btn of [this._desktopBtn, this._openBtn])
+            btn?.set_style_class_name(up ? 'gbos-open-btn' : 'gbos-open-btn-secondary');
     }
 
     _loadPhoneApps(force = false) {

@@ -42,6 +42,8 @@ import java.util.List;
  *   K <action> <keyCode> <meta> [rep] inject KeyEvent (action 0=DOWN, 1=UP)
  *   KC                                release every held key (focus lost / disconnect)
  *   ping                              answers "pong v2 key" (capability & RTT probe)
+ *   clock                             answers "clock <us>": the phone's monotonic clock, so a PC can line its own
+ *                                     clock up with the timing notes in the Offstage video stream
  *   gesture <verb> [args]             passed to the gesture agent (loopback only); answers "gesture ok|fail"
  * Coordinates are phone pixels. Network peers must be on the same subnet as one of the phone's own addresses
  * (checked by PhoneFiles before TLS); the token is the credential. The explicit allowedIp argument, if given, is
@@ -398,7 +400,7 @@ public class Main {
                 ShellCast.updateHost(s.getInetAddress().getHostAddress(), false);
                 String v = p[1];
                 try {
-                    if (v.equals("ping")) { out.write("pong v55 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol applocal multipc appspull multipcnotifs offstagenotif offstagetakeover offstagephonetakeover netmove peerfind offstagemovetask desktopwindows widgetbind desktop300 desktopnav rightclick\n".getBytes()); out.flush(); }
+                    if (v.equals("ping")) { out.write("pong v57 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol applocal multipc appspull multipcnotifs offstagenotif offstagetakeover offstagephonetakeover netmove peerfind offstagemovetask desktopwindows widgetbind desktop300 desktopnav rightclick latency frameend\n".getBytes()); out.flush(); }
                     else if (v.equals("target") && p.length >= 3) {
                         if ("mirror".equals(p[2])) {
                             CONN_TARGET.set(1);
@@ -429,6 +431,7 @@ public class Main {
                         out.flush();
                     }
                     else if (v.equals("battery")) { out.write((PhoneExtras.battery() + "\n").getBytes()); out.flush(); }
+                    else if (v.equals("clock")) { out.write(("clock " + System.nanoTime() / 1000 + "\n").getBytes()); out.flush(); }
                     else if (v.equals("dnd")) { out.write((PhoneExtras.dnd(p.length >= 3 ? p[2] : "status") + "\n").getBytes()); out.flush(); }
                     else if (v.equals("unlock")) { out.write("unlock failed use-tls\n".getBytes()); out.flush(); }   // the PIN goes only over PhoneFiles' TLS port
                     else if (v.equals("ring")) { out.write((PhoneExtras.ring(p.length >= 3 ? p[2] : "on") + "\n").getBytes()); out.flush(); }

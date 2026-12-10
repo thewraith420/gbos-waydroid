@@ -20,7 +20,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Apps on the Offstage Desktop as windows, plus DeX-style taskbar / nav actions (Back, Show Desktop toggle,
+ * Apps on the Offstage Desktop as windows, plus desktop taskbar / nav actions (Back, Show Desktop toggle,
  * Open Windows switcher) and foreign secondary-launcher suppression.
  */
 final class DesktopWindows {
