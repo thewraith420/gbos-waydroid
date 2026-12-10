@@ -130,7 +130,7 @@ final class DesktopWindows {
             }
             int[] size = displaySize(d);
             if (size == null) continue;
-            Rect work = workArea(size);
+            Rect work = workArea(d, size);
             float dp = size[2] / 160f;
 
             boolean checkedTopHome = false;
@@ -241,11 +241,15 @@ final class DesktopWindows {
         System.out.println("DESKWIN [" + d + "] Desktop closed: stopped watching");
     }
 
-    /** Reserve top 70dp (status bar + Desktop Top Panel) and bottom 58dp (SystemUI taskbar). */
-    private static Rect workArea(int[] size) {
+    /**
+     * Where windows go. With the system bars: below the status bar and the Desktop's top panel (70dp) and above the
+     * taskbar (58dp). Without them: below the top panel only (10dp margin + 40dp + 4dp), down to the bottom edge.
+     */
+    private static Rect workArea(int d, int[] size) {
         float dp = size[2] / 160f;
-        int top = Math.min(size[1] - 120, Math.round(70 * dp));
-        int bot = Math.max(top + 100, size[1] - Math.round(58 * dp));
+        boolean bars = VirtualScreen.hasSystemBars(d);
+        int top = Math.min(size[1] - 120, Math.round((bars ? 70 : 54) * dp));
+        int bot = Math.max(top + 100, size[1] - Math.round((bars ? 58 : 0) * dp));
         return new Rect(0, top, size[0], bot);
     }
 
@@ -310,7 +314,7 @@ final class DesktopWindows {
         try {
             List<?> tasks = (List<?>) st.list.invoke(st.atm, d);
             int[] size = displaySize(d);
-            Rect work = size != null ? workArea(size) : null;
+            Rect work = size != null ? workArea(d, size) : null;
             float dp = size != null ? size[2] / 160f : 2f;
             synchronized (st) {
                 for (Object o : tasks) {
@@ -610,16 +614,20 @@ final class DesktopWindows {
         DesktopSupport.openRecentsAsync(d, true);
     }
 
-    /** A window for a phone app on the desktop: phone-like width, most of the height, each one a step down-right. */
+    /**
+     * A window for a phone app on the desktop: phone-like width, most of the height, each one a step down-right, with a
+     * 16dp gap above and below (without the taskbar, the work area reaches the screen's bottom edge).
+     */
     static Rect cascaded(Rect work, float dp, int n) {
+        int gap = Math.round(16 * dp);
         int w = Math.min(Math.round(430 * dp), Math.round(work.width() * 0.6f));
-        int h = Math.round(work.height() * 0.88f);
+        int h = Math.min(Math.round(work.height() * 0.88f), work.height() - 2 * gap);
         int step = Math.round(40 * dp);
         int span = Math.max(1, (work.width() - w - Math.round(120 * dp)) / step);
         int k = n % Math.min(span, 8);
         int x = work.left + Math.round(120 * dp) + k * step;
-        int y = work.top + Math.round(16 * dp) + Math.max(0, Math.min(k * step, work.height() - h - Math.round(16 * dp)));
-        return new Rect(x, y, x + w, Math.min(y + h, work.bottom));
+        int y = work.top + gap + Math.max(0, Math.min(k * step, work.height() - h - 2 * gap));
+        return new Rect(x, y, x + w, Math.min(y + h, work.bottom - gap));
     }
 
     private static boolean nearly(Rect a, Rect b) {

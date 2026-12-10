@@ -400,7 +400,7 @@ public class Main {
                 ShellCast.updateHost(s.getInetAddress().getHostAddress(), false);
                 String v = p[1];
                 try {
-                    if (v.equals("ping")) { out.write("pong v57 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol applocal multipc appspull multipcnotifs offstagenotif offstagetakeover offstagephonetakeover netmove peerfind offstagemovetask desktopwindows widgetbind desktop300 desktopnav rightclick latency frameend\n".getBytes()); out.flush(); }
+                    if (v.equals("ping")) { out.write("pong v58 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol applocal multipc appspull multipcnotifs offstagenotif offstagetakeover offstagephonetakeover netmove peerfind offstagemovetask desktopwindows widgetbind desktop300 desktopnav rightclick latency frameend desktopbare\n".getBytes()); out.flush(); }
                     else if (v.equals("target") && p.length >= 3) {
                         if ("mirror".equals(p[2])) {
                             CONN_TARGET.set(1);
@@ -769,7 +769,8 @@ public class Main {
                 int vd = isDesk ? OffstageStream.dpiForDisplay(deskD) : VirtualScreen.dpi();
                 float dpUnit = (vd > 0 ? vd : 300) / 160f;
                 float sbH = Math.max(30f, 32f * (vd > 0 ? vd : 180) / 160f);
-                if (isDesk && scaledY >= 0f && scaledY <= sbH) {
+                boolean bars = isDesk && VirtualScreen.hasSystemBars(deskD);   // else the top panel and windows reach the edges
+                if (bars && scaledY >= 0f && scaledY <= sbH) {
                     // Intercept top status-bar touches/pulldowns so SystemUI never opens NotificationShade on display 0.
                     desktopStatusBarTouch = true;
                     desktopStatusBarDownY = scaledY;
@@ -777,7 +778,7 @@ public class Main {
                 }
                 int vw = isDesk ? OffstageStream.widthForDisplay(deskD) : VirtualScreen.width();
                 int vh = isDesk ? OffstageStream.heightForDisplay(deskD) : VirtualScreen.height();
-                if (isDesk && vw > 0 && vh > 0
+                if (bars && vw > 0 && vh > 0
                         && scaledY >= vh - 56f * dpUnit
                         && scaledX >= vw - 226f * dpUnit) {
                     if (scaledX < vw - 160f * dpUnit) desktopNavTouch = 1;

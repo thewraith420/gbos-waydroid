@@ -167,8 +167,8 @@ final class DesktopWidgets {
                     if (!dragging && Math.hypot(dx, dy) > dp(4)) dragging = true;
                     if (dragging || longPressed) {
                         int maxLeft = Math.max(dp(6), layerW() - lp.width - dp(6));
-                        int minTop = dp(72);
-                        int maxTop = Math.max(minTop, layerH() - dp(58) - lp.height);
+                        int minTop = topLimit();
+                        int maxTop = Math.max(minTop, layerH() - bottomGap() - lp.height);
                         lp.leftMargin = clamp(origLeft + dx, dp(6), maxLeft);
                         lp.topMargin = clamp(origTop + dy, minTop, maxTop);
                         setLayoutParams(lp);
@@ -282,7 +282,7 @@ final class DesktopWidgets {
                     int dx = Math.round(e.getRawX() - downRawX);
                     int dy = Math.round(e.getRawY() - downRawY);
                     int minX = dp(6), maxX = Math.max(minX + dp(96), layerW() - dp(6));
-                    int minY = dp(72), maxY = Math.max(minY + dp(72), layerH() - dp(58));
+                    int minY = topLimit(), maxY = Math.max(minY + dp(72), layerH() - bottomGap());
                     int minW = dp(96), minH = dp(72);
                     if (edgeMask != 0) {
                         int nl = origL, nt = origT, nr = origR, nb = origB;
@@ -421,11 +421,11 @@ final class DesktopWidgets {
             int rx = clamp(fLp.leftMargin + fLp.width - pw, dp(8), maxLeft);
             int ry = fLp.topMargin >= dp(112)
                     ? (fLp.topMargin - ph - dp(8))
-                    : Math.min(layerH() - dp(58) - ph, fLp.topMargin + fLp.height + dp(8));
+                    : Math.min(layerH() - bottomGap() - ph, fLp.topMargin + fLp.height + dp(8));
             FrameLayout.LayoutParams rLp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             rLp.leftMargin = rx;
-            rLp.topMargin = Math.max(dp(72), ry);
+            rLp.topMargin = Math.max(topLimit(), ry);
             removePill.setLayoutParams(rLp);
         }
     }
@@ -834,7 +834,7 @@ final class DesktopWidgets {
         Frame f = new Frame(id, v);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h);
         lp.leftMargin = clamp(x, dp(6), Math.max(dp(6), layerW() - w - dp(6)));
-        lp.topMargin = clamp(y, dp(72), Math.max(dp(72), layerH() - dp(58) - h));
+        lp.topMargin = clamp(y, topLimit(), Math.max(topLimit(), layerH() - bottomGap() - h));
         layer.addView(f, lp);
         frames.add(f);
         reportSize(f);
@@ -878,6 +878,15 @@ final class DesktopWidgets {
 
     private int layerW() {
         return layer.getWidth() > 0 ? layer.getWidth() : act.getResources().getDisplayMetrics().widthPixels;
+    }
+
+    /** Widgets stay below the top panel, and above the taskbar when the Desktop has one. */
+    private int topLimit() {
+        return dp(DesktopHomeActivity.systemBars ? 72 : 56);
+    }
+
+    private int bottomGap() {
+        return dp(DesktopHomeActivity.systemBars ? 58 : 12);
     }
 
     private int layerH() {

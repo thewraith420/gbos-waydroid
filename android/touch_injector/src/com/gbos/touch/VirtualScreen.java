@@ -3,11 +3,14 @@ package com.gbos.touch;
 import android.content.AttributionSource;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.hardware.display.VirtualDisplayConfig;
+import android.media.ImageReader;
 import android.os.Looper;
 import android.os.Process;
+import android.os.SystemClock;
 import android.view.Surface;
 
 import java.io.File;
@@ -48,7 +51,17 @@ final class VirtualScreen {
     static volatile float inputScale = 1f;
     private static Context context;
 
+    /** Phone Desktop displays made without the system's status bar and taskbar (see systemDesktop). Display ids are
+     *  never reused, so an id staying here after its display is gone does no harm. */
+    private static final java.util.Set<Integer> bareDesktops = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static Boolean systemDesktop;       // asked once per helper run
+
     private VirtualScreen() {}
+
+    /** False for a Phone Desktop made without the system's status bar and taskbar. */
+    static boolean hasSystemBars(int displayId) {
+        return !bareDesktops.contains(displayId);
+    }
 
     /** The display id while it exists, else -1. */
     static int id() {
@@ -170,10 +183,11 @@ final class VirtualScreen {
     static synchronized VirtualDisplay createStandalone(
             String name, Surface surface, int w, int h, int dpi, boolean decorated) throws Exception {
         DisplayManager dm = DisplayManager.class.getDeclaredConstructor(Context.class).newInstance(context());
+        boolean bars = decorated && systemDesktop(dm, w, h, dpi);
         int flags = PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL
                 | TRUSTED | OWN_DISPLAY_GROUP | ALWAYS_UNLOCKED | TOUCH_FEEDBACK_DISABLED | OWN_FOCUS;
         if (decorated) {
-            flags |= SHOULD_SHOW_SYSTEM_DECORATIONS;
+            if (bars) flags |= SHOULD_SHOW_SYSTEM_DECORATIONS;
         } else {
             flags |= DEVICE_DISPLAY_GROUP;
         }
@@ -193,6 +207,7 @@ final class VirtualScreen {
             out = dm.createVirtualDisplay(b.build());
         }
         int newId = out.getDisplay().getDisplayId();
+        if (decorated && !bars) bareDesktops.add(newId);
         if (decorated) {
             try {
                 Class<?> sm = Class.forName("android.os.ServiceManager");
@@ -200,8 +215,10 @@ final class VirtualScreen {
                 if (wb != null) {
                     Object wm = Class.forName("android.view.IWindowManager$Stub")
                             .getMethod("asInterface", Class.forName("android.os.IBinder")).invoke(null, wb);
-                    try { wm.getClass().getMethod("setShouldShowSystemDecors", int.class, boolean.class).invoke(wm, newId, true); }
-                    catch (Throwable t) { System.out.println("VSCREEN setShouldShowSystemDecors: " + t); }
+                    if (bars) {
+                        try { wm.getClass().getMethod("setShouldShowSystemDecors", int.class, boolean.class).invoke(wm, newId, true); }
+                        catch (Throwable t) { System.out.println("VSCREEN setShouldShowSystemDecors: " + t); }
+                    }
                     try { wm.getClass().getMethod("setDisplayImePolicy", int.class, int.class).invoke(wm, newId, 2); }
                     catch (Throwable t) { System.out.println("VSCREEN setDisplayImePolicy: " + t); }
                 }
@@ -211,6 +228,54 @@ final class VirtualScreen {
             DesktopSupport.onDesktopDisplayCreated(newId);
         }
         return out;
+    }
+
+    /**
+     * Whether the phone would run its own desktop (its taskbar and desktop windowing) on a display like the Phone
+     * Desktop. Asked once per helper run, on a throwaway display of the same size. A phone that would (newer phones with
+     * a desktop mode for connected displays) keeps the system's status bar and taskbar on the Phone Desktop. One that
+     * would not (Pixel 7, MEASURED 2026-12-09: isEligibleForDesktopMode false) gets the Phone Desktop without them: the
+     * taskbar there only repeated the Desktop's top panel and the PC window's buttons, and took 56dp. App windows keep
+     * their title bars either way (MEASURED the same day). If the answer is unclear, the bars stay (the old behaviour).
+     */
+    private static synchronized boolean systemDesktop(DisplayManager dm, int w, int h, int dpi) {
+        if (systemDesktop != null) return systemDesktop;
+        boolean bars = true;
+        VirtualDisplay probe = null;
+        ImageReader ir = null;
+        try {
+            Object wm = Class.forName("android.view.IWindowManager$Stub")
+                    .getMethod("asInterface", Class.forName("android.os.IBinder"))
+                    .invoke(null, Class.forName("android.os.ServiceManager").getMethod("getService", String.class)
+                            .invoke(null, "window"));
+            Method decors = wm.getClass().getMethod("shouldShowSystemDecors", int.class);
+            Method eligible = wm.getClass().getMethod("isEligibleForDesktopMode", int.class);
+            ir = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
+            VirtualDisplayConfig.Builder b = new VirtualDisplayConfig.Builder("gbos-desktop-check", w, h, dpi)
+                    .setSurface(ir.getSurface())
+                    .setFlags(PUBLIC | OWN_CONTENT_ONLY | DESTROY_CONTENT_ON_REMOVAL | TRUSTED | OWN_DISPLAY_GROUP
+                            | ALWAYS_UNLOCKED | SHOULD_SHOW_SYSTEM_DECORATIONS);
+            try { b.setHomeSupported(true); } catch (Throwable ignored) {}
+            probe = dm.createVirtualDisplay(b.build());
+            int pid = probe.getDisplay().getDisplayId();
+            // The window manager learns of a new display a moment later; until then both answers read false.
+            long until = SystemClock.uptimeMillis() + 3000;
+            while (!(Boolean) decors.invoke(wm, pid)) {
+                if (SystemClock.uptimeMillis() > until) throw new IllegalStateException("display " + pid + " not ready");
+                SystemClock.sleep(30);
+            }
+            bars = (Boolean) eligible.invoke(wm, pid);
+            System.out.println("VSCREEN the phone's own desktop mode on a display like the Phone Desktop: "
+                    + (bars ? "yes, keeping its status bar and taskbar" : "no, Phone Desktop without the system bars"));
+        } catch (Throwable t) {
+            System.out.println("VSCREEN desktop-mode check failed, keeping the system bars: " + t);
+            bars = true;
+        } finally {
+            if (probe != null) try { probe.release(); } catch (Throwable ignored) {}
+            if (ir != null) ir.close();
+        }
+        systemDesktop = bars;
+        return bars;
     }
 
     /** End of an Offstage session: close the display and the apps on it. */

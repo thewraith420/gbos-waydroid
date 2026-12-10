@@ -97,8 +97,9 @@ public class DesktopShadeActivity extends Activity {
             @Override
             public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
                 android.graphics.Insets sys = insets.getInsets(WindowInsets.Type.systemBars());
-                int top = Math.max(sys.top + dp(46), dp(74));
-                int bottom = Math.max(sys.bottom + dp(8), dp(64));
+                // follows the bars' real insets; a Desktop without the system bars has the top panel at the top
+                int top = Math.max(sys.top + dp(46), dp(58));
+                int bottom = Math.max(sys.bottom + dp(8), dp(12));
                 v.setPadding(dp(16), top, dp(16), bottom);
                 updateCardWidth();
                 return insets;

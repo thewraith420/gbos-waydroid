@@ -176,14 +176,17 @@ public class DesktopHomeActivity extends Activity {
         root = new FrameLayout(this);
         mainCol = new LinearLayout(this);
         mainCol.setOrientation(LinearLayout.VERTICAL);
-        mainCol.setPadding(dp(14), dp(28), dp(14), dp(58));
+        mainCol.setPadding(dp(14), dp(10), dp(14), dp(12));
         root.addView(mainCol, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         mainCol.setOnApplyWindowInsetsListener((v, insets) -> {
             android.graphics.Insets sys = insets.getInsets(WindowInsets.Type.systemBars());
-            int top = Math.max(sys.top + dp(2), dp(28));
-            int bottom = Math.max(sys.bottom + dp(2), dp(58));
+            // The status bar and taskbar report their real height (35px and 71px at 202dpi); a Phone Desktop made
+            // without them (VirtualScreen.systemDesktop in the helper) reports none and gets the space back.
+            systemBars = sys.top > 0 || sys.bottom > 0;
+            int top = Math.max(sys.top + dp(2), dp(10));
+            int bottom = Math.max(sys.bottom + dp(2), dp(12));
             v.setPadding(dp(14), top, dp(14), bottom);
             return insets;
         });
@@ -775,6 +778,9 @@ public class DesktopHomeActivity extends Activity {
         }
     }
 
+    /** Whether this Desktop has the system's status bar and taskbar (from the insets; until they arrive, assume so). */
+    static volatile boolean systemBars = true;
+
     static Rect computeNextWindowBounds(Context ctx) {
         Rect all;
         try {
@@ -785,15 +791,17 @@ public class DesktopHomeActivity extends Activity {
             all = new Rect(0, 0, dm.widthPixels, dm.heightPixels);
         }
         float dens = ctx.getResources().getDisplayMetrics().density;
-        Rect work = new Rect(0, Math.round(70 * dens), all.width(), all.height() - Math.round(58 * dens));
+        Rect work = new Rect(0, Math.round((systemBars ? 70 : 54) * dens), all.width(),
+                all.height() - Math.round((systemBars ? 58 : 0) * dens));
+        int gap = Math.round(16 * dens);                // above and below, as in the helper's DesktopWindows.cascaded
         int w = Math.min(Math.round(430 * dens), Math.round(work.width() * 0.6f));
-        int h = Math.round(work.height() * 0.88f);
+        int h = Math.min(Math.round(work.height() * 0.88f), work.height() - 2 * gap);
         int step = Math.round(40 * dens);
         int span = Math.max(1, Math.min(8, (work.width() - w - Math.round(120 * dens)) / step));
         int k = windowsOpened++ % span;
         int x = work.left + Math.round(120 * dens) + k * step;
-        int y = work.top + Math.round(16 * dens) + Math.max(0, Math.min(k * step, work.height() - h - Math.round(16 * dens)));
-        return new Rect(x, y, x + w, Math.min(y + h, work.bottom));
+        int y = work.top + gap + Math.max(0, Math.min(k * step, work.height() - h - 2 * gap));
+        return new Rect(x, y, x + w, Math.min(y + h, work.bottom - gap));
     }
 
     /** 2D desktop grid placement: keep valid coordinates, clamp displaced ones, seed remaining on left half. */
