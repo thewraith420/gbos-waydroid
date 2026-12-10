@@ -296,7 +296,10 @@ def build_plan(base, head):
                           "the Download step.")
     phone_side = gnome or cfg["phone_hub"]
     stale = stale_phone_builds(W) if phone_side else []
-    if stale or touched("android/", "recipe/", "assets/", "sources.lock", "prebuilt.sha256", "installer/gbos-install.py"):
+    # native/ is compiled here only with the NDK; a prebuilt install gets those binaries from a release (prebuilt.sha256)
+    native_here = not gnome and cfg["source"] != "prebuilt" and touched("native/")
+    if stale or native_here or touched("android/", "recipe/", "assets/", "sources.lock", "prebuilt.sha256",
+                                       "installer/gbos-install.py"):
         argv = me + ["prepare", "--downloads", D, "--work", W]
         if gnome:
             argv.append("--gnome")
@@ -321,7 +324,8 @@ def build_plan(base, head):
     # 3. the overlay (full GBOS only)
     image_changed = []
     if not gnome:
-        bake = everything or "recipe/bake-apps.sh" in files
+        # new Android binaries (native/ built here, or a release's prebuilt ones) only reach GBOS through the bake
+        bake = everything or "recipe/bake-apps.sh" in files or native_here or "prebuilt.sha256" in files
         for f in files:
             if f in ("recipe/try.sh", "recipe/build-system-img.sh"):
                 image_changed.append(f)         # these two build the image: the bake script only names them

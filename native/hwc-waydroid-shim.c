@@ -21,6 +21,15 @@
  *   6. wl_proxy_marshal_array_flags() + create_dmabuf_wl_buffer(): emits Planes 1..N
  *      for multi-plane CrOS gralloc buffers (e.g. NV12/YV12 video layers like App Cast)
  *      because hwcomposer.waydroid.so only forwards Plane 0 before create_immed().
+ *   7. create_dmabuf_wl_buffer(): never hands the compositor a format it rejects, because
+ *      create_immed() with one is a fatal protocol error: the compositor drops the
+ *      connection, hwc_wayland_thread() aborts and Android restarts to the boot animation.
+ *      MEASURED 2026-12-09 with Netflix on GNOME 48: its video frames are
+ *      HAL_PIXEL_FORMAT_YCbCr_420_888, which hwcomposer.waydroid.so passes on as minigbm's
+ *      placeholder fourcc '9997' ("error 7: Unsupported buffer format 926497081").
+ *      The real format the allocator picked is read from the gralloc handle; YV12 (YVU420,
+ *      which Mutter 48 does not take) goes out as I420 (YUV420) with the U and V planes
+ *      swapped, the same picture; anything still unknown or unsupported is skipped.
  */
 
 #define _GNU_SOURCE
@@ -169,6 +178,28 @@ static bool prop_is_true(const char *key) {
     return strcmp(val, "true") == 0 || strcmp(val, "1") == 0;
 }
 
+/* minigbm's placeholders for "the allocator picks the layout" ('9997', '9998'): never real formats */
+#define GB_FLEX_YCBCR_420_888 0x37393939U
+#define GB_FLEX_IMPL_DEFINED 0x38393939U
+#define GB_DRM_YVU420 0x32315659U /* YV12: Y, V, U planes */
+#define GB_DRM_YUV420 0x32315559U /* YU12 / I420: Y, U, V planes */
+#define GB_DRM_NV21 0x3132564eU
+
+static bool is_flex_placeholder(uint32_t fmt) {
+    return fmt == GB_FLEX_YCBCR_420_888 || fmt == GB_FLEX_IMPL_DEFINED;
+}
+
+/* A fourcc made of printable characters (a real DRM format, not 0 or garbage). */
+static bool is_plausible_fourcc(uint32_t fmt) {
+    for (int i = 0; i < 4; i++) {
+        uint32_t c = (fmt >> (8 * i)) & 0xffU;
+        if (c < 0x20U || c > 0x7eU) return false;
+    }
+    return true;
+}
+
+static int g_format_log_count = 0;
+
 static bool is_multiplane_yuv_fourcc(uint32_t fmt) {
     return fmt == 0x3231564eU /* NV12 */ ||
            fmt == 0x32315659U /* YV12 */ ||
@@ -280,6 +311,10 @@ void **_Z23create_dmabuf_wl_bufferP7displayRK15buffer_metadataiiiimPK13native_ha
     int offset, uint64_t modifier, const native_handle_c_t *handle) {
     static create_dmabuf_fn_t real_fn = NULL;
 
+    uint32_t fmt = (uint32_t)drm_format;     /* what the compositor will be told (see 7. above) */
+    bool swap_uv = false;
+    bool is_cros = false;                    /* a CrOS (minigbm) gralloc handle, layout checked by its magic */
+    uint32_t num_planes = 0;
     bool bad = false;
     const char *reason = "";
     int saved_errno = 0;
@@ -305,8 +340,6 @@ void **_Z23create_dmabuf_wl_bufferP7displayRK15buffer_metadataiiiimPK13native_ha
     }
 
     if (!bad) {
-        bool is_cros = false;
-        uint32_t num_planes = 0;
         if (handle->numFds + handle->numInts == 36) {
             const uint8_t *raw = (const uint8_t *)handle;
             uint32_t magic = read_u32_unaligned(raw + 0x74);
@@ -319,6 +352,35 @@ void **_Z23create_dmabuf_wl_bufferP7displayRK15buffer_metadataiiiimPK13native_ha
             }
         }
 
+        if (is_flex_placeholder(fmt)) {
+            /* cros_gralloc_handle.format (offset 0x5c, between height and tiling): the resolved DRM format */
+            uint32_t real = is_cros ? read_u32_unaligned((const uint8_t *)handle + 0x5c) : 0U;
+            if (!is_plausible_fourcc(real) || is_flex_placeholder(real)) {
+                bad = true;
+                reason = "unresolved_flex_format";
+            } else {
+                if (__atomic_fetch_add(&g_format_log_count, 1, __ATOMIC_RELAXED) < 10) {
+                    ALOGI("placeholder format 0x%x is 0x%x in the gralloc handle (%u plane(s))",
+                          fmt, real, num_planes);
+                }
+                fmt = real;
+            }
+        }
+        if (!bad && fmt == GB_DRM_YVU420) {
+            if (is_cros && num_planes == 3U) {
+                fmt = GB_DRM_YUV420;
+                swap_uv = true;
+            } else {
+                bad = true;
+                reason = "yv12_without_3_planes";
+            }
+        } else if (!bad && fmt == GB_DRM_NV21) {
+            bad = true;
+            reason = "nv21_unsupported_by_compositor";
+        }
+    }
+
+    if (!bad) {
         if (is_cros && num_planes > 1U) {
             const uint8_t *raw = (const uint8_t *)handle;
             uint32_t extra = num_planes - 1U;
@@ -327,15 +389,16 @@ void **_Z23create_dmabuf_wl_bufferP7displayRK15buffer_metadataiiiimPK13native_ha
             pending.extra_count = extra;
             pending.mod_hi = (uint32_t)(modifier >> 32);
             pending.mod_lo = (uint32_t)(modifier & 0xffffffffU);
-            pending.drm_format = (uint32_t)drm_format;
+            pending.drm_format = fmt;
             pending.modifier = modifier;
 
             for (uint32_t i = 0; i < extra; i++) {
-                uint32_t p = i + 1U;
-                int32_t fd_p = read_s32_unaligned(raw + 0x0c + p * 4U);
-                uint32_t stride_p = read_u32_unaligned(raw + 0x20 + p * 4U);
-                uint32_t offset_p = read_u32_unaligned(raw + 0x30 + p * 4U);
-                uint32_t size_p = read_u32_unaligned(raw + 0x40 + p * 4U);
+                uint32_t p = i + 1U;                                  /* plane index the compositor sees */
+                uint32_t src = swap_uv ? (p == 1U ? 2U : p == 2U ? 1U : p) : p;   /* plane in the handle */
+                int32_t fd_p = read_s32_unaligned(raw + 0x0c + src * 4U);
+                uint32_t stride_p = read_u32_unaligned(raw + 0x20 + src * 4U);
+                uint32_t offset_p = read_u32_unaligned(raw + 0x30 + src * 4U);
+                uint32_t size_p = read_u32_unaligned(raw + 0x40 + src * 4U);
 
                 struct stat pst;
                 char plink[256] = "";
@@ -363,7 +426,7 @@ void **_Z23create_dmabuf_wl_bufferP7displayRK15buffer_metadataiiiimPK13native_ha
                 pending.active = true;
                 g_dmabuf_tls = pending;
             }
-        } else if (is_multiplane_yuv_fourcc((uint32_t)drm_format)) {
+        } else if (is_multiplane_yuv_fourcc(fmt)) {
             bad = true;
             reason = "missing_yuv_planes";
         }
@@ -400,7 +463,7 @@ void **_Z23create_dmabuf_wl_bufferP7displayRK15buffer_metadataiiiimPK13native_ha
         }
     }
 
-    void **res = real_fn(sret, dpy, meta, prime_fd, drm_format, stride, offset, modifier, handle);
+    void **res = real_fn(sret, dpy, meta, prime_fd, (int)fmt, stride, offset, modifier, handle);
     g_dmabuf_tls.active = false;
     return res;
 }
