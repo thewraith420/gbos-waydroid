@@ -159,6 +159,21 @@
     spacing: 8px;
 }
 
+/* the All Apps header: click to fold the grid away or show it */
+.gbos-apps-toggle {
+    border-radius: 8px;
+    padding: 2px 6px 2px 2px;
+}
+
+.gbos-apps-toggle:hover,
+.gbos-apps-toggle:focus {
+    background-color: rgba(128, 128, 128, 0.18);
+}
+
+.gbos-apps-toggle-box {
+    spacing: 4px;
+}
+
 .gbos-sync-btn {
     border-radius: 99px;
     padding: 2px 8px;

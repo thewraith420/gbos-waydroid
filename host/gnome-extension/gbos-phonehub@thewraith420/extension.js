@@ -52,6 +52,11 @@ function _dndSyncOffFile() {
     return Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), 'gbos', 'dnd-sync-off']));
 }
 
+// the All Apps grid folded away (the flag file exists) or shown
+function _appsCollapsedFile() {
+    return Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), 'gbos', 'phone-apps-collapsed']));
+}
+
 function _notifSyncOffFile() {
     return Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), 'gbos', 'notif-sync-off']));
 }
@@ -297,6 +302,16 @@ class GbosActionButton extends St.Button {
     }
 });
 
+// The apps grid: a scroll view that is never squeezed below its natural height (capped by its CSS max-height). A plain
+// one may shrink to nothing when the menu is taller than the screen; this way the whole menu scrolls instead.
+const GbosAppsScrollView = GObject.registerClass(
+class GbosAppsScrollView extends St.ScrollView {
+    vfunc_get_preferred_height(forWidth) {
+        const [, natural] = super.vfunc_get_preferred_height(forWidth);
+        return [natural, natural];
+    }
+});
+
 const GbosPhoneHubIndicator = GObject.registerClass(
 class GbosPhoneHubIndicator extends PanelMenu.Button {
     _init() {
@@ -330,6 +345,24 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         panelBox.add_child(panelIcon);
         panelBox.add_child(this._panelDot);
         this.add_child(panelBox);
+
+        // The whole menu sits in one scrolling section: GNOME caps a panel menu at the screen's height, so on a short
+        // screen it stops at the bottom edge and scrolls instead of running off it (or squashing the apps grid).
+        this._menuSection = new PopupMenu.PopupMenuSection();
+        this.menu.addMenuItem(this._menuSection);
+        this._menuScroll = new St.ScrollView({
+            style_class: 'gbos-menu-scroll',
+            hscrollbar_policy: St.PolicyType.NEVER,
+            vscrollbar_policy: St.PolicyType.AUTOMATIC,
+            overlay_scrollbars: true,
+            x_expand: true,
+        });
+        this.menu.box.remove_child(this._menuSection.actor);
+        if (typeof this._menuScroll.set_child === 'function')
+            this._menuScroll.set_child(this._menuSection.actor);
+        else
+            this._menuScroll.add_child(this._menuSection.actor);
+        this.menu.box.add_child(this._menuScroll);
 
         // 1) Status card + Open Phone Home button
         const cardItem = new PopupMenu.PopupBaseMenuItem({
@@ -420,7 +453,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         card.add_child(openRow);
 
         cardItem.add_child(card);
-        this.menu.addMenuItem(cardItem);
+        this._menuSection.addMenuItem(cardItem);
 
         // 1b) Battery: the phone, then each Bluetooth device connected to it that reports a battery (watch, earbuds...),
         // one row each, so the panel grows and shrinks as devices connect and go; hidden while no battery is known.
@@ -431,7 +464,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         battWrap.add_child(this._battBox);
         this._battItem.add_child(battWrap);
         this._battItem.visible = false;
-        this.menu.addMenuItem(this._battItem);
+        this._menuSection.addMenuItem(this._battItem);
 
         // Pocket mode: the phone's screen dark and its touchscreen ignored (as during a mirrored cast), phone kept awake
         // so it can still be used from here. The helper holds it as a lease that this switch renews every 30 s.
@@ -472,8 +505,8 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             tiles.add_child(row);
         }
         tilesItem.add_child(tiles);
-        this.menu.addMenuItem(tilesItem);
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._menuSection.addMenuItem(tilesItem);
+        this._menuSection.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         // 2) Phone Apps search + Recent + 4-column scrollable icon grid
         const appsItem = new PopupMenu.PopupBaseMenuItem({
@@ -510,6 +543,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             const hasText = this._searchEntry.text.length > 0;
             this._clearIcon.visible = hasText;
             this._renderApps();
+            this._showAppsGrid(false);
         });
         this._searchActivateId = this._searchEntry.clutter_text.connect('activate', () => {
             if (this._filteredApps.length > 0)
@@ -539,13 +573,32 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             x_expand: true,
             y_align: Clutter.ActorAlign.CENTER,
         });
+        // the header folds the grid away (remembered); search and Recent stay, and a search shows its matches anyway
+        this._appsCollapsed = _appsCollapsedFile().query_exists(null);
+        this._appsChevron = new St.Icon({icon_size: 12, opacity: 165, y_align: Clutter.ActorAlign.CENTER});
         this._appsHeader = new St.Label({
             text: 'PHONE APPS',
             style_class: 'gbos-section-label', opacity: 165,
-            x_expand: true,
             y_align: Clutter.ActorAlign.CENTER,
         });
-        appsHeaderRow.add_child(this._appsHeader);
+        const appsToggleBox = new St.BoxLayout({style_class: 'gbos-apps-toggle-box', y_align: Clutter.ActorAlign.CENTER});
+        appsToggleBox.add_child(this._appsChevron);
+        appsToggleBox.add_child(this._appsHeader);
+        this._appsToggle = new St.Button({
+            style_class: 'gbos-apps-toggle',
+            can_focus: true,
+            x_expand: true,
+            x_align: Clutter.ActorAlign.START,
+            y_align: Clutter.ActorAlign.CENTER,
+            child: appsToggleBox,
+        });
+        this._appsToggle.connect('clicked', () => {
+            this._appsCollapsed = !this._appsCollapsed;
+            _setFlagFile(_appsCollapsedFile(), !this._appsCollapsed, 'All Apps folded away in the Phone Hub menu',
+                'apps collapse');
+            this._showAppsGrid(true);
+        });
+        appsHeaderRow.add_child(this._appsToggle);
 
         const syncBtnBox = new St.BoxLayout({
             style_class: 'gbos-sync-btn-box',
@@ -571,7 +624,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         appsHeaderRow.add_child(this._syncAppsBtn);
         appsSection.add_child(appsHeaderRow);
 
-        this._appsScroll = new St.ScrollView({
+        this._appsScroll = new GbosAppsScrollView({
             style_class: 'gbos-apps-scroll',
             hscrollbar_policy: St.PolicyType.NEVER,
             vscrollbar_policy: St.PolicyType.AUTOMATIC,
@@ -588,10 +641,11 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         else
             this._appsScroll.add_child(this._appsRows);
         appsSection.add_child(this._appsScroll);
+        this._showAppsGrid(false);
 
         appsItem.add_child(appsSection);
-        this.menu.addMenuItem(appsItem);
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._menuSection.addMenuItem(appsItem);
+        this._menuSection.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         // 3) Footer: round quick actions. The GBOS ones close the menu (something else opens or closes); Ring keeps it
         // open so the same button can stop it.
@@ -617,12 +671,15 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         [this._desktopItem, this._closeDesktopItem, this._shutdownGbosItem, this._ringItem]
             .forEach(b => actions.add_child(b));
         actionsItem.add_child(actions);
-        this.menu.addMenuItem(actionsItem);
+        this._menuSection.addMenuItem(actionsItem);
 
         this._menuSignalId = this.menu.connect('open-state-changed', (_menu, isOpen) => {
             if (this._destroyed)
                 return;
             if (isOpen) {
+                const adj = this._menuScroll.vadjustment ?? this._menuScroll.get_vscroll_bar?.()?.get_adjustment();
+                if (adj)
+                    adj.value = 0;          // a scrolled menu opens at the top again
                 this._setPocket('status');
                 this._setAudioRoute('status');
                 this._notifSyncItem.setToggleState(!_notifSyncOffFile().query_exists(null));
@@ -941,6 +998,51 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             ? `MATCHING APPS (${this._filteredApps.length})`
             : `ALL APPS (${this._apps.length})`;
         this._populateGridRows(this._appsRows, this._filteredApps);
+    }
+
+    // Show or fold the All Apps grid: shown when expanded, or while a search is typed. animate: slide it.
+    _showAppsGrid(animate) {
+        const scroll = this._appsScroll;
+        if (!scroll)
+            return;
+        const searching = (this._searchEntry?.text ?? '').length > 0;
+        const show = !this._appsCollapsed || searching;
+        this._appsChevron.icon_name = this._appsCollapsed ? 'pan-end-symbolic' : 'pan-down-symbolic';
+        this._appsToggle.accessible_name = this._appsCollapsed ? 'Show all phone apps' : 'Hide all phone apps';
+        if (show === (scroll.visible && !scroll._folding))
+            return;
+        scroll.remove_all_transitions();
+        scroll._folding = false;
+        if (!animate || !this.menu.isOpen) {
+            scroll.visible = show;
+            scroll.set_height(-1);
+            scroll.opacity = 255;
+            return;
+        }
+        if (show) {
+            scroll.set_height(-1);
+            scroll.visible = true;
+            const [, natural] = scroll.get_preferred_height(-1);
+            scroll.height = 0;
+            scroll.opacity = 0;
+            scroll.ease({
+                height: natural, opacity: 255, duration: BATT_EASE_MS, mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+                onComplete: () => scroll.set_height(-1),
+            });
+        } else {
+            scroll._folding = true;
+            scroll.ease({
+                height: 0, opacity: 0, duration: BATT_EASE_MS, mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+                onComplete: () => {
+                    if (!scroll._folding)
+                        return;
+                    scroll._folding = false;
+                    scroll.visible = false;
+                    scroll.set_height(-1);
+                    scroll.opacity = 255;
+                },
+            });
+        }
     }
 
     _recordRecentPkg(pkg) {
