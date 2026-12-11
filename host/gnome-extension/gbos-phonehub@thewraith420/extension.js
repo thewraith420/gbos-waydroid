@@ -10,6 +10,7 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 import * as Dialog from 'resource:///org/gnome/shell/ui/dialog.js';
+import * as DND from 'resource:///org/gnome/shell/ui/dnd.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -30,6 +31,8 @@ const DAEMON_PORT = 8092;
 const POLL_SECONDS = 5;
 const GRID_COLUMNS = 4;
 const MAX_RECENT = 4;
+const MAX_PINNED = 4;          // one row: the user drags apps into it and they stay
+const GRID_MIN_PX = 140;       // All Apps shrinks to fit the screen, down to about two rows; below that the menu scrolls
 const DOT_CLASSES = ['gbos-dot-connected', 'gbos-dot-live', 'gbos-dot-direct', 'gbos-dot-paused', 'gbos-dot-offline'];
 const EXT_DIR = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
 
@@ -218,6 +221,33 @@ function _saveRecentPkgs(list) {
     }
 }
 
+// Pinned apps are a choice the user made, so they live with the other settings in ~/.config/gbos, not in the cache.
+function _pinnedFilePath() {
+    return GLib.build_filenamev([GLib.get_user_config_dir(), 'gbos', 'phone-apps-pinned.json']);
+}
+
+function _loadPinnedPkgs() {
+    try {
+        const [ok, bytes] = GLib.file_get_contents(_pinnedFilePath());
+        const parsed = ok && bytes ? JSON.parse(new TextDecoder().decode(bytes)) : [];
+        return Array.isArray(parsed)
+            ? [...new Set(parsed.filter(p => typeof p === 'string' && p.length > 0))].slice(0, MAX_PINNED)
+            : [];
+    } catch (_e) {
+        return [];      // no file yet, or unreadable
+    }
+}
+
+function _savePinnedPkgs(list) {
+    try {
+        const path = _pinnedFilePath();
+        GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o700);
+        GLib.file_set_contents(path, JSON.stringify(list.slice(0, MAX_PINNED)));
+    } catch (e) {
+        logError(e, 'gbos-phonehub: could not save the pinned apps');
+    }
+}
+
 /**
  * A GBOS-style feature tile: a rounded tile with an icon, a name and its state, filled with the system accent colour
  * when on. Same interface as the PopupSwitchMenuItem it replaces (state, setToggleState, 'toggled'), and like it the
@@ -273,7 +303,10 @@ const GbosActionButton = GObject.registerClass(
 class GbosActionButton extends St.Button {
     _init(text, iconName, onClick) {
         super._init({style_class: 'gbos-action', can_focus: true, x_expand: true, accessible_name: text});
-        const box = new St.BoxLayout({style_class: 'gbos-action-box', ...VERTICAL_BOX_PROPS});
+        // top-aligned, so a label that wraps to two lines ("Shut down GBOS") does not lift its circle above the others
+        // (the button centres a child that does not expand, whatever its y_align)
+        const box = new St.BoxLayout({style_class: 'gbos-action-box', y_expand: true, y_align: Clutter.ActorAlign.START,
+            ...VERTICAL_BOX_PROPS});
         this._circle = new St.Bin({
             style_class: 'gbos-action-circle',
             x_align: Clutter.ActorAlign.CENTER,
@@ -302,13 +335,14 @@ class GbosActionButton extends St.Button {
     }
 });
 
-// The apps grid: a scroll view that is never squeezed below its natural height (capped by its CSS max-height). A plain
-// one may shrink to nothing when the menu is taller than the screen; this way the whole menu scrolls instead.
+// The apps grid: a scroll view whose minimum height is about two rows. When the menu would run past the bottom of the
+// screen, the grid gives up the difference (it scrolls anyway) so the menu ends at the screen edge; only when even two
+// rows do not fit does the whole menu scroll. A plain scroll view's minimum is ~0, so it could shrink to nothing.
 const GbosAppsScrollView = GObject.registerClass(
 class GbosAppsScrollView extends St.ScrollView {
     vfunc_get_preferred_height(forWidth) {
         const [, natural] = super.vfunc_get_preferred_height(forWidth);
-        return [natural, natural];
+        return [Math.min(natural, GRID_MIN_PX), natural];
     }
 });
 
@@ -326,6 +360,9 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         this._apps = [];
         this._filteredApps = [];
         this._recentPkgs = _loadRecentPkgs();
+        this._pinnedPkgs = _loadPinnedPkgs();
+        this._pinDragging = false;
+        this._pinRenderId = 0;
         this._appsDir = _resolveAppsDir();
         this._appsMtime = -1;
 
@@ -363,6 +400,22 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         else
             this._menuScroll.add_child(this._menuSection.actor);
         this.menu.box.add_child(this._menuScroll);
+        // a pinned app dragged out of the Pinned row and dropped anywhere else in the menu is unpinned (the drag shows
+        // it faded while it is outside the row); every other drag dropped here just snaps back
+        this._menuScroll._delegate = {
+            handleDragOver: (source, dragActor) => {
+                if (!source?.gbosPinned)
+                    return DND.DragMotionResult.CONTINUE;
+                dragActor.opacity = 110;
+                return DND.DragMotionResult.MOVE_DROP;
+            },
+            acceptDrop: source => {
+                if (!source?.gbosPinned)
+                    return false;
+                this._setPinnedPkgs(this._visiblePinnedPkgs().filter(p => p !== source.gbosApp.pkg));
+                return true;
+            },
+        };
 
         // 1) Status card + Open Phone Home button
         const cardItem = new PopupMenu.PopupBaseMenuItem({
@@ -568,6 +621,50 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         this._recentSection.add_child(this._recentRows);
         appsSection.add_child(this._recentSection);
 
+        // Pinned: one row of up to MAX_PINNED apps the user drags in from Recent, All Apps or a search (or right-clicks);
+        // they stay until dragged out. Empty, it is a single outlined "drag here" strip, so it costs little space. It
+        // stays during a search, so a found app can be dragged up into it.
+        this._pinnedSection = new St.BoxLayout({x_expand: true, visible: false, ...VERTICAL_BOX_PROPS});
+        this._pinnedSection.add_child(new St.Label({
+            text: 'PINNED',
+            style_class: 'gbos-section-label', opacity: 165,
+        }));
+        this._pinnedRow = new St.BoxLayout({style_class: 'gbos-app-row', x_expand: true});
+        this._pinnedRow.layout_manager.homogeneous = true;
+        this._pinSlots = [];
+        for (let col = 0; col < MAX_PINNED; col++) {
+            const slot = new St.Bin({style_class: 'gbos-pin-slot', x_expand: true, y_expand: true});
+            this._pinSlots.push(slot);
+            this._pinnedRow.add_child(slot);
+        }
+        this._pinnedSection.add_child(this._pinnedRow);
+        this._pinnedHint = new St.Bin({
+            style_class: 'gbos-pin-hint',
+            x_expand: true,
+            child: new St.Label({
+                text: 'Drag apps here to pin them',
+                style_class: 'gbos-pin-hint-label',
+                x_align: Clutter.ActorAlign.CENTER,
+            }),
+        });
+        this._pinnedSection.add_child(this._pinnedHint);
+        this._pinnedSection._delegate = {
+            handleDragOver: (source, dragActor, x) => {
+                if (!source?.gbosApp)
+                    return DND.DragMotionResult.CONTINUE;
+                dragActor.opacity = 255;
+                this._setPinHover(this._pinColumnAt(x));
+                return source.gbosPinned ? DND.DragMotionResult.MOVE_DROP : DND.DragMotionResult.COPY_DROP;
+            },
+            acceptDrop: (source, _dragActor, x) => {
+                if (!source?.gbosApp)
+                    return false;
+                this._dropOnPinned(source.gbosApp.pkg, this._pinColumnAt(x));
+                return true;
+            },
+        };
+        appsSection.add_child(this._pinnedSection);
+
         const appsHeaderRow = new St.BoxLayout({
             style_class: 'gbos-apps-header-row',
             x_expand: true,
@@ -677,6 +774,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             if (this._destroyed)
                 return;
             if (isOpen) {
+                this._fitMenuToScreen();
                 const adj = this._menuScroll.vadjustment ?? this._menuScroll.get_vscroll_bar?.()?.get_adjustment();
                 if (adj)
                     adj.value = 0;          // a scrolled menu opens at the top again
@@ -893,7 +991,8 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         this._renderApps();
     }
 
-    _createAppTile(app) {
+    // pinned: the tile sits in the Pinned row (dragging it out of the row unpins it)
+    _createAppTile(app, pinned = false) {
         const tileBox = new St.BoxLayout({
             style_class: 'gbos-app-tile-box',
             x_align: Clutter.ActorAlign.CENTER,
@@ -902,7 +1001,8 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         });
 
         const iconPath = GLib.build_filenamev([this._appsDir, 'icons', `${app.pkg}.png`]);
-        tileBox.add_child(_appIcon(iconPath));
+        const icon = _appIcon(iconPath);
+        tileBox.add_child(icon);
 
         const label = new St.Label({
             text: app.label,
@@ -916,10 +1016,182 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             style_class: 'gbos-app-tile',
             can_focus: true,
             x_expand: true,
+            button_mask: St.ButtonMask.ONE | St.ButtonMask.THREE,
             child: tileBox,
         });
-        btn.connect('clicked', () => this._onOpenPhoneApp(app));
+        // right-click pins or unpins, for when dragging is awkward
+        btn.connect('clicked', (_b, button) => {
+            if (button === 3)
+                this._togglePin(app);
+            else
+                this._onOpenPhoneApp(app);
+        });
+
+        // Dash to Panel's auto-hide keeps the top bar (and so this menu) up only while the grab belongs to its panel; it
+        // finds the owner through _sourceActor, as it does for the open menu itself. Holding a tile moves the grab to the
+        // tile, so point it back at this button (the drag's own grab is marked in _markDragGrab).
+        btn._sourceActor = this;
+
+        // every tile can be dragged into the Pinned row; the icon travels, the tile stays put
+        btn._delegate = {
+            gbosApp: app,
+            gbosPinned: pinned,
+            getDragActor: () => _appIcon(iconPath),
+            getDragActorSource: () => icon,
+        };
+        const draggable = DND.makeDraggable(btn);
+        draggable.connect('drag-begin', () => {
+            this._setPinDragging(true);
+            this._markDragGrab();
+        });
+        draggable.connect('drag-end', () => this._setPinDragging(false));
         return btn;
+    }
+
+    // the Pinned row's apps that are still on the phone, in order (pins of apps no longer synced are dropped when the
+    // row is next changed)
+    _visiblePinnedPkgs() {
+        const known = new Set(this._apps.map(a => a.pkg));
+        return this._pinnedPkgs.filter(p => known.has(p));
+    }
+
+    _setPinnedPkgs(list) {
+        this._pinnedPkgs = [...new Set(list)].slice(0, MAX_PINNED);
+        _savePinnedPkgs(this._pinnedPkgs);
+        // rebuild after the drag has finished with its source tile (it may be one of the tiles being replaced)
+        if (!this._pinRenderId) {
+            this._pinRenderId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                this._pinRenderId = 0;
+                if (!this._destroyed)
+                    this._renderPinned();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+    }
+
+    // A drop on the Pinned row at column col: an app already pinned moves there; a new one is inserted there (the
+    // row stays packed to the left) or, with the row full, replaces the app in that column.
+    _dropOnPinned(pkg, col) {
+        const list = this._visiblePinnedPkgs();
+        const from = list.indexOf(pkg);
+        if (from >= 0) {
+            list.splice(from, 1);
+            list.splice(Math.min(col, list.length), 0, pkg);
+        } else if (list.length < MAX_PINNED) {
+            list.splice(Math.min(col, list.length), 0, pkg);
+        } else {
+            list[col] = pkg;
+        }
+        this._setPinnedPkgs(list);
+    }
+
+    _togglePin(app) {
+        const list = this._visiblePinnedPkgs();
+        if (list.includes(app.pkg)) {
+            this._setPinnedPkgs(list.filter(p => p !== app.pkg));
+        } else if (list.length < MAX_PINNED) {
+            this._setPinnedPkgs([...list, app.pkg]);
+        } else {
+            this._subLabel.text = 'Pinned row is full • drag an app onto one to replace it';
+        }
+    }
+
+    // the Pinned column under x (in the section's coordinates); with nothing pinned the whole strip is column 0
+    _pinColumnAt(x) {
+        if (!this._pinnedRow.visible)
+            return 0;
+        const w = this._pinnedRow.width / MAX_PINNED;
+        return Math.max(0, Math.min(MAX_PINNED - 1, Math.floor((x - this._pinnedRow.x) / Math.max(1, w))));
+    }
+
+    // highlight the drop column (or the empty strip); -1 clears it
+    _setPinHover(col) {
+        this._pinSlots.forEach((slot, i) => {
+            if (i === col && this._pinnedRow.visible)
+                slot.add_style_class_name('gbos-pin-slot-hover');
+            else
+                slot.remove_style_class_name('gbos-pin-slot-hover');
+        });
+        if (col >= 0 && this._pinnedHint.visible)
+            this._pinnedHint.add_style_class_name('gbos-pin-hint-hover');
+        else
+            this._pinnedHint.remove_style_class_name('gbos-pin-hint-hover');
+    }
+
+    // GNOME's drag takes its grab just after drag-begin, on an actor of its own: mark that one as this button's too (see
+    // _createAppTile), and unmark it when the drag ends, since other drags reuse it.
+    _markDragGrab() {
+        if (this._dragGrabId)
+            GLib.Source.remove(this._dragGrabId);
+        this._dragGrabId = GLib.idle_add(GLib.PRIORITY_HIGH, () => {
+            this._dragGrabId = 0;
+            const grab = global.stage.get_grab_actor();
+            if (this._pinDragging && grab && !grab._sourceActor) {
+                grab._sourceActor = this;
+                this._dragGrabActor = grab;
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _unmarkDragGrab() {
+        if (this._dragGrabId) {
+            GLib.Source.remove(this._dragGrabId);
+            this._dragGrabId = 0;
+        }
+        if (this._dragGrabActor) {
+            delete this._dragGrabActor._sourceActor;
+            this._dragGrabActor = null;
+        }
+    }
+
+    // While any tile is dragged, the empty Pinned columns show as outlined slots, and the highlight follows the pointer
+    // (a drag monitor clears it once the pointer leaves the row: there is no drag-leave callback).
+    _setPinDragging(on) {
+        if (this._destroyed || on === this._pinDragging)
+            return;
+        this._pinDragging = on;
+        if (on) {
+            this._pinMonitor = {
+                dragMotion: ev => {
+                    if (!this._pinnedSection.contains(ev.targetActor))
+                        this._setPinHover(-1);
+                    return DND.DragMotionResult.CONTINUE;
+                },
+            };
+            DND.addDragMonitor(this._pinMonitor);
+        } else {
+            if (this._pinMonitor) {
+                DND.removeDragMonitor(this._pinMonitor);
+                this._pinMonitor = null;
+            }
+            this._unmarkDragGrab();
+        }
+        this._setPinHover(-1);
+        this._updatePinSlots();
+    }
+
+    _updatePinSlots() {
+        this._pinSlots.forEach(slot => {
+            if (this._pinDragging && !slot.child)
+                slot.add_style_class_name('gbos-pin-slot-empty');
+            else
+                slot.remove_style_class_name('gbos-pin-slot-empty');
+        });
+    }
+
+    _renderPinned() {
+        const byPkg = new Map(this._apps.map(a => [a.pkg, a]));
+        const pinned = this._visiblePinnedPkgs().map(p => byPkg.get(p));
+        this._pinnedSection.visible = this._apps.length > 0;
+        this._pinnedRow.visible = pinned.length > 0;
+        this._pinnedHint.visible = pinned.length === 0;
+        this._pinSlots.forEach((slot, col) => {
+            slot.child?.destroy();
+            if (pinned[col])
+                slot.set_child(this._createAppTile(pinned[col], true));
+        });
+        this._updatePinSlots();
     }
 
     _populateGridRows(container, apps) {
@@ -967,6 +1239,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             this._recentRows.destroy_all_children();
             this._recentSection.visible = false;
         }
+        this._renderPinned();
 
         this._filteredApps = q
             ? this._apps.filter(a => a.label.toLowerCase().includes(q) || a.pkg.toLowerCase().includes(q))
@@ -1023,10 +1296,11 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             scroll.set_height(-1);
             scroll.visible = true;
             const [, natural] = scroll.get_preferred_height(-1);
+            const target = this._gridFitHeight(natural);
             scroll.height = 0;
             scroll.opacity = 0;
             scroll.ease({
-                height: natural, opacity: 255, duration: BATT_EASE_MS, mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+                height: target, opacity: 255, duration: BATT_EASE_MS, mode: Clutter.AnimationMode.EASE_OUT_QUAD,
                 onComplete: () => scroll.set_height(-1),
             });
         } else {
@@ -1043,6 +1317,46 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                 },
             });
         }
+    }
+
+    // GNOME caps a panel menu at the work area's full height, which is right when the top bar reserves its space. Dash
+    // to Panel with auto-hide does not: the work area is the whole screen, yet the menu starts below the bar, so it ran
+    // past the bottom edge by the bar's height. Cap it at the room actually left between the button and the far edge of
+    // the work area (runs after PanelMenu.Button's own open handler, which set the work-area cap).
+    _fitMenuToScreen() {
+        const menu = this.menu.actor;
+        const monitor = Main.layoutManager.findMonitorForActor(this);
+        if (!monitor)
+            return;
+        const [bx, by] = this.get_transformed_position();
+        const [bw, bh] = this.get_transformed_size();
+        if (bw > monitor.width / 2 || bh > monitor.height / 2 || bw < bh / 2)
+            return;     // not plainly in a top or bottom bar: GNOME's cap is fine
+        if (bx + bw / 2 < monitor.x + monitor.width * 0.02 || bx + bw / 2 > monitor.x + monitor.width * 0.98)
+            return;
+        const wa = Main.layoutManager.getWorkAreaForMonitor(monitor.index);
+        const gap = menu.get_theme_node().get_length('-boxpointer-gap');
+        // which way the menu opens follows from where the button is (the menu's own arrow side is only settled once
+        // it has been positioned, after this runs)
+        const topBar = by + bh / 2 < monitor.y + monitor.height / 2;
+        const room = topBar
+            ? wa.y + wa.height - Math.max(wa.y, by + bh + gap)      // a top bar: the menu hangs below the button
+            : Math.min(wa.y + wa.height, by - gap) - wa.y;          // a bottom bar: it rises above it
+        this._menuMaxPx = room - menu.margin_top - menu.margin_bottom;
+        const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
+        menu.style = `max-height: ${Math.max(200, Math.floor(this._menuMaxPx / scale))}px;`;
+    }
+
+    // The height the All Apps grid settles at: its natural height, less whatever the menu would overflow the screen by
+    // (see _fitMenuToScreen), but not under GRID_MIN_PX. Used to unfold it without a jump at the end.
+    _gridFitHeight(natural) {
+        const menu = this.menu.actor;
+        const wa = Main.layoutManager.getWorkAreaForMonitor(Main.layoutManager.primaryIndex);
+        const maxMenu = this._menuMaxPx ?? wa.height - menu.margin_top - menu.margin_bottom;
+        const chrome = menu.height - this._menuScroll.height;      // the menu's own border and padding
+        const [, content] = this._menuSection.actor.get_preferred_height(this._menuSection.actor.width || -1);
+        const over = content + chrome - maxMenu;
+        return Math.max(Math.min(natural, GRID_MIN_PX), natural - Math.max(0, over));
     }
 
     _recordRecentPkg(pkg) {
@@ -1722,6 +2036,15 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             GLib.Source.remove(this._ringResetId);
             this._ringResetId = 0;
         }
+        if (this._pinRenderId) {
+            GLib.Source.remove(this._pinRenderId);
+            this._pinRenderId = 0;
+        }
+        if (this._pinMonitor) {
+            DND.removeDragMonitor(this._pinMonitor);
+            this._pinMonitor = null;
+        }
+        this._unmarkDragGrab();
         if (this._menuSignalId && this.menu) {
             this.menu.disconnect(this._menuSignalId);
             this._menuSignalId = 0;

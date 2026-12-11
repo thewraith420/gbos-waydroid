@@ -149,6 +149,35 @@
     max-width: 72px;
 }
 
+/* Pinned row: empty, an outlined strip to drop apps on; while an app is dragged, the free columns show outlined and
+   the column under the pointer lights up (St draws borders solid only) */
+.gbos-pin-slot {
+    border-radius: 16px;
+    border: 1px solid transparent;
+    min-height: 60px;
+}
+
+.gbos-pin-slot-empty {
+    border: 1px solid rgba(128, 128, 128, 0.45);
+}
+
+.gbos-pin-slot-hover,
+.gbos-pin-hint-hover {
+    background-color: rgba(53, 132, 228, 0.22);
+    border: 1px solid rgba(53, 132, 228, 0.85);
+}
+
+.gbos-pin-hint {
+    border-radius: 12px;
+    border: 1px solid rgba(128, 128, 128, 0.45);
+    padding: 8px;
+}
+
+.gbos-pin-hint-label {
+    font-size: 0.8em;
+    color: rgba(128, 128, 128, 1);
+}
+
 .gbos-empty-label {
     font-size: 0.85em;
     text-align: center;
