@@ -55,9 +55,13 @@ function _dndSyncOffFile() {
     return Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), 'gbos', 'dnd-sync-off']));
 }
 
-// the All Apps grid folded away (the flag file exists) or shown
+// an app section of the menu folded away (its flag file exists) or shown: 'apps' (All Apps), 'recent', 'pinned'
+function _collapsedFile(section) {
+    return Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), 'gbos', `phone-${section}-collapsed`]));
+}
+
 function _appsCollapsedFile() {
-    return Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), 'gbos', 'phone-apps-collapsed']));
+    return _collapsedFile('apps');
 }
 
 function _notifSyncOffFile() {
@@ -604,31 +608,31 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         });
         appsSection.add_child(this._searchEntry);
 
+        // Recent and Pinned fold away like All Apps: click the header (remembered per section)
         this._recentSection = new St.BoxLayout({
             x_expand: true,
             visible: false,
             ...VERTICAL_BOX_PROPS,
         });
-        this._recentSection.add_child(new St.Label({
-            text: 'RECENT',
-            style_class: 'gbos-section-label', opacity: 165,
-        }));
         this._recentRows = new St.BoxLayout({
             style_class: 'gbos-apps-rows',
             x_expand: true,
             ...VERTICAL_BOX_PROPS,
         });
+        this._recentFold = this._makeFold('recent', 'RECENT', 'recent apps', this._recentRows);
+        this._recentSection.add_child(this._recentFold.toggle);
         this._recentSection.add_child(this._recentRows);
         appsSection.add_child(this._recentSection);
 
         // Pinned: one row of up to MAX_PINNED apps the user drags in from Recent, All Apps or a search (or right-clicks);
         // they stay until dragged out. Empty, it is a single outlined "drag here" strip, so it costs little space. It
         // stays during a search, so a found app can be dragged up into it.
+        // Folded, a drop on its header still pins (at the end).
         this._pinnedSection = new St.BoxLayout({x_expand: true, visible: false, ...VERTICAL_BOX_PROPS});
-        this._pinnedSection.add_child(new St.Label({
-            text: 'PINNED',
-            style_class: 'gbos-section-label', opacity: 165,
-        }));
+        this._pinnedBody = new St.BoxLayout({x_expand: true, ...VERTICAL_BOX_PROPS});
+        this._pinnedFold = this._makeFold('pinned', 'PINNED', 'pinned apps', this._pinnedBody);
+        this._pinnedSection.add_child(this._pinnedFold.toggle);
+        this._pinnedSection.add_child(this._pinnedBody);
         this._pinnedRow = new St.BoxLayout({style_class: 'gbos-app-row', x_expand: true});
         this._pinnedRow.layout_manager.homogeneous = true;
         this._pinSlots = [];
@@ -637,7 +641,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             this._pinSlots.push(slot);
             this._pinnedRow.add_child(slot);
         }
-        this._pinnedSection.add_child(this._pinnedRow);
+        this._pinnedBody.add_child(this._pinnedRow);
         this._pinnedHint = new St.Bin({
             style_class: 'gbos-pin-hint',
             x_expand: true,
@@ -647,7 +651,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                 x_align: Clutter.ActorAlign.CENTER,
             }),
         });
-        this._pinnedSection.add_child(this._pinnedHint);
+        this._pinnedBody.add_child(this._pinnedHint);
         this._pinnedSection._delegate = {
             handleDragOver: (source, dragActor, x) => {
                 if (!source?.gbosApp)
@@ -659,7 +663,10 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             acceptDrop: (source, _dragActor, x) => {
                 if (!source?.gbosApp)
                     return false;
-                this._dropOnPinned(source.gbosApp.pkg, this._pinColumnAt(x));
+                if (this._pinnedFold.collapsed)
+                    this._togglePin(source.gbosApp, true);
+                else
+                    this._dropOnPinned(source.gbosApp.pkg, this._pinColumnAt(x));
                 return true;
             },
         };
@@ -670,25 +677,12 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             x_expand: true,
             y_align: Clutter.ActorAlign.CENTER,
         });
-        // the header folds the grid away (remembered); search and Recent stay, and a search shows its matches anyway
+        // the header folds the grid away (remembered); a search shows its matches anyway
         this._appsCollapsed = _appsCollapsedFile().query_exists(null);
-        this._appsChevron = new St.Icon({icon_size: 12, opacity: 165, y_align: Clutter.ActorAlign.CENTER});
-        this._appsHeader = new St.Label({
-            text: 'PHONE APPS',
-            style_class: 'gbos-section-label', opacity: 165,
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-        const appsToggleBox = new St.BoxLayout({style_class: 'gbos-apps-toggle-box', y_align: Clutter.ActorAlign.CENTER});
-        appsToggleBox.add_child(this._appsChevron);
-        appsToggleBox.add_child(this._appsHeader);
-        this._appsToggle = new St.Button({
-            style_class: 'gbos-apps-toggle',
-            can_focus: true,
-            x_expand: true,
-            x_align: Clutter.ActorAlign.START,
-            y_align: Clutter.ActorAlign.CENTER,
-            child: appsToggleBox,
-        });
+        const appsFold = this._makeFoldHeader('PHONE APPS');
+        this._appsChevron = appsFold.chevron;
+        this._appsHeader = appsFold.label;
+        this._appsToggle = appsFold.toggle;
         this._appsToggle.connect('clicked', () => {
             this._appsCollapsed = !this._appsCollapsed;
             _setFlagFile(_appsCollapsedFile(), !this._appsCollapsed, 'All Apps folded away in the Phone Hub menu',
@@ -1085,10 +1079,12 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         this._setPinnedPkgs(list);
     }
 
-    _togglePin(app) {
+    // pinOnly: a drop on the folded Pinned header (pins at the end; one already pinned stays put)
+    _togglePin(app, pinOnly = false) {
         const list = this._visiblePinnedPkgs();
         if (list.includes(app.pkg)) {
-            this._setPinnedPkgs(list.filter(p => p !== app.pkg));
+            if (!pinOnly)
+                this._setPinnedPkgs(list.filter(p => p !== app.pkg));
         } else if (list.length < MAX_PINNED) {
             this._setPinnedPkgs([...list, app.pkg]);
         } else {
@@ -1101,7 +1097,8 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         if (!this._pinnedRow.visible)
             return 0;
         const w = this._pinnedRow.width / MAX_PINNED;
-        return Math.max(0, Math.min(MAX_PINNED - 1, Math.floor((x - this._pinnedRow.x) / Math.max(1, w))));
+        const left = this._pinnedBody.x + this._pinnedRow.x;
+        return Math.max(0, Math.min(MAX_PINNED - 1, Math.floor((x - left) / Math.max(1, w))));
     }
 
     // highlight the drop column (or the empty strip); -1 clears it
@@ -1116,6 +1113,11 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             this._pinnedHint.add_style_class_name('gbos-pin-hint-hover');
         else
             this._pinnedHint.remove_style_class_name('gbos-pin-hint-hover');
+        // folded: the header itself is the drop target
+        if (col >= 0 && this._pinnedFold.collapsed)
+            this._pinnedFold.toggle.add_style_class_name('gbos-fold-drop');
+        else
+            this._pinnedFold.toggle.remove_style_class_name('gbos-fold-drop');
     }
 
     // GNOME's drag takes its grab just after drag-begin, on an actor of its own: mark that one as this button's too (see
@@ -1273,50 +1275,94 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         this._populateGridRows(this._appsRows, this._filteredApps);
     }
 
-    // Show or fold the All Apps grid: shown when expanded, or while a search is typed. animate: slide it.
-    _showAppsGrid(animate) {
-        const scroll = this._appsScroll;
-        if (!scroll)
+    // A section header that folds its section: chevron + label in a flat button
+    _makeFoldHeader(text) {
+        const chevron = new St.Icon({icon_size: 12, opacity: 165, y_align: Clutter.ActorAlign.CENTER});
+        const label = new St.Label({
+            text,
+            style_class: 'gbos-section-label', opacity: 165,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        const box = new St.BoxLayout({style_class: 'gbos-apps-toggle-box', y_align: Clutter.ActorAlign.CENTER});
+        box.add_child(chevron);
+        box.add_child(label);
+        const toggle = new St.Button({
+            style_class: 'gbos-apps-toggle',
+            can_focus: true,
+            x_expand: true,
+            x_align: Clutter.ActorAlign.START,
+            y_align: Clutter.ActorAlign.CENTER,
+            child: box,
+        });
+        return {toggle, chevron, label};
+    }
+
+    // Recent / Pinned: a fold header over body, its state remembered in ~/.config/gbos/phone-<section>-collapsed
+    _makeFold(section, text, what, body) {
+        const fold = this._makeFoldHeader(text);
+        fold.body = body;
+        fold.collapsed = _collapsedFile(section).query_exists(null);
+        fold.sync = animate => {
+            fold.chevron.icon_name = fold.collapsed ? 'pan-end-symbolic' : 'pan-down-symbolic';
+            fold.toggle.accessible_name = fold.collapsed ? `Show ${what}` : `Hide ${what}`;
+            this._foldBody(fold.body, !fold.collapsed, animate);
+        };
+        fold.toggle.connect('clicked', () => {
+            fold.collapsed = !fold.collapsed;
+            _setFlagFile(_collapsedFile(section), !fold.collapsed, `${text} folded away in the Phone Hub menu`,
+                `${section} collapse`);
+            fold.sync(true);
+        });
+        fold.sync(false);
+        return fold;
+    }
+
+    // Show or fold a section's body. animate (menu open): slide its height to target(natural) or to 0.
+    _foldBody(actor, show, animate, target = h => h) {
+        if (show === (actor.visible && !actor._folding))
             return;
-        const searching = (this._searchEntry?.text ?? '').length > 0;
-        const show = !this._appsCollapsed || searching;
-        this._appsChevron.icon_name = this._appsCollapsed ? 'pan-end-symbolic' : 'pan-down-symbolic';
-        this._appsToggle.accessible_name = this._appsCollapsed ? 'Show all phone apps' : 'Hide all phone apps';
-        if (show === (scroll.visible && !scroll._folding))
-            return;
-        scroll.remove_all_transitions();
-        scroll._folding = false;
+        actor.remove_all_transitions();
+        actor._folding = false;
         if (!animate || !this.menu.isOpen) {
-            scroll.visible = show;
-            scroll.set_height(-1);
-            scroll.opacity = 255;
+            actor.visible = show;
+            actor.set_height(-1);
+            actor.opacity = 255;
             return;
         }
         if (show) {
-            scroll.set_height(-1);
-            scroll.visible = true;
-            const [, natural] = scroll.get_preferred_height(-1);
-            const target = this._gridFitHeight(natural);
-            scroll.height = 0;
-            scroll.opacity = 0;
-            scroll.ease({
-                height: target, opacity: 255, duration: BATT_EASE_MS, mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-                onComplete: () => scroll.set_height(-1),
+            actor.set_height(-1);
+            actor.visible = true;
+            const [, natural] = actor.get_preferred_height(-1);
+            actor.height = 0;
+            actor.opacity = 0;
+            actor.ease({
+                height: target(natural), opacity: 255, duration: BATT_EASE_MS, mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+                onComplete: () => actor.set_height(-1),
             });
         } else {
-            scroll._folding = true;
-            scroll.ease({
+            actor._folding = true;
+            actor.ease({
                 height: 0, opacity: 0, duration: BATT_EASE_MS, mode: Clutter.AnimationMode.EASE_OUT_QUAD,
                 onComplete: () => {
-                    if (!scroll._folding)
+                    if (!actor._folding)
                         return;
-                    scroll._folding = false;
-                    scroll.visible = false;
-                    scroll.set_height(-1);
-                    scroll.opacity = 255;
+                    actor._folding = false;
+                    actor.visible = false;
+                    actor.set_height(-1);
+                    actor.opacity = 255;
                 },
             });
         }
+    }
+
+    // Show or fold the All Apps grid: shown when expanded, or while a search is typed. animate: slide it.
+    _showAppsGrid(animate) {
+        if (!this._appsScroll)
+            return;
+        const searching = (this._searchEntry?.text ?? '').length > 0;
+        this._appsChevron.icon_name = this._appsCollapsed ? 'pan-end-symbolic' : 'pan-down-symbolic';
+        this._appsToggle.accessible_name = this._appsCollapsed ? 'Show all phone apps' : 'Hide all phone apps';
+        this._foldBody(this._appsScroll, !this._appsCollapsed || searching, animate, h => this._gridFitHeight(h));
     }
 
     // GNOME caps a panel menu at the work area's full height, which is right when the top bar reserves its space. Dash
