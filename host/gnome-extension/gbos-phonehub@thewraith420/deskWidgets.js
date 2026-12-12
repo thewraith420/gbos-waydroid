@@ -4,7 +4,8 @@
  * GBOS Cast hosts the chosen widgets on the phone and sends a picture of each one whenever it changes; gb-phone-bridge
  * keeps the latest as <state>/desk-widgets/<id>.png and the phone's answers in state.json there. This module draws the
  * pictures on the desktop: just above the desktop-icons window when there is one, below every other window. A click
- * becomes a tap on the phone's widget, a drag moves it, a right-click (or a long press) offers size and removal.
+ * becomes a tap on the phone's widget, a drag moves it, a right-click (or a long press) offers size and removal. A tap
+ * that opens an app, and a new widget that asks for its settings, open a phone window (gb-phone-bridge, "dwopen").
  * Requests go to the phone through the bridge's local socket as {"t":"dwctl","op":...} lines.
  *
  * Where each widget sits and how big it is: ~/.config/gbos/desk-widgets.json (one entry per widget id; every PC keeps
@@ -707,7 +708,7 @@ class WidgetPicker {
     }
 
     _row(p) {
-        const btn = new St.Button({style_class: 'gbos-dw-row', can_focus: !p.setup, reactive: !p.setup, x_expand: true,
+        const btn = new St.Button({style_class: 'gbos-dw-row', can_focus: true, reactive: true, x_expand: true,
             accessible_name: `${p.label}, ${p.app}`});
         const box = new St.BoxLayout({style_class: 'gbos-dw-row-box', x_expand: true});
         const icon = this._appIcon(p.pkg);
@@ -720,15 +721,13 @@ class WidgetPicker {
         if (p.cw > 0 && p.ch > 0)
             sub += ` · ${p.cw} × ${p.ch}`;
         if (p.setup)
-            sub += ' · not supported yet (it asks for settings first)';
+            sub += ' · asks for its settings in a phone window';
         const subLabel = new St.Label({text: sub, style_class: 'gbos-dw-row-sub'});
         subLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
         text.add_child(title);
         text.add_child(subLabel);
         box.add_child(text);
         btn.set_child(box);
-        if (p.setup)
-            btn.opacity = 120;
         btn.connect('clicked', () => {
             this._onPick(p.provider);
             this.close();

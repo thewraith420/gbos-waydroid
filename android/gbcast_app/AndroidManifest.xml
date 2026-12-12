@@ -54,6 +54,12 @@
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
             android:excludeFromRecents="true" android:noHistory="true"
             android:taskAffinity="" android:launchMode="singleInstance" />
+        <!-- A desktop widget's own settings screen, in the PC's phone window (see DeskWidgets). Started by
+             OpenNotifActivity only. Not noHistory: it waits for the settings screen's result. -->
+        <activity android:name=".WidgetSetupActivity" android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true" android:taskAffinity=""
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density" />
         <activity android:name=".DesktopHomeActivity" android:exported="true"
             android:permission="android.permission.DUMP"
             android:theme="@style/Theme.GBOSDesktopHome"

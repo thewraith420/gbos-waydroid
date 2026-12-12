@@ -1475,9 +1475,12 @@ class OffstageViewerApp(Adw.Application):
                 break
             try:
                 raw = conn.recv(4096).decode("utf-8", "replace").strip()
-                conn.sendall(b"OK\n")
             except OSError:
                 raw = ""
+            try:
+                conn.sendall(b"OK\n")
+            except OSError:
+                pass                # the sender did not wait for the answer: still do what it asked
             finally:
                 try:
                     conn.close()
@@ -1517,6 +1520,10 @@ class OffstageViewerApp(Adw.Application):
                 ).start()
             elif verb == "HOME":
                 threading.Thread(target=self._delayed_mirror_home, daemon=True).start()
+            elif verb == "CLOSE":
+                # closed as if by its close button (gb-phone-bridge: a window opened only for a widget's settings)
+                if self.win is not None:
+                    self.win.close()
         return False
 
     def _on_close_request(self, _win):

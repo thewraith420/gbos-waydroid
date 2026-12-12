@@ -22,7 +22,8 @@ import java.nio.charset.StandardCharsets;
  * and finishes immediately. If the notification is gone (dismissed on the phone, or no listener
  * access), it falls back to launching the notification's app.
  *
- * It also opens the app of a widget tapped on a PC's desktop: keyhex then holds "dw|pkg|token" (see DeskWidgets).
+ * It also opens the app of a widget tapped on a PC's desktop: keyhex then holds "dw|pkg|token", or "dws|pkg|token"
+ * for the settings screen of a widget being added (see DeskWidgets).
  */
 public class OpenNotifActivity extends Activity {
     private static final String TAG = "GBNotif";
@@ -58,6 +59,18 @@ public class OpenNotifActivity extends Activity {
         String pkg = parts.length > 1 ? parts[1] : null;
 
         NotifListener l = NotifListener.instance;
+        if ("dws".equals(parts[0])) {
+            // a desktop widget being added wants its settings screen: shown by WidgetSetupActivity, in this window
+            if (parts.length > 2) {
+                ActivityOptions o = ActivityOptions.makeBasic();
+                if (getDisplay() != null && getDisplay().getDisplayId() != android.view.Display.DEFAULT_DISPLAY) {
+                    o.setLaunchDisplayId(getDisplay().getDisplayId());
+                }
+                startActivity(new Intent(this, WidgetSetupActivity.class).putExtra("token", parts[2])
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), o.toBundle());
+            }
+            return;
+        }
         if ("dw".equals(parts[0])) {
             if (parts.length > 2 && DeskWidgets.launchPending(parts[2], this)) return;
             Log.i(TAG, "widget launch no longer held — launching " + pkg);

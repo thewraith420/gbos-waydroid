@@ -65,6 +65,11 @@ import java.util.function.Consumer;
  * for that app the way it opens a clicked notification, and OpenNotifActivity, started inside that window, fires the
  * held launch there (launchPending).
  *
+ * A widget that asks for its settings when added (a configure activity) is bound, then opened the same way with the
+ * key "dws|pkg|token": OpenNotifActivity starts WidgetSetupActivity in that phone window, which shows the widget's own
+ * settings screen (configure). Done places the widget, Back drops it (setupDone); either way the PC that added it
+ * gets {"t":"dwsetup","pkg":...,"ok":bool} so it can close a window it opened only for this.
+ *
  * The display only exists while at least one widget is placed. Phone Desktop's widgets are a separate host (0x6b05).
  */
 final class DeskWidgets {
@@ -76,10 +81,32 @@ final class DeskWidgets {
     private static final long MIN_INTERVAL_MS = 1000;
     private static final long TAP_REPLY_MS = 1500;      // a tap's click runs within this; its app opens on that PC
     private static final long PENDING_MS = 60_000;      // a held launch waits this long for its phone window
+    private static final long SETUP_MS = 10 * 60_000;   // an unfinished widget setup is dropped after this
+    static final int REQ_SETUP = 1;
 
     /** Launches held for a phone window, by token. Shared with OpenNotifActivity (same process). */
     private static final Map<String, Launch> PENDING = new HashMap<>();
     private static final SecureRandom RANDOM = new SecureRandom();
+    /** Widgets waiting for their settings screen, by token. Shared with WidgetSetupActivity (same process). */
+    private static final Map<String, Setup> SETUPS = new HashMap<>();
+
+    private static final class Setup {
+        final DeskWidgets owner;
+        final int id;
+        final AppWidgetProviderInfo info;
+        final String provider, pkg;
+        final Consumer<JSONObject> reply;
+
+        Setup(DeskWidgets owner, int id, AppWidgetProviderInfo info, String provider, String pkg,
+                Consumer<JSONObject> reply) {
+            this.owner = owner;
+            this.id = id;
+            this.info = info;
+            this.provider = provider;
+            this.pkg = pkg;
+            this.reply = reply;
+        }
+    }
 
     private static final class Launch {
         final PendingIntent pi;
@@ -147,6 +174,9 @@ final class DeskWidgets {
             List<int[]> saved = loadSaved();
             List<Integer> keep = new ArrayList<>();
             for (int[] s : saved) keep.add(s[0]);
+            synchronized (SETUPS) {
+                for (Setup st : SETUPS.values()) keep.add(st.id);     // its settings screen may still be open
+            }
             try {
                 int[] all = host.getAppWidgetIds();
                 if (all != null) for (int id : all) if (!keep.contains(id)) host.deleteAppWidgetId(id);
@@ -173,7 +203,7 @@ final class DeskWidgets {
                 if ("providers".equals(op)) {
                     sendProviders();
                 } else if ("add".equals(op)) {
-                    add(m.optString("provider"));
+                    add(m.optString("provider"), reply);
                 } else if ("remove".equals(op)) {
                     remove(m.optInt("id", -1));
                 } else if ("tap".equals(op)) {
@@ -211,7 +241,7 @@ final class DeskWidgets {
         out.accept(new JSONObject().put("t", "dwproviders").put("list", list));
     }
 
-    private void add(String provider) throws Exception {
+    private void add(String provider, Consumer<JSONObject> reply) throws Exception {
         ComponentName cn = ComponentName.unflattenFromString(provider);
         AppWidgetProviderInfo info = null;
         if (cn != null) {
@@ -222,10 +252,7 @@ final class DeskWidgets {
             return;
         }
         boolean optional = (info.widgetFeatures & AppWidgetProviderInfo.WIDGET_FEATURE_CONFIGURATION_OPTIONAL) != 0;
-        if (info.configure != null && !optional) {
-            error("add", "this widget needs setting up on the phone first");
-            return;
-        }
+        boolean needsSetup = info.configure != null && !optional;
         int id = host.allocateAppWidgetId();
         boolean ok = false;
         try {
@@ -238,10 +265,86 @@ final class DeskWidgets {
             error("add", "GBOS Cast may not place widgets (re-run phone setup)");
             return;
         }
+        if (needsSetup) {
+            beginSetup(id, info, provider, reply);
+            return;
+        }
         place(id, info);
         save();
         out.accept(new JSONObject().put("t", "dwadded").put("id", id).put("provider", provider));
         Log.i(TAG, "added " + provider + " as " + id);
+    }
+
+    /** Main thread: ask the PC that added it to open a phone window for the widget's settings screen. */
+    private void beginSetup(int id, AppWidgetProviderInfo info, String provider, Consumer<JSONObject> reply)
+            throws Exception {
+        String pkg = info.configure.getPackageName();
+        String token = newToken();
+        Setup st = new Setup(this, id, info, provider, pkg, reply);
+        synchronized (SETUPS) {
+            SETUPS.put(token, st);
+        }
+        reply.accept(new JSONObject().put("t", "dwopen").put("pkg", pkg).put("key", "dws|" + pkg + "|" + token));
+        main.postDelayed(() -> {
+            boolean expired;
+            synchronized (SETUPS) {
+                expired = SETUPS.remove(token, st);
+            }
+            if (expired) finishSetup(st, false);
+        }, SETUP_MS);
+        Log.i(TAG, "widget " + id + " (" + provider + ") opens its settings in a phone window");
+    }
+
+    /** From WidgetSetupActivity, in the phone window: show the widget's settings screen (false: unknown token). */
+    static boolean configure(String token, Activity from) {
+        Setup st;
+        synchronized (SETUPS) {
+            st = SETUPS.get(token);
+        }
+        if (st == null) return false;
+        try {
+            st.owner.host.startAppWidgetConfigureActivityForResult(from, st.id, 0, REQ_SETUP, null);
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "configure " + st.id + ": " + e);
+            setupDone(token, false);
+            return false;
+        }
+    }
+
+    /** The settings screen closed: Done (ok) places the widget, anything else drops it. */
+    static void setupDone(String token, boolean ok) {
+        Setup st;
+        synchronized (SETUPS) {
+            st = SETUPS.remove(token);
+        }
+        if (st != null) st.owner.main.post(() -> st.owner.finishSetup(st, ok));
+    }
+
+    /** Main thread. */
+    private void finishSetup(Setup st, boolean ok) {
+        try {
+            if (ok) {
+                place(st.id, st.info);
+                save();
+                out.accept(new JSONObject().put("t", "dwadded").put("id", st.id).put("provider", st.provider));
+                Log.i(TAG, "added " + st.provider + " as " + st.id + " after its settings");
+            } else {
+                host.deleteAppWidgetId(st.id);
+                Log.i(TAG, "widget " + st.id + " dropped: its settings were not finished");
+            }
+            st.reply.accept(new JSONObject().put("t", "dwsetup").put("pkg", st.pkg).put("ok", ok));
+        } catch (Exception e) {
+            Log.w(TAG, "setup " + st.id + ": " + e);
+        }
+    }
+
+    private static String newToken() {
+        byte[] b = new byte[16];
+        RANDOM.nextBytes(b);
+        StringBuilder t = new StringBuilder();
+        for (byte x : b) t.append(String.format("%02x", x));
+        return t.toString();
     }
 
     private void remove(int id) throws Exception {
@@ -422,14 +525,11 @@ final class DeskWidgets {
         tapReply = null;                                // one tap opens one window
         String pkg = pi.getCreatorPackage();
         if (pkg == null || !pkg.matches("[A-Za-z0-9._]{1,256}")) return false;
-        byte[] b = new byte[16];
-        RANDOM.nextBytes(b);
-        StringBuilder token = new StringBuilder();
-        for (byte x : b) token.append(String.format("%02x", x));
+        String token = newToken();
         long now = SystemClock.uptimeMillis();
         synchronized (PENDING) {
             PENDING.values().removeIf(l -> now - l.at > PENDING_MS);
-            PENDING.put(token.toString(), new Launch(pi, fillIn == null ? null : new Intent(fillIn), now));
+            PENDING.put(token, new Launch(pi, fillIn == null ? null : new Intent(fillIn), now));
         }
         try {
             reply.accept(new JSONObject().put("t", "dwopen").put("pkg", pkg).put("key", "dw|" + pkg + "|" + token));

@@ -13,7 +13,8 @@ The GBOS Cast app (NotifListener + PhoneBridge.java) dials this on TCP 8093 and 
   {"t":"hb"}                                        {"t":"dwctl","op":"providers|list|add|remove|tap",...}
   {"t":"dwidget","id":N,"w":px,"h":px,"png":base64} (phone widgets for the desktop; see DeskWidgets.java)
   {"t":"dwproviders|dwlist|dwadded|dwremoved|dwerror",...}
-  {"t":"dwopen","pkg":P,"key":"dw|P|token"}        (a tapped widget opens its app in a phone window)
+  {"t":"dwopen","pkg":P,"key":"dw|P|token"}        (a tapped widget opens its app in a phone window; "dws|P|token":
+  {"t":"dwsetup","pkg":P,"ok":bool}                  a widget being added shows its settings there, then dwsetup)
   ("call" is only there for a call notification, i.e. Android's CallStyle.)
 
 Handshake: the phone first sends "GBPHONE1 <token>\\n" (the token the other phone->laptop channels use) and gets "OK\\n".
@@ -37,6 +38,7 @@ import gbos_files_tls  # noqa: E402  TLS for what the phone sends us
 import gb_phone_extras  # noqa: E402  phone battery + Do Not Disturb sync
 import gb_phone_media  # noqa: E402  phone now-playing as an MPRIS player
 import base64
+import hashlib
 import ipaddress
 import json
 import os
@@ -113,6 +115,7 @@ class Bridge:
         self.by_id = {}           # GNOME id -> phone key
         self.last_notifs = {}     # phone key -> last notif payload (for instant replay when sync resumes)
         self.closing = set()      # GNOME ids we close ourselves (their NotificationClosed must not echo back)
+        self.setup_windows = {}   # pkg -> its phone window was already open when a widget's settings went into it
         # GNOME ids the user clicked: GNOME follows ActionInvoked with NotificationClosed(reason=dismissed), and taking
         # that as "cleared" cancelled the phone's notification before the open arrived, so the app opened at its home
         # screen instead of the notification's own screen (MEASURED 2026-11-29 21:26: cancel 0.84 s ahead of the open).
@@ -433,6 +436,8 @@ class Bridge:
                     self._widget_event(m)
                 elif t == "dwopen":
                     self._widget_open(m)
+                elif t == "dwsetup":
+                    self._widget_setup_done(m)
                 elif t == "hello":
                     log(f"phone says hello: {m.get('dev', '?')} v{m.get('v')}")
                     if m.get("dev"):
@@ -518,14 +523,37 @@ class Bridge:
         os.replace(tmp, path)
 
     def _widget_open(self, m):
-        """A widget tapped on this desktop wants to open its app (the phone holds the launch under the key's token)."""
+        """A widget tapped on this desktop wants to open its app, or one being added wants its settings screen ("dws"
+        key); the phone holds either under the key's token until the phone window shows it."""
         pkg, key = str(m.get("pkg", "")), str(m.get("key", ""))
         if not re.fullmatch(r"[A-Za-z0-9._]{1,256}", pkg):
             return
-        if not re.fullmatch(rf"dw\|{re.escape(pkg)}\|[0-9a-f]{{32}}", key):
+        if not re.fullmatch(rf"dws?\|{re.escape(pkg)}\|[0-9a-f]{{32}}", key):
             return
-        log(f"phone widget opens {pkg}")
+        if key.startswith("dws|"):
+            # a window opened only for the settings closes again when they are done (dwsetup); one already open stays
+            with self.lock:
+                self.setup_windows[pkg] = os.path.exists(_offstage_ctrl_sock(pkg))
+            log(f"phone widget settings open in {pkg}")
+        else:
+            log(f"phone widget opens {pkg}")
         threading.Thread(target=self._open_or_prompt, args=(pkg, key, "widget"), daemon=True).start()
+
+    def _widget_setup_done(self, m):
+        pkg = str(m.get("pkg", ""))
+        with self.lock:
+            was_open = self.setup_windows.pop(pkg, True)
+        log(f"phone widget settings in {pkg} {'done' if m.get('ok') else 'cancelled'}")
+        if was_open or not re.fullmatch(r"[A-Za-z0-9._]{1,256}", pkg):
+            return
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(1.5)
+                s.connect(_offstage_ctrl_sock(pkg))
+                s.sendall(b"CLOSE\n")
+                s.recv(64)          # its "OK": the window drops a command whose sender hung up before it
+        except OSError:
+            pass
 
     def control(self, conn):
         """One local client: JSON lines, only {"t":"dwctl",...} is passed on to the phone. Answers {"ok":bool}."""
@@ -555,6 +583,14 @@ class Bridge:
 
 def _notify_info(summary, body):
     subprocess.run(["notify-send", "-a", "GBOS", "-i", "phone-symbolic", summary, body], capture_output=True)
+
+
+def _offstage_ctrl_sock(pkg):
+    """The control socket of the phone window for `pkg` (gb-offstage-viewer; session id as gb-link-daemon names it)."""
+    clean = re.sub(r"[^A-Za-z0-9._-]", "_", pkg.strip()) or "default"
+    if len(clean) > 50:
+        clean = f"{clean[:40]}-{hashlib.sha1(clean.encode('utf-8')).hexdigest()[:8]}"
+    return os.path.join(gbos_env.run_path("offstage"), f"{clean}.sock")
 
 
 def open_notification(pkg, key):
