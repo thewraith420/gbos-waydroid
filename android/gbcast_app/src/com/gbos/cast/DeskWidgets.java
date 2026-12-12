@@ -94,8 +94,8 @@ final class DeskWidgets {
     private static final String PREFS = "desk_widgets", KEY = "widgets_v1";
     private static final int W = 1440;                      // the display's width; its height grows with the widgets
     private static final int MIN_H = 1600, MAX_H = 4096, H_STEP = 512;
-    private static final int CELL_W_DP = 96, CELL_H_DP = 100;   // one home-screen cell
-    private static final int MAX_ROWS = 8;
+    private static final int MAX_COLS = 5, MAX_ROWS = 6;     // a phone home screen's grid, at most
+    private static final int SPACING_DP = 16;                // between home-screen cells
     private static final String NO_ROOM = "no room left on the phone's widget page: make a widget smaller or remove one";
     private static final int GAP = 32;
     private static final long MIN_INTERVAL_MS = 1000;
@@ -144,6 +144,8 @@ final class DeskWidgets {
     }
 
     private final Context ctx;
+    /** One home-screen cell, in dp. */
+    private final int cellW, cellH;
     /** (PC fingerprint, message): to that paired PC only ("": to every connected PC). */
     private final BiConsumer<String, JSONObject> toPc;
     /** The fingerprints of the PCs connected now. */
@@ -205,6 +207,19 @@ final class DeskWidgets {
         this.host = new AppWidgetHost(ctx.getApplicationContext(), HOST_ID);
         this.awm = AppWidgetManager.getInstance(ctx);
         this.dpi = ctx.getResources().getDisplayMetrics().densityDpi;
+        // One home-screen cell with its spacing, from the phone's screen like a launcher's grid: 5 columns inside the
+        // side margins, rows about an eighth of the height. On a Pixel 7 a full-width widget 3 rows tall comes out at
+        // about 439 x 389 dp, against 440 x 382 on its own launcher.
+        int shortDp = 400, longDp = 860;
+        try {
+            Display.Mode mode = ctx.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY).getMode();
+            shortDp = px2dp(Math.min(mode.getPhysicalWidth(), mode.getPhysicalHeight()));
+            longDp = px2dp(Math.max(mode.getPhysicalWidth(), mode.getPhysicalHeight()));
+        } catch (Exception e) {
+            Log.w(TAG, "screen size: " + e);
+        }
+        this.cellW = Math.max(70, Math.round((shortDp - 32) / 5f));
+        this.cellH = Math.max(80, Math.round(longDp / 8f));
     }
 
     void start() {
@@ -611,57 +626,51 @@ final class DeskWidgets {
         AppWidgetProviderInfo info = s.info;
         if (cw <= 0) {
             cw = info.targetCellWidth > 0 ? info.targetCellWidth
-                    : cellsFor(Math.max(px2dp(info.minWidth), 180), CELL_W_DP);
+                    : cellsFor(Math.max(px2dp(info.minWidth), 180), cellW);
         }
         if (ch <= 0) {
             ch = info.targetCellHeight > 0 ? info.targetCellHeight
-                    : cellsFor(Math.max(px2dp(info.minHeight), 110), CELL_H_DP);
+                    : cellsFor(Math.max(px2dp(info.minHeight), 110), cellH);
         }
         cw = Math.max(1, Math.min(maxCellsWide(), cw));
         ch = Math.max(1, Math.min(MAX_ROWS, ch));
         s.cw = cw;
         s.ch = ch;
-        int wdp = cw * CELL_W_DP, hdp = ch * CELL_H_DP;
-        // the last cell may hold only part of one: no more than the widget's own maximum
-        if ((info.resizeMode & AppWidgetProviderInfo.RESIZE_HORIZONTAL) != 0 && info.maxResizeWidth > 0) {
-            wdp = Math.min(wdp, Math.max(px2dp(info.maxResizeWidth), (cw - 1) * CELL_W_DP + 1));
-        }
-        if ((info.resizeMode & AppWidgetProviderInfo.RESIZE_VERTICAL) != 0 && info.maxResizeHeight > 0) {
-            hdp = Math.min(hdp, Math.max(px2dp(info.maxResizeHeight), (ch - 1) * CELL_H_DP + 1));
-        }
-        s.w = Math.min(dp(wdp), W);
-        s.h = dp(hdp);
+        // whole cells, like a launcher: the widget gets all of them, even a little past its own maximum size
+        s.w = Math.min(dp(cw * cellW - SPACING_DP), W);
+        s.h = dp(ch * cellH - SPACING_DP);
         return s;
     }
 
     /**
      * {mincw, maxcw, minch, maxch}: how far the widget lets itself be resized, in cells, from its resize mode and
-     * minimum and maximum resize sizes. The current size (cw x ch) always stays within them.
+     * minimum and maximum resize sizes, rounded up to whole cells like a launcher does. The current size (cw x ch)
+     * always stays within them.
      */
     private int[] limits(AppWidgetProviderInfo info, int cw, int ch) {
         boolean rx = (info.resizeMode & AppWidgetProviderInfo.RESIZE_HORIZONTAL) != 0;
         boolean ry = (info.resizeMode & AppWidgetProviderInfo.RESIZE_VERTICAL) != 0;
         int minw = cw, maxw = cw, minh = ch, maxh = ch;
         if (rx) {
-            minw = cellsFor(px2dp(info.minResizeWidth > 0 ? info.minResizeWidth : info.minWidth), CELL_W_DP);
+            minw = cellsFor(px2dp(info.minResizeWidth > 0 ? info.minResizeWidth : info.minWidth), cellW);
             maxw = maxCellsWide();
-            if (info.maxResizeWidth > 0) maxw = Math.min(maxw, cellsFor(px2dp(info.maxResizeWidth), CELL_W_DP));
+            if (info.maxResizeWidth > 0) maxw = Math.min(maxw, cellsFor(px2dp(info.maxResizeWidth), cellW));
         }
         if (ry) {
-            minh = cellsFor(px2dp(info.minResizeHeight > 0 ? info.minResizeHeight : info.minHeight), CELL_H_DP);
+            minh = cellsFor(px2dp(info.minResizeHeight > 0 ? info.minResizeHeight : info.minHeight), cellH);
             maxh = MAX_ROWS;
-            if (info.maxResizeHeight > 0) maxh = Math.min(maxh, cellsFor(px2dp(info.maxResizeHeight), CELL_H_DP));
+            if (info.maxResizeHeight > 0) maxh = Math.min(maxh, cellsFor(px2dp(info.maxResizeHeight), cellH));
         }
         return new int[]{Math.min(minw, cw), Math.max(maxw, cw), Math.min(minh, ch), Math.max(maxh, ch)};
     }
 
-    /** The fewest cells that hold `sizeDp` (a few dp over still counts as fitting, like a launcher's rounding). */
+    /** The fewest cells that hold `sizeDp` (a few dp over still counts as fitting). */
     private static int cellsFor(int sizeDp, int cellDp) {
-        return Math.max(1, (int) Math.ceil((sizeDp - 4) / (double) cellDp));
+        return Math.max(1, (int) Math.ceil((sizeDp + SPACING_DP - 4) / (double) cellDp));     // as Launcher3 counts
     }
 
     private int maxCellsWide() {
-        return Math.max(1, px2dp(W) / CELL_W_DP);
+        return Math.max(1, Math.min(MAX_COLS, px2dp(W) / cellW));
     }
 
     /** Rows, left to right, with a gap so a cut never takes in a neighbour. Returns the height they need. */
@@ -736,7 +745,7 @@ final class DeskWidgets {
             pres.setContentView(root);
             pres.show();
             host.startListening();
-            Log.i(TAG, "display up: " + W + "x" + dispH + " @" + dpi);
+            Log.i(TAG, "display up: " + W + "x" + dispH + " @" + dpi + ", cell " + cellW + "x" + cellH + " dp");
             return true;
         } catch (Exception e) {
             Log.w(TAG, "display: " + e);
