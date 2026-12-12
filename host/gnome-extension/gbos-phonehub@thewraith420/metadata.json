@@ -1,7 +1,7 @@
 {
   "uuid": "gbos-phonehub@thewraith420",
   "name": "GBOS Phone Hub",
-  "description": "Your Android phone in the GNOME top bar: link status and battery, phone apps, Mirror and the phone's Desktop in their own windows, and (with GBOS) the GBOS desktop.",
+  "description": "Your Android phone in the GNOME top bar: link status and battery, phone apps, Mirror and the phone's Desktop in their own windows, your phone's widgets on the desktop, and (with GBOS) the GBOS desktop.",
   "version": 1,
   "shell-version": [
     "45",

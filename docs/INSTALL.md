@@ -44,7 +44,7 @@ install with it. If a step fails, its output pane shows the command, so you can 
 For a machine that cannot run full GBOS (an older CPU, little RAM, no binder kernel support). It installs only the
 phone link and the GNOME top-bar extension. You get phone apps, Mirror and the phone's Desktop in their own windows,
 phone notifications with reply, incoming calls with Answer and Decline, the phone's files in Files, its sound on the
-PC, the battery panel, and Do Not Disturb sync.
+PC, the battery panel, your phone's widgets on the desktop, and Do Not Disturb sync.
 Android runs only on the phone, so this needs no Waydroid, no Googlebook image and no kernel add-on: about 200 MB of
 build tools makes the GBOS Cast phone app and the phone helper. App Cast through Google's Cross-Device services,
 Continue On and the GBOS desktop need GBOS itself and are left out. In the graphical installer, choose **GNOME

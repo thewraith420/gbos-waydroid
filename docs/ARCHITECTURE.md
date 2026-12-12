@@ -108,7 +108,10 @@ container.
 * **GBOS Cast** (the app on the phone) listens to the phone's notifications and sends them to `gb-phone-bridge`
   (8093), which shows them as GNOME notifications and sends replies, actions, dismissals and call controls back. The
   same app pushes the phone's app list (8094). At boot it waits for Wi-Fi, finds the paired PC and asks it to re-arm,
-  which starts the helper again.
+  which starts the helper again. It also hosts the widgets you put on the desktop, on a private screen of its own, and
+  sends each one's picture over the 8093 link when it changes; a click that opens an app goes to a phone window
+  through the same path as a clicked notification. While linked it runs as a foreground service with a silent "Linked
+  to your PC" notification, because Android 17 freezes background apps, which cut the link.
 * **Phone files** (`gb-phone-files`) is a WebDAV share on 127.0.0.1:8141 for GNOME Files, backed by the helper over
   TLS.
 * **Several PCs.** The pairing lives on the phone. A second PC that sets the phone up joins it (adds its own

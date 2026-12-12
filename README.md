@@ -60,6 +60,12 @@ GBOS is two things that work together:
   New in this release: see [Not finished](#not-finished).
 * **Files.** The phone appears in the GNOME Files sidebar while it's reachable. Browse it, copy both ways, rename and
   delete, over an encrypted connection.
+* **Phone widgets on the desktop.** Choose any of your phone's home-screen widgets with **Add widget** in the top-bar
+  menu and it sits on the GNOME desktop, above the desktop icons and below your windows, updating when it changes on
+  the phone. Click it as you would on the phone, scroll its lists with the mouse wheel or touchpad, drag it anywhere,
+  and right-click for **Larger**, **Smaller** or **Remove from desktop**. A click that opens an app opens it in a phone
+  window, and a widget that asks for settings when you add it shows them in one. Widgets don't count toward the four
+  phone windows. Not in a release yet: it is on `main` after v0.6.0-pre.
 
 * **Media, battery and focus.** What's playing on the phone shows in the desktop's media controls. A **battery panel**
   lists the phone and every Bluetooth device connected to it that reports a battery (a watch, earbuds with left, right
@@ -114,7 +120,7 @@ GBOS is two things that work together:
 | Works with GBOS shut down | Needs GBOS running |
 |---|---|
 | Mirror, app windows, Phone Desktop | The Googlebook desktop and its apps |
-| Desktop notifications, calls, media controls, battery panel, Do Not Disturb sync, Ring phone | Google's Cross-Device features inside GBOS |
+| Desktop notifications, calls, media controls, battery panel, phone widgets on the desktop, Do Not Disturb sync, Ring phone | Google's Cross-Device features inside GBOS |
 | Phone files in GNOME Files | The Continue On pill in the Googlebook taskbar |
 | "Continue …" launcher in the Linux dock | |
 | The list of phone apps, and opening the exact screen behind a clicked notification | |

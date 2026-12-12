@@ -61,6 +61,9 @@ These work the same with or without GBOS. Logs: `journalctl --user -u gb-link-da
 | A phone window closed by itself | the same app was opened on another PC (it moves there), or `gb-link-daemon` was restarted (that closes every phone window) | open it again |
 | No phone notifications on the PC | the **Notifications** switch in the top-bar menu is off, `gb-phone-bridge` is not running, or GBOS Cast lost its notification access | turn the switch on; `systemctl --user status gb-phone-bridge`; on the phone, Settings → Notifications → Device & app notifications → GBOS Cast on |
 | A call shows a plain notification without **Answer** and **Decline** | the phone has a GBOS Cast older than 1.25, or the calling app does not use Android's standard call notification | run Update with Wireless debugging on, so the phone gets the new GBOS Cast; otherwise answer on the phone |
+| **Add widget** says your phone did not answer, or the desktop widgets stop updating | the phone link is down, `gb-phone-bridge` is not running, or the phone has a GBOS Cast older than 1.27 | `systemctl --user status gb-phone-bridge`; run Update with Wireless debugging on |
+| Clicking a desktop widget opens nothing, or a widget that asks for settings cannot be added | opening apps needs GBOS Cast 1.28, settings 1.29 and scrolling 1.30; or four phone windows are already open (a message says so) | run Update with Wireless debugging on; or close a phone window, then click again |
+| A silent "Linked to your PC" notification stays on the phone | GBOS Cast 1.27 and newer keep running as a foreground service while linked: Android 17 freezes background apps, which cut the link and lost commands from the PC | nothing to fix: it goes away when GBOS Cast stops |
 
 ## Phone Hub
 
