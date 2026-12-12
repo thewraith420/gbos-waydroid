@@ -108,7 +108,7 @@ container.
 * **GBOS Cast** (the app on the phone) listens to the phone's notifications and sends them to `gb-phone-bridge`
   (8093), which shows them as GNOME notifications and sends replies, actions, dismissals and call controls back. The
   same app pushes the phone's app list (8094). At boot it waits for Wi-Fi, finds the paired PC and asks it to re-arm,
-  which starts the helper again. It also hosts the widgets you put on the desktop, on a private screen of its own, and
+  which starts the helper again. It also hosts the widgets you put on the desktop, each on a private screen of its own, and
   sends each one's picture over the 8093 link when it changes, only to the PC that added it (known by that PC's link
   certificate); a click that opens an app goes to a phone window through the same path as a clicked notification.
   Resizing a widget tells it its new size, so it lays itself out again as it would on a home screen. While linked it runs as a foreground service with a silent "Linked
