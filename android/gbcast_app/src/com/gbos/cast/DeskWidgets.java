@@ -32,6 +32,7 @@ import android.util.Base64;
 import android.util.Log;
 import android.util.SizeF;
 import android.view.Display;
+import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.Window;
 import android.widget.FrameLayout;
@@ -57,8 +58,9 @@ import java.util.function.Consumer;
  * {"t":"dwidget","id":N,"w":px,"h":px,"png":base64}, at most one per widget per second.
  *
  * The PCs send {"t":"dwctl","op":...}: "providers" (answered with "dwproviders"), "add" with "provider"
- * ("package/class"), "remove" with "id", "tap" with "id" and "x"/"y" as fractions of the widget, and "list"
- * (answered with "dwlist" and every widget's latest picture).
+ * ("package/class"), "remove" with "id", "tap" with "id" and "x"/"y" as fractions of the widget, "scroll" with "id",
+ * "x"/"y" and "dy" in mouse-wheel notches (positive: further down the list), and "list" (answered with "dwlist" and
+ * every widget's latest picture). For a few seconds after a tap or scroll, pictures are sent up to four times a second.
  *
  * A tap that would open an app: Android refuses activities on our private display, so the launch is held under a
  * one-time token and the PC that tapped gets {"t":"dwopen","pkg":...,"key":"dw|pkg|token"}. It opens a phone window
@@ -79,6 +81,8 @@ final class DeskWidgets {
     private static final int W = 1440, H = 2600;
     private static final int GAP = 32;
     private static final long MIN_INTERVAL_MS = 1000;
+    private static final long FAST_INTERVAL_MS = 250;   // just after a tap or scroll, so the PC sees the result soon
+    private static final long FAST_FOR_MS = 3000;
     private static final long TAP_REPLY_MS = 1500;      // a tap's click runs within this; its app opens on that PC
     private static final long PENDING_MS = 60_000;      // a held launch waits this long for its phone window
     private static final long SETUP_MS = 10 * 60_000;   // an unfinished widget setup is dropped after this
@@ -139,6 +143,8 @@ final class DeskWidgets {
     private Consumer<JSONObject> tapReply;
     private long tapReplyUntil;
 
+    /** Until when pictures go out at FAST_INTERVAL_MS (set on the main thread, read on the image thread). */
+    private volatile long fastUntil;
     /** Read on the image thread: where each widget sits on the display. Replaced whole on layout changes. */
     private volatile Map<Integer, int[]> rects = Collections.emptyMap();
     /** Image thread only. */
@@ -208,6 +214,8 @@ final class DeskWidgets {
                     remove(m.optInt("id", -1));
                 } else if ("tap".equals(op)) {
                     tap(m.optInt("id", -1), m.optDouble("x", -1), m.optDouble("y", -1), reply);
+                } else if ("scroll".equals(op)) {
+                    scroll(m.optInt("id", -1), m.optDouble("x", -1), m.optDouble("y", -1), m.optDouble("dy", 0));
                 } else if ("list".equals(op)) {
                     sendList();
                 }
@@ -367,6 +375,7 @@ final class DeskWidgets {
         long t = SystemClock.uptimeMillis();
         tapReply = reply;
         tapReplyUntil = t + TAP_REPLY_MS;
+        fastUntil = t + FAST_FOR_MS;
         MotionEvent down = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0);
         s.view.dispatchTouchEvent(down);
         down.recycle();
@@ -376,6 +385,25 @@ final class DeskWidgets {
             up.recycle();
             Log.i(TAG, "tap " + id + " at " + Math.round(x) + "," + Math.round(y));
         }, 60);
+    }
+
+    /** Mouse-wheel notches at a fraction of the widget: lists (and anything else that scrolls) move like on a PC. */
+    private void scroll(int id, double fx, double fy, double dy) {
+        Slot s = slots.get(id);
+        if (s == null || fx < 0 || fx > 1 || fy < 0 || fy > 1 || dy == 0 || Double.isNaN(dy)) return;
+        long t = SystemClock.uptimeMillis();
+        fastUntil = t + FAST_FOR_MS;
+        MotionEvent.PointerProperties[] pp = {new MotionEvent.PointerProperties()};
+        pp[0].id = 0;
+        pp[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
+        MotionEvent.PointerCoords[] pc = {new MotionEvent.PointerCoords()};
+        pc[0].x = (float) (fx * s.w);
+        pc[0].y = (float) (fy * s.h);
+        pc[0].setAxisValue(MotionEvent.AXIS_VSCROLL, (float) -Math.max(-10, Math.min(10, dy)));   // wheel down < 0
+        MotionEvent e = MotionEvent.obtain(t, t, MotionEvent.ACTION_SCROLL, 1, pp, pc, 0, 0, 1f, 1f, 0, 0,
+                InputDevice.SOURCE_MOUSE, 0);
+        s.view.dispatchGenericMotionEvent(e);
+        e.recycle();
     }
 
     private void sendList() throws Exception {
@@ -605,7 +633,7 @@ final class DeskWidgets {
             }
             dirty.put(e.getKey(), cut);
             Long at = lastSentAt.get(e.getKey());
-            long wait = at == null ? 0 : at + MIN_INTERVAL_MS - now;
+            long wait = at == null ? 0 : at + (now < fastUntil ? FAST_INTERVAL_MS : MIN_INTERVAL_MS) - now;
             if (wait <= 0) flush(e.getKey());
             else img.postDelayed(() -> flush(e.getKey()), wait);
         }

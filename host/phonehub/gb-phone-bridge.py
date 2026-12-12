@@ -10,7 +10,7 @@ The GBOS Cast app (NotifListener + PhoneBridge.java) dials this on TCP 8093 and 
   {"t":"notif","key":K,"pkg":P,"app":L,"title":T,"text":B,"reply":bool,"silent":bool,"ongoing":bool,
    "call":{"type":"incoming|ongoing|screening|other","caller":S,"answer":bool,"decline":bool,"hangup":bool}}
   {"t":"removed","key":K}                           {"t":"hb"}
-  {"t":"hb"}                                        {"t":"dwctl","op":"providers|list|add|remove|tap",...}
+  {"t":"hb"}                                        {"t":"dwctl","op":"providers|list|add|remove|tap|scroll",...}
   {"t":"dwidget","id":N,"w":px,"h":px,"png":base64} (phone widgets for the desktop; see DeskWidgets.java)
   {"t":"dwproviders|dwlist|dwadded|dwremoved|dwerror",...}
   {"t":"dwopen","pkg":P,"key":"dw|P|token"}        (a tapped widget opens its app in a phone window; "dws|P|token":

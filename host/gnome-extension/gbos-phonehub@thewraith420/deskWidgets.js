@@ -4,7 +4,8 @@
  * GBOS Cast hosts the chosen widgets on the phone and sends a picture of each one whenever it changes; gb-phone-bridge
  * keeps the latest as <state>/desk-widgets/<id>.png and the phone's answers in state.json there. This module draws the
  * pictures on the desktop: just above the desktop-icons window when there is one, below every other window. A click
- * becomes a tap on the phone's widget, a drag moves it, a right-click (or a long press) offers size and removal. A tap
+ * becomes a tap on the phone's widget, the mouse wheel or touchpad scrolls its lists, a drag moves it, a right-click
+ * (or a long press) offers size and removal. A tap
  * that opens an app, and a new widget that asks for its settings, open a phone window (gb-phone-bridge, "dwopen").
  * Requests go to the phone through the bridge's local socket as {"t":"dwctl","op":...} lines.
  *
@@ -26,7 +27,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
-// The phone draws widgets at its own density (about 2.2 px per dp on a Pixel); this shows them at about their size in dp.
+// The phone draws widgets at its own density (about 2.2 px per dp on a Pixel): this shows them at about their dp size.
 const DEFAULT_ZOOM = 0.45;
 const MIN_ZOOM = 0.2;
 const MAX_ZOOM = 1.2;
@@ -36,6 +37,7 @@ const GAP = 16;                 // between widgets placed automatically
 const DRAG_PX = 8;              // a press that moves less than this is a tap
 const LONG_PRESS_MS = 600;      // touch: hold this long without moving for the menu
 const PROVIDERS_WAIT_S = 8;     // how long the picker waits for the phone's widget list
+const SCROLL_BATCH_MS = 80;     // wheel and touchpad scrolling go to the phone in batches this far apart
 const VERTICAL_BOX_PROPS = Clutter.Orientation?.VERTICAL !== undefined
     ? {orientation: Clutter.Orientation.VERTICAL}
     : {vertical: true};
@@ -72,7 +74,8 @@ function _loadImage(path) {
         try {
             content.set_bytes(_coglContext(), bytes, format, pb.width, pb.height, pb.rowstride);
         } catch (_e) {
-            content.set_bytes(bytes, format, pb.width, pb.height, pb.rowstride);     // GNOME 45, before the Cogl context argument
+            // GNOME 45, before the Cogl context argument
+            content.set_bytes(bytes, format, pb.width, pb.height, pb.rowstride);
         }
     } catch (e) {
         logError(e, 'gbos-phonehub: could not show a phone widget picture');
@@ -134,6 +137,11 @@ export class DeskWidgets {
 
     destroy() {
         this._dismissGesture();
+        for (const w of this._widgets.values()) {
+            if (w.scrollId)
+                GLib.Source.remove(w.scrollId);
+            w.scrollId = 0;
+        }
         if (this._idleId) {
             GLib.Source.remove(this._idleId);
             this._idleId = 0;
@@ -221,7 +229,8 @@ export class DeskWidgets {
     _scanAll() {
         let names = [];
         try {
-            const en = Gio.File.new_for_path(this._dir).enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+            const en = Gio.File.new_for_path(this._dir)
+                .enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
             for (let info = en.next_file(null); info; info = en.next_file(null))
                 names.push(info.get_name());
             en.close(null);
@@ -243,7 +252,8 @@ export class DeskWidgets {
         const fresh = !w;
         if (fresh) {
             const saved = this._conf.widgets[id] ?? {};
-            const zoom = Number(saved.zoom) > 0 ? Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(saved.zoom))) : DEFAULT_ZOOM;
+            const z = Number(saved.zoom);
+            const zoom = z > 0 ? Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z)) : DEFAULT_ZOOM;
             const actor = new St.Widget({reactive: true, accessible_name: 'Phone widget'});
             actor.set_content_scaling_filters(Clutter.ScalingFilter.TRILINEAR, Clutter.ScalingFilter.LINEAR);
             w = {id, actor, zoom, width: 0, height: 0};
@@ -312,12 +322,18 @@ export class DeskWidgets {
             return;
         if (this._gesture?.w === w)
             this._dismissGesture();
+        if (w.scrollId) {
+            GLib.Source.remove(w.scrollId);
+            w.scrollId = 0;
+        }
         w.actor.destroy();
         this._widgets.delete(id);
     }
 
     _remember(w) {
-        this._conf.widgets[w.id] = {x: Math.round(w.actor.x), y: Math.round(w.actor.y), zoom: Number(w.zoom.toFixed(3))};
+        this._conf.widgets[w.id] = {
+            x: Math.round(w.actor.x), y: Math.round(w.actor.y), zoom: Number(w.zoom.toFixed(3)),
+        };
         this._saveConf();
     }
 
@@ -467,9 +483,44 @@ export class DeskWidgets {
             if (g?.w === w && this._sameSource(g, ev))
                 this._cancelGesture();
             return Clutter.EVENT_STOP;
+        case T.SCROLL:
+            this._onScroll(w, ev);
+            return Clutter.EVENT_STOP;
         default:
             return Clutter.EVENT_PROPAGATE;
         }
+    }
+
+    /* Wheel clicks and touchpad scrolling, summed over SCROLL_BATCH_MS, as notches (positive: further down). */
+    _onScroll(w, ev) {
+        if (ev.is_pointer_emulated?.())
+            return;                             // a wheel also sends smooth events: count each movement once
+        let dy = 0;
+        const dir = ev.get_scroll_direction();
+        if (dir === Clutter.ScrollDirection.UP)
+            dy = -1;
+        else if (dir === Clutter.ScrollDirection.DOWN)
+            dy = 1;
+        else if (dir === Clutter.ScrollDirection.SMOOTH)
+            dy = ev.get_scroll_delta()[1];
+        if (!dy)
+            return;
+        const [x, y] = ev.get_coords();
+        const [, lx, ly] = w.actor.transform_stage_point(x, y);
+        w.scrollDy = (w.scrollDy ?? 0) + dy;
+        w.scrollAt = [lx / Math.max(1, w.actor.width), ly / Math.max(1, w.actor.height)];
+        if (w.scrollId)
+            return;
+        w.scrollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, SCROLL_BATCH_MS, () => {
+            w.scrollId = 0;
+            const d = w.scrollDy;
+            w.scrollDy = 0;
+            const [fx, fy] = w.scrollAt.map(v => Math.min(1, Math.max(0, v)));
+            if (Math.abs(d) >= 0.05 && this._widgets.get(w.id) === w)
+                this._send({op: 'scroll', id: w.id, x: Number(fx.toFixed(4)), y: Number(fy.toFixed(4)),
+                    dy: Number(d.toFixed(2))});
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _sameSource(g, ev) {
@@ -698,7 +749,8 @@ class WidgetPicker {
     _render() {
         this._rows.destroy_all_children();
         const q = this._entry.text.trim().toLowerCase();
-        const shown = this._list.filter(p => !q || p.label.toLowerCase().includes(q) || p.app.toLowerCase().includes(q));
+        const shown = this._list.filter(p => !q || p.label.toLowerCase().includes(q) ||
+            p.app.toLowerCase().includes(q));
         if (this._list.length && !shown.length) {
             this._rows.add_child(new St.Label({text: 'No widget matches.', style_class: 'gbos-dw-status'}));
             return;
