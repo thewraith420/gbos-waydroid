@@ -15,7 +15,19 @@ installer/gbos-installer-gui.py
 
 Work down the sidebar. Each page explains its step and has one button. Every command the installer runs is printed in
 the page's **Output** pane first, so nothing happens out of sight. Steps that need root ask for your password in the
-normal system dialog. Close it whenever you like: it remembers where you were.
+normal system dialog. Close it whenever you like: it remembers where you were. Leave **Show in the app drawer** on
+(first page) to open it later as **GBOS Experience**, for Update and the health check.
+
+## What to install
+
+The first page asks for the install type:
+
+* **Full GBOS**: the GBOS desktop in Waydroid, linked to your phone. All the steps below.
+* **GNOME Integration**: only the phone link and the GNOME top-bar menu (phone windows, Mirror, Phone Desktop,
+  notifications, calls, phone files, sound, battery), for machines that cannot run full GBOS. No Waydroid and no
+  Googlebook image; a 200 MB download builds the phone app and helper. The sidebar then shows only Check, Download,
+  Prepare, Host services, Set up your phone and Pair your phone (plus Update and Uninstall). You can switch to full GBOS
+  later by choosing it here and running the rest of the steps.
 
 ## 1. Check this machine
 
@@ -79,6 +91,9 @@ Installs everything that makes GBOS work on top of the image: the WebView, servi
 Hub widget. It never touches your data, and it is also how updates are applied later. **The first boot afterwards is
 slow**; give it several minutes.
 
+Once GBOS runs, **Free up space** (on this page and on Update) deletes the downloads Prepare has already unpacked and
+the built system image once Waydroid holds its copy. It lists everything, with sizes, before deleting anything.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/06-bake-dark.png">
   <img alt="The bake page with the overlay written and Waydroid starting" src="../assets/screenshots/06-bake-light.png" width="760">
@@ -120,11 +135,15 @@ In GBOS, sign in with the Google account **you use on your phone**, from the **F
 
 ## 10. Set up your phone
 
-On your Android phone (Android 14 or newer) turn on **Wireless debugging** in Developer options and copy its address and
-port into the page; the first time, also the pairing address and code from *Pair device with pairing code*. **Set up
-phone** installs the companion app GBOS Cast, grants the permissions it needs, allows its notification access, pairs it
-with this PC so that everything between them is encrypted, and checks that each change took. Picture, sound and touch all
-go through GBOS Cast's agent, so there is no screen-recording prompt and no red recording pill on the phone.
+On your Android phone (Android 14 or newer) unlock Developer options, turn on **Wireless debugging**, and leave that
+screen open, with the phone on the same Wi-Fi as the PC. **Set up phone** finds the phone by itself. The first time it
+shows a QR code: on the phone tap *Pair device with QR code* and scan it. If finding the phone does not work, type the
+address and pairing code from the phone's screen into the fields instead.
+
+It then installs the companion app GBOS Cast, grants the permissions it needs, allows its notification access, pairs it
+with this PC so that everything between them is encrypted, and checks that each change took. Picture, sound and touch
+all go through GBOS Cast's agent, so there is no screen-recording prompt and no red recording pill on the phone. Setting
+up a phone that another PC already uses adds this PC; the other one stays paired.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/10-phonesetup-dark.png">
@@ -133,15 +152,19 @@ go through GBOS Cast's agent, so there is no screen-recording prompt and no red 
 
 ## 11. Pair your phone
 
-In GBOS Cast press **Re-arm touch forwarding** once, turn on Cross-device services on the phone, and scan the QR code
-GBOS shows. The page lists each step. Then start casting from GBOS Cast or its **Quick Settings tile** (long-press the
+In GBOS Cast press **Re-arm touch forwarding** once, turn on Cross-device services **on both sides** (on the phone,
+and in GBOS under Settings → Google → Devices & sharing, where it starts off on a fresh install), and scan the QR code
+GBOS shows. The page lists each step. After a phone restart GBOS Cast starts the agent again by itself once the phone
+is unlocked on the same network; **Re-arm** does it by hand. Keep **USB debugging** on in Developer options:
+turning it off stops the agent. Then start casting from GBOS Cast or its **Quick Settings tile** (long-press the
 tile to open the app), and open a phone app from App Cast in GBOS, or Mirror, Desktop or a phone app from the GNOME top
 bar. The phone's sound plays on the PC while a phone window is open, and on the phone when none is. Put the **Phone Hub widget** on the GBOS desktop
 to see the link and reconnect it in one click.
 
 From then on the phone's notifications also show up as desktop notifications on the PC (the `gb-phone-bridge` user
 service; GBOS Cast connects to it by itself). Every app's notifications are mirrored unless its package name is listed,
-one per line, in `~/.config/gbos/notification-blocklist`.
+one per line, in `~/.config/gbos/notification-blocklist`, and the **Notifications** switch in the top-bar menu hides
+them on this PC. Calls show a banner with **Answer** and **Decline**.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/11-phone-dark.png">
@@ -172,5 +195,26 @@ something seems off. **Start GBOS** opens it.
   <img alt="The health check reporting nothing broken" src="../assets/screenshots/13-doctor-light.png" width="760">
 </picture>
 
+## Update
+
+Brings the install up to date with a newer version: **Check for updates** shows what changed, **Update** pulls it with
+git (as you, never as root) and re-runs only the steps the changed files feed. Your Android data, the phone pairing and
+your settings stay. When GBOS Cast or the phone helper changed, the phone gets the new one (keep Wireless debugging on,
+or turn it on when asked). When the GNOME extension changed, it offers to log you out at the end. **Build and reset**
+is never run by an update. The same from a terminal: `installer/gbos-install.py update status`, then
+`installer/gbos-install.py update`.
+
+## Uninstall
+
+Takes GBOS off the PC in stages, each including the ones before it:
+
+1. **Back to the phone link**: removes the GBOS desktop, keeps the phone link and the top-bar menu, as a GNOME
+   Integration install.
+2. **Remove the phone link too**: nothing of GBOS left on the PC, settings and pairing included.
+3. **Also delete the downloads and builds**: the folders it names.
+
+You see everything a stage removes before confirming. The phone is only touched if you tick its box, and Android's
+data is only deleted if you choose it.
+
 The screenshots are the real installer, showing output from a real install on the developer's machine (home folders
-renamed).
+renamed). They are from an earlier version; the What to install, Update and Uninstall pages are not pictured.

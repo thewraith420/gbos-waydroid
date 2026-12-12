@@ -2,10 +2,11 @@
 
 ## What it has been tested on
 
-One machine, one phone. Everything in this project was developed there, so treat anything outside this list as
-untested rather than unsupported.
+Two machines and one phone. Everything in this project was developed on the first one; the second had fresh installs of
+full GBOS and of GNOME Integration through the graphical installer during v0.6.0-pre. Treat anything outside this list
+as untested rather than unsupported.
 
-| | Tested |
+| | Developer machine (since the start) |
 |---|---|
 | PC | a Lenovo laptop, Intel Core i5-13420H (13th gen), **7.6 GB RAM**, NVMe SSD |
 | GPUs | Intel integrated (`i915`) for the desktop; an NVIDIA RTX 3050 6 GB Laptop GPU (proprietary driver) used only by the optional [GPU mode](../gpu/README.md) |
@@ -14,6 +15,12 @@ untested rather than unsupported.
 | Waydroid | 1.6.3 |
 | Phone | Google Pixel 7 |
 | Image | Lenovo Googlebook 15 recovery build `17.CL3B.260622.271.R1`; every binary patch is gated on its exact contents |
+
+| | Second machine (fresh installs, v0.6.0-pre) |
+|---|---|
+| PC | an HP Chromebook x360 14b, Intel Core i3-N305 (Alder Lake-N), 8 GB RAM, UFS storage, with MrChromebox UEFI firmware in place of ChromeOS's |
+| OS | Ubuntu 26.04, GNOME on Wayland |
+| Installs | full GBOS, then GNOME Integration, then the uninstaller's stages |
 
 ## What GBOS needs from the PC
 

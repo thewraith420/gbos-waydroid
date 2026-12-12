@@ -70,9 +70,12 @@ fi
 
 echo "== 5. source archive"
 TAR="$OUT/gbos-$VERSION-src.tar.gz"
-( cd "$ROOT" && tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='2000-01-01 00:00:00' \
-      --exclude='__pycache__' --exclude='*.pyc' --exclude='.git' --exclude='native/out' \
-      --transform "s,^\./,gbos-$VERSION/," -cf - . ) | gzip -n -9 > "$TAR"
+# Only files git knows about (tracked, or staged with git add): local notes, build output and other untracked files in
+# the working tree never ship. Their working-tree contents are archived, so prebuilt.sha256 goes in as just written.
+( cd "$ROOT" && git ls-files -z --cached | xargs -0 -r sh -c 'for f; do [ -e "$f" ] && printf "%s\0" "$f"; done' sh |
+      tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='2000-01-01 00:00:00' \
+      --exclude='__pycache__' --exclude='*.pyc' --exclude='native/out' \
+      --transform "s,^,gbos-$VERSION/," --null -T - -cf - ) | gzip -n -9 > "$TAR"
 ( cd "$OUT" && sha256sum "$(basename "$TAR")" >> SHA256SUMS )
 ls -l "$OUT" "$OUT/prebuilt" | awk '{print $5, $9}' | sed '/^ *$/d'
 

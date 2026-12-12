@@ -1,23 +1,28 @@
 # Host services
 
-Everything GBOS needs on the **host** (the PC that runs Waydroid), as opposed to inside the container.
-Installed by `install-host.sh`; see its header for all options.
+Everything GBOS needs on the **host** (the PC), as opposed to inside the container. Installed by `install-host.sh`;
+see its header for all options. A **GNOME Integration** install (the phone link without GBOS) uses the same files and
+leaves out the parts marked *GBOS only*.
 
-| Part | Runs as | What it does |
-|---|---|---|
 | `system/gb-lan.py` | root service `gb-lan` | Puts the container on your LAN (an ipvlan NIC, `eth1`) so a phone on the same network can see it. Phone Hub needs this. |
 | `system/wifi-hwsim.sh` | root service `gb-wifi-host` | Creates a virtual Wi-Fi radio (`mac80211_hwsim`) and moves it into the container so Android believes it has Wi-Fi. Phone Hub needs this. |
 | `system/gb-bt-bridge.py` | root service `gb-bt-bridge` | Optional. Shares the host's Bluetooth adapter with the container. |
 | `system/gb-firewall.sh` | root service `gb-firewall` | Recommended. Keeps the phone-link ports closed except on networks you trusted (`/etc/gbos/trusted-networks`). |
-| `phonehub/gb-hub-link.sh` | user service `gb-hub-link` | The Cross-Device link keeper: notices when the link to the phone is down and repairs it. |
-| `phonehub/appcast_up.sh` + `injector/` | user service `gb-appcast` | The App Cast supervisor: waits for the container, frida-server and the link, then attaches the cast session and keeps it attached. |
-| `injector/audio_relay.py` | user service `gb-audio` | Plays the phone's cast audio on this PC (port 8101). |
-| `injector/discover_host.py` | user service `gb-discover` | Lets the phone app find this PC without typing an IP (UDP 8096). |
-| `phonehub/gb-link-daemon.py` + `gb_continuity.py` | user service `gb-link-daemon` | Backend for the GBOS home-screen widget, the GNOME Phone Hub extension (port 8092), and Android 17 Task Continuity ("Continue On", bridge port 8095). |
-| `gnome-extension/gbos-phonehub@thewraith420` | GNOME Shell user extension | Top-bar link/cast status indicator, searchable phone app launcher grid, and standalone App Cast launch (`install-host.sh gnome-extension`). |
+| `phonehub/gb-hub-link.sh` | user service `gb-hub-link` | *GBOS only.* The Cross-Device link keeper: notices when the link to the phone is down and repairs it. |
+| `phonehub/appcast_up.sh` + `injector/` | user service `gb-appcast` | *GBOS only.* The App Cast supervisor: waits for the container, frida-server and the link, then attaches the cast session and keeps it attached. |
+| `injector/audio_relay.py` | user service `gb-audio` | Plays the phone's sound on this PC (port 8101). |
+| `injector/discover_host.py` | user service `gb-discover` | Lets the phone find this PC without typing an IP (UDP 8096). |
+| `phonehub/gb-link-daemon.py` + `gb_continuity.py`, `gb_phone_extras.py`, `gb_phone_media.py` | user service `gb-link-daemon` | Backend for the GNOME extension and the GBOS home-screen widget (port 8092): opens phone windows, Mirror and Phone Desktop, keeps the phone's battery, Bluetooth devices, media and Do Not Disturb state, the re-arm server (8091), and Android 17 Task Continuity ("Continue On", bridge port 8095). |
+| `phonehub/gb-offstage-viewer.py` | started by `gb-link-daemon`, one per window | A phone window: a GTK 4 window that plays one of the phone's virtual displays and sends it touch, keys and scrolling. Restarting `gb-link-daemon` closes them. |
+| `phonehub/gb-phone-bridge.py` | user service `gb-phone-bridge` | The phone's notifications as GNOME notifications, both ways (port 8093): replies, actions, dismissing, opening the exact screen, and Answer / Decline / Hang up for calls. |
+| `phonehub/gb-phone-files.py` | user service `gb-phone-files` | The phone's storage in GNOME Files, over TLS to the phone, through a local WebDAV share (127.0.0.1:8141). |
+| `phonehub/gb-android-apps.py` | user service `gb-android-apps` | *GBOS only.* In single-window mode, keeps GBOS's Android app launchers out of the app drawer. |
+| `phonehub/gb_continue_dock.py`, `gb-continue-open` | part of `gb-link-daemon`; a launcher | Continue On in the taskbar: the app open on the phone appears as a "Continue *app*" launcher in the favourites, and clicking it opens that app in a phone window. |
+| `gnome-extension/gbos-phonehub@thewraith420` | GNOME Shell user extension | The top-bar menu: link and cast status, the battery panel, Recent / Pinned / All Apps, Mirror, Phone Desktop, phone files, Do Not Disturb, and the Sync and Notifications switches (`install-host.sh gnome-extension`). |
 | `phonehub/gb-network-trust.py` | user service `gb-network-trust` | Asks with a notification the first time you join a network that isn't on the firewall's list: *Trust this network* or *Not this one*. `gb-network-trust.py list / trust / untrust / forget` to change it later. |
-| `phonehub/gb-autostop.sh` | user service `gb-autostop` | Finishes a shutdown: stops the Waydroid session when Android powers itself off. |
-| `phonehub/gb-userfixes.sh`, `set-main-user.py` | run by hand, once | First-run provisioning: the settings inside Android's data that Phone Hub needs (see [INSTALL](../docs/INSTALL.md#6-first-boot-the-main-user-then-sign-in)). |
+| `phonehub/gb-autostop.sh` | user service `gb-autostop` | *GBOS only.* Finishes a shutdown: stops the Waydroid session when Android powers itself off. |
+| `phonehub/gb-phone-setup.sh`, `gb-phone-pair.py` | run by the installer | Phone setup: pairs over Wireless debugging (code or QR), builds and installs GBOS Cast, starts the phone helper and exchanges the TLS keys. |
+| `phonehub/gb-userfixes.sh`, `set-main-user.py` | run by hand, once | *GBOS only.* First-run provisioning: the settings inside Android's data that Phone Hub needs (see [INSTALL](../docs/INSTALL.md#6-first-boot-the-main-user-then-sign-in)). |
 
 ## Requirements
 
@@ -28,10 +33,14 @@ Installed by `install-host.sh`; see its header for all options.
 ## Install
 
 ```sh
-host/install-host.sh phonehub --work WORKDIR                                            # as your user
-host/install-host.sh gnome-extension                                                    # optional: GNOME Shell panel indicator
-sudo host/install-host.sh system lan wifi firewall                                     # root; add `bt` if wanted
+host/install-host.sh phonehub --work WORKDIR                                            # full GBOS, as your user
+host/install-host.sh integration --work WORKDIR                                         # or: GNOME Integration only
+host/install-host.sh gnome-extension                                                    # the top-bar menu
+sudo host/install-host.sh system lan wifi firewall                                     # root, full GBOS; add `bt` if wanted
+sudo host/install-host.sh system firewall                                              # root, GNOME Integration (optional)
 ```
+
+The installer runs these for you (its Host services step).
 
 The Phone Hub part copies itself to `~/.local/share/gbos/phonehub`, builds a Python environment with the pinned
 `frida` (`requirements.txt`), downloads the pinned `frida-server` and refuses to use it unless its sha256 matches
@@ -40,7 +49,8 @@ Remove with `--remove`.
 
 ## Configuration
 
-Nothing needs configuring: the container address comes from `waydroid status`, the LAN interface from the default
+Nothing needs configuring: the container address comes from the DHCP lease Waydroid's `dnsmasq` hands out (asking
+`waydroid status` every few seconds used up its root service's file descriptors), the LAN interface from the default
 route, the allowed input peers from the running container. To override, copy `config/gbos.env.example` to
 `~/.config/gbos/gbos.env` (the installer writes it with everything commented out).
 
@@ -104,7 +114,7 @@ This is built for a home or office LAN, not for a hostile one.
 
 ## Status
 
-Checked: all scripts parse; units pass `systemd-analyze verify`; the staged install renders correctly; `status`,
-the link daemon and the usage guards were run against a live container. **Not yet run from a clean machine:**
-the full `install-host.sh` (venv, pip, frida-server download, `systemctl enable`), because it replaces the services
-of a working setup.
+Run on the developer's laptop since the start. During v0.6.0-pre the full `install-host.sh` (`phonehub` and
+`integration`, venv, pip, frida-server download, `systemctl enable`) also ran through the installer on a second,
+freshly installed machine. Units pass `systemd-analyze verify`; `--stage` renders the files without touching the
+running services.

@@ -49,6 +49,19 @@ the Cross-device link, and prints the fix next to everything it flags. Exit stat
 | Android has no LAN address | the host `gb-lan` service is not running | `systemctl status gb-lan`; `sudo gb-lan.py --plan` shows what it would do |
 | No Wi-Fi at all | the host `gb-wifi-host` service or the `mac80211_hwsim` module is missing | `systemctl status gb-wifi-host`; `lsmod \| grep hwsim` |
 
+## Phone windows, notifications and calls
+
+These work the same with or without GBOS. Logs: `journalctl --user -u gb-link-daemon -u gb-phone-bridge -f`.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| "Maximum phone windows reached" | the phone runs at most four phone windows (Mirror, Phone Desktop and app windows), counted across all your PCs | close one, on any PC, then open the new one |
+| After a phone restart the menu shows the phone as unreachable and phone windows don't open | a restart stops the phone helper | unlock the phone once on the same Wi-Fi: GBOS Cast then asks the PC to start the helper again. Or press **Re-arm** in GBOS Cast (it needs Wireless debugging; Developer options → *Quick settings developer tiles* adds a Wireless debugging tile). Check that **USB debugging** is still on: turning it off stops the helper |
+| The PC cannot reach the phone at all: ping and every port time out, adb pairing fails with `protocol fault`, yet the phone still finds the PC (its discovery probes show in `journalctl --user -u gb-discover`) | seen once after a phone update, with the PC's Wi-Fi only half working (cause unknown) | turn the PC's Wi-Fi off and on; if that does not help, restart the PC |
+| A phone window closed by itself | the same app was opened on another PC (it moves there), or `gb-link-daemon` was restarted (that closes every phone window) | open it again |
+| No phone notifications on the PC | the **Notifications** switch in the top-bar menu is off, `gb-phone-bridge` is not running, or GBOS Cast lost its notification access | turn the switch on; `systemctl --user status gb-phone-bridge`; on the phone, Settings → Notifications → Device & app notifications → GBOS Cast on |
+| A call shows a plain notification without **Answer** and **Decline** | the phone has a GBOS Cast older than 1.25, or the calling app does not use Android's standard call notification | run Update with Wireless debugging on, so the phone gets the new GBOS Cast; otherwise answer on the phone |
+
 ## Phone Hub
 
 First stop: `~/.local/share/gbos/phonehub/appcast_up.sh status`. It shows the container, Android's boot state, frida,

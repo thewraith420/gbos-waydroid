@@ -14,10 +14,15 @@ GBOS running. The rest of this page is mostly about GBOS itself.
 │   system  = Googlebook system_a + system_ext_a + product_a │          │ services (Google)   │
 │   vendor  = Lineage 23.2 vendor image (patched copy)       │◄─ BLE ──►│                     │
 │   init/libs = Android 16 donor (WayDroid-ATV)              │◄─ LAN ──►│ GBOS Cast app       │
-│   + overlay (our scripts, apps, patched libs)              │  video   │  (screen → PC)      │
-│                                                            │          │  gesture agent      │
-│ host services: lan, virtual Wi-Fi, Bluetooth bridge,       │          └─────────────────────┘
-│   link keeper, App Cast supervisor + relays, audio         │
+│   + overlay (our scripts, apps, patched libs)              │  video   │  (screen → PC,      │
+│                                                            │          │  notifications)     │
+│ GBOS host services: lan, virtual Wi-Fi, Bluetooth          │          │ gesture agent       │
+│   bridge, link keeper, App Cast supervisor + relays        │          │                     │
+│                                                            │◄─ TLS ──►│ phone helper        │
+│ phone link (no GBOS needed): link daemon, phone            │  LAN     │  (shell user:       │
+│   windows, notifications, files, audio, discovery,         │          │  virtual displays,  │
+│   the GNOME extension's top-bar menu                       │          │  touch, files)      │
+│                                                            │          └─────────────────────┘
 └────────────────────────────────────────────────────────────┘
 ```
 
@@ -82,7 +87,37 @@ adds ours:
 
 SELinux is disabled in the container (the host runs AppArmor), and `adbd` is started as root on TCP 5555.
 
-## Phone Hub
+## The phone link (with or without GBOS)
+
+Everything here works the same in a full install and in a GNOME Integration install; nothing in it runs inside the
+container.
+
+* **The phone helper** (`gb-touch.jar`) runs on the phone as Android's `shell` user, started over Wireless debugging
+  during phone setup and by each re-arm. That user may create virtual displays, inject touch and keys and read the
+  phone's storage, which an ordinary app may not. It listens on TLS port 8140; only a paired PC can talk to it. adb to
+  the phone is used for setup and re-arm only; everything else goes over the TLS channels.
+* **Phone windows.** Opening a phone app asks the helper for an *Offstage* session: a virtual display of its own, so
+  the phone's own screen is left alone. The helper encodes it as H.264 and pushes it to the PC, where
+  `gb-offstage-viewer.py` shows it in a GTK 4 window (GStreamer decodes) and sends touch, keys and scrolling back
+  over the control channel. Mirror is the same viewer on the phone's own screen; Phone Desktop is a session with
+  Android's desktop windowing turned on. The phone allows four sessions at a time across all PCs, and the link
+  daemon checks before it opens a fifth.
+* **The link daemon** (`gb-link-daemon`, loopback and Waydroid bridge port 8092) is what the GNOME extension and the
+  GBOS widget talk to. It starts the viewers, polls the helper for battery, Bluetooth devices, media and Do Not Disturb,
+  serves the re-arm request from GBOS Cast (8091) when GBOS is off, and runs Continue On.
+* **GBOS Cast** (the app on the phone) listens to the phone's notifications and sends them to `gb-phone-bridge`
+  (8093), which shows them as GNOME notifications and sends replies, actions, dismissals and call controls back. The
+  same app pushes the phone's app list (8094). At boot it waits for Wi-Fi, finds the paired PC and asks it to re-arm,
+  which starts the helper again.
+* **Phone files** (`gb-phone-files`) is a WebDAV share on 127.0.0.1:8141 for GNOME Files, backed by the helper over
+  TLS.
+* **Several PCs.** The pairing lives on the phone. A second PC that sets the phone up joins it (adds its own
+  certificate) instead of replacing the first; notifications and media go to every paired PC, and the phone's sound
+  follows the PC that last opened a window.
+
+Ports and the trust model: [host/README.md](../host/README.md#ports).
+
+## Phone Hub inside GBOS
 
 Google's Cross-device services app (`com.google.ambient.streaming`) links GBOS to the phone over Bluetooth for discovery and
 upgrades to Wi-Fi on the LAN. It only wants to run on real hardware, so:

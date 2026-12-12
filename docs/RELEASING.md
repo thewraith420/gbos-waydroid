@@ -10,7 +10,8 @@ Nothing here uploads anything by itself.
    ```
    It re-runs the scrub, builds `input-bridge`, `vpd-stub`, `libgb-sf-waydroid.so`, `libgb-hwc-waydroid.so`,
    and the Vulkan shim with the pinned NDK (r27c, checked by
-   revision), copies in the tested shim if you pass one, writes `SHA256SUMS`, builds a deterministic source archive, and
+   revision), copies in the tested shim if you pass one, writes `SHA256SUMS`, builds a deterministic source archive
+   of the files git tracks (stage new files with `git add` first; untracked files are left out), and
    with `--write-lock` rewrites [`prebuilt.sha256`](../prebuilt.sha256).
 3. **Commit `prebuilt.sha256` with the release**, so a checkout names exactly the assets it expects.
 4. **Publish** with the commands the script prints (`git tag`, `gh release create ...`).

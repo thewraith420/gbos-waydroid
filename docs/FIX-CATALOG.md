@@ -6,7 +6,8 @@ the fix lives in this repository, and how far it has been checked.
 
 **Status words.** *Verified*: seen working on the developer's machine, including across a reboot unless noted.
 *Written, not verified*: the fix exists in the recipe but nobody has recorded it working. *Workaround*: it avoids the
-problem without removing the cause. Nothing here has been reproduced on a second machine. Android internals are
+problem without removing the cause. The sections *Found on a second machine* and *Found during v0.6.0-pre* say where their entries came
+from; the rest were found on the developer's machine. Android internals are
 quoted from the Android 17 Googlebook build `17.CL3B.260622.271.R1`; class and method names in Google's apps are
 obfuscated and change between versions.
 
@@ -34,6 +35,12 @@ obfuscated and change between versions.
 | Fresh install: Wi-Fi on but never connects; `gb-fakeap.log` repeats `hostapd started`; `adb` stays `unauthorized` | [27](#27-fresh-install-no-wi-fi-and-adb-unauthorized) |
 | Apps cannot play video/audio (empty codec list, `MediaCodecList generated and serialized (56 bytes)`); host journal flooded with `SELinux: Multiple same specifications` / face `virtualhal` lines | [28](#28-fresh-install-no-codecs-for-apps-and-a-flood-in-the-host-journal) |
 | Phone link never connects; the keeper logs `Gate forced 0 time(s)` every round (after the cross-device app updated) | [29](#29-phone-link-never-comes-up-after-the-cross-device-app-updated-itself) |
+| A video app makes GBOS close and restart to its boot animation; Waydroid's log: `Unsupported buffer format` | [30](#30-a-video-app-makes-gbos-restart-to-the-boot-animation) |
+| Touches land short of the finger, more so toward the right and bottom | [31](#31-touches-land-short-of-the-finger) |
+| "There's an internal problem with your device" at every boot | [32](#32-theres-an-internal-problem-with-your-device-at-every-boot) |
+| Play services shows "System update: Couldn't update" by itself | [33](#33-system-update-couldnt-update) |
+| Fresh install: the phone link stays at "Waiting for connections"; logcat: `Main Tidepool status toggle not enabled` | [34](#34-fresh-install-the-phone-link-waits-for-connections-forever) |
+| GBOS will not stop or restart; `waydroid.log`: "Too many open files" | [35](#35-too-many-open-files-in-waydroids-container-service) |
 
 ---
 
@@ -391,6 +398,75 @@ Cast feeder's three obfuscated classes were renamed too (`kjq`, `kkp`, `xil` bec
 1. `host/phonehub/injector/resolve_cds_names.py` parses `classes*.dex` directly from the container's `base.apk`, extracts exact Dalvik `const-string` references and JVM method signatures, and caches the resolved symbols per `versionCode` in `~/.cache/gbos/cds-names-<versionCode>.json`. `appcast_session.py` injects the resolved table as `globalThis.GB_CDS_NAMES` (with built-in `1.0.1392` `versionCode=100144420` defaults: `gate=nbh`, `stall=[mbl,mec]`, `conn=mdd`, `unit=xlo`, `jys=lmn`, `codecs=lkv` [`e`/`f`/`g`], `display=lox`, `connect=net`, `link=nev`). `gb-hub-link.sh` and `hub_try.sh` also resolve `GATE` automatically via `resolve_cds_names.py` on legacy images where `jdb` fallback is active.
 2. Method hooks remain pinned to argument types with `.overload(...)` so any signature shift fails safely with a warning rather than corrupting moving GC roots.
 *Where:* `host/phonehub/injector/resolve_cds_names.py`, `host/phonehub/injector/appcast_session.py`, `host/phonehub/injector/appcast_loopback.js`, `host/phonehub/injector/feed_live.js`, `host/phonehub/gb-hub-link.sh`, `host/phonehub/hub_try.sh`, `docs/TROUBLESHOOTING.md`. *Status:* verified on `1.0.1387` and automated on `1.0.1392` (`100144420`).
+
+## Found during v0.6.0-pre
+
+Entry 30 was found on the developer's machine; 31 to 35 came from fresh installs on a second one, an HP Chromebook x360
+(Intel N305, Ubuntu 26.04). The developer's machine had hand-made fixes for some of them that never made it into the
+recipe.
+
+### 30. A video app makes GBOS restart to the boot animation
+*Symptom:* starting a video in one particular app closes GBOS's window and Android starts again from the boot animation.
+Waydroid's log shows the compositor dropping the connection: `Unsupported buffer format 926497081`.
+*Cause:* the app's video frames use Android's flexible `YCbCr_420_888` format. The display shim (`libgb-hwc-waydroid.so`)
+passed the compositor minigbm's placeholder code for it (`'9997'`) instead of a real format. Mutter treats an unknown
+format as a fatal protocol error and disconnects Waydroid; Waydroid's hwcomposer thread aborts and Android restarts.
+*Fix:* the shim reads the real format from the gralloc buffer handle, sends YV12 as I420 with the U and V planes
+swapped (Mutter 48 takes NV12, P010, YUYV and YUV420, not YVU420 or NV21), and skips any frame whose format is still
+unknown or unsupported instead of sending it. `bake-apps.sh` also removes stale copies of the vendor libraries from
+Waydroid's writable layer (it had been looking under the wrong paths, so an old shim kept shadowing every newer bake),
+and Update re-bakes when a release brings new binaries.
+*Where:* `native/hwc-waydroid-shim.c`, `recipe/bake-apps.sh`, `installer/gbos_update.py`. *Status:* verified: the app no
+longer restarts GBOS. Whether its video then plays is a separate question.
+
+### 31. Touches land short of the finger
+*Symptom:* a touch or click lands up and to the left of where it should, more so toward the right and bottom edge.
+*Cause:* the input bridge's pointer and touch range was fixed at 1920x1080 unless `persist.gbos.display` was set by hand.
+On a 1920x1080 screen at 125 % scaling with a side dock, Android's display is 1836x1040.
+*Fix:* Waydroid's hwcomposer publishes the display size as `waydroid.display_width` / `waydroid.display_height` on every
+change (resize, fullscreen, dock, rotation). The bridge reads them about twice a second and rebuilds its pointer and
+touch devices with the new range when they change. Precedence: the live size, then `persist.gbos.display`, then
+1920x1080.
+*Where:* `native/input-bridge.c`, `installer/gbos-doctor.py`. *Status:* written; `gbos-doctor.py` reports whether the
+bridge follows the display.
+
+### 32. "There's an internal problem with your device" at every boot
+*Symptom:* a dialog, "There's an internal problem with your device. Contact your manufacturer", after every boot.
+*Cause:* Android's VINTF check requires `kernel-sepolicy-version` 30 or later; the container's kernel reports 0 because
+SELinux is off. `recipe/fix-vintf-dialog.sh` fixed it through the overlay, but only when run by hand.
+*Fix:* the image build lowers the requirement to 0 in `compatibility_matrix.device.xml` (in place, keeping the file's
+extended attributes, with the XML checked afterwards).
+*Where:* `recipe/build-system-img.sh`. *Status:* the overlay version verified on the developer's machine; the image
+build change written.
+
+### 33. "System update: Couldn't update"
+*Symptom:* Play services opens "System update: Couldn't update" by itself.
+*Cause:* its Android system updater runs although there is no `update_engine` in the container, so it can only fail;
+`ota_disable_automatic_update=1` does not stop it.
+*Fix:* `gb-userfixes.sh` (step 8) disables Play services' `.update.*` components (`SystemUpdate*`, `OtaSuggestion*`,
+`PopupDialog`, `UpdateFromSdCard`) for users 0 and 10. Each `pm disable` restarts Play services, so only components that
+are not already disabled are touched. Cross-device services do not use them.
+*Where:* `host/phonehub/gb-userfixes.sh`. *Status:* written, not verified on a second fresh install.
+
+### 34. Fresh install: the phone link waits for connections forever
+*Symptom:* the phone works with another PC, but GBOS's link stays at "Waiting for connections"; logcat shows
+`Main Tidepool status toggle not enabled`.
+*Cause:* GBOS's own *Cross-device services* switch starts off on a fresh install, so Play services has no presence
+credentials and the phone never learns about the new device.
+*Fix:* turn it on in GBOS (Settings → Google → Devices & sharing → Cross-device services), then Reconnect. The install
+guide says so and `gb-userfixes.sh` warns when logcat shows the message.
+*Where:* `docs/INSTALL.md`, `host/phonehub/gb-userfixes.sh`. *Status:* workaround (the switch is not turned on for you).
+
+### 35. "Too many open files" in Waydroid's container service
+*Symptom:* GBOS will not stop or restart; `/var/lib/waydroid/waydroid.log` says "Too many open files" or "Couldn't get
+LXC status", and `waydroid status` says STOPPED while Android still runs.
+*Cause:* Waydroid's root container service leaks file descriptors on every `waydroid status` while a session runs
+(measured on Waydroid 1.6: about 500 calls fill its 1024). The PC's services asked it for the container's address, the
+link keeper every 5 s while Android was booting or on the login screen: an hour of setup and sign-in was enough.
+*Fix:* the services read the address from the DHCP lease Waydroid's `dnsmasq` hands the container (newest expiry wins);
+`waydroid status` remains only as a fallback without a lease file, cached for two minutes. Recovery for an affected
+service: [TROUBLESHOOTING](TROUBLESHOOTING.md#sound-memory-shutdown).
+*Where:* `host/phonehub/lib/gbos_env.py`, `host/phonehub/lib/gbos-env.sh`. *Status:* verified on the developer's machine.
 
 ---
 
