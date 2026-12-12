@@ -33,14 +33,20 @@ def label(pkg):
     return pkg.rsplit(".", 1)[-1]
 
 
+full_max = 4
+
+
 def open_app(host):
+    global full_max
     with socket.create_connection((host, 8092), timeout=5) as s:
         s.sendall(f"OPEN_APP {pkg}\n".encode())
         reply = s.makefile().readline().strip()
     print(reply)
     try:
-        return json.loads(reply).get("error") if reply else "no reply"
-    except ValueError:
+        rep = json.loads(reply) if reply else {"error": "no reply"}
+        full_max = rep.get("max", full_max)
+        return rep.get("error")
+    except (ValueError, AttributeError):
         return None
 
 
@@ -64,6 +70,9 @@ for host in ("127.0.0.1", gbos_env.BRIDGE_IP):
         elif err == "helper_outdated":
             notify("Could not open it on this PC", "The phone helper is out of date: press Re-arm in GBOS Cast, then "
                                                    "click again.")
+        elif err == "offstage_full":
+            notify("Maximum phone windows reached", "Your phone can show %s windows at once. Close one of them to open "
+                                                    "%s." % (full_max, label(pkg)))
         elif err:
             notify("Could not open the app", "The phone said: %s" % err)
         sys.exit(0 if not err else 1)

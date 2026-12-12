@@ -1,7 +1,9 @@
 package com.gbos.cast;
 
+import android.app.ActivityOptions;
 import android.app.Notification;
 import android.app.PendingIntent;
+import android.app.Person;
 import android.app.RemoteInput;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -33,7 +35,8 @@ import java.util.concurrent.TimeUnit;
  *
  * Holds one TLS connection per active PC on TCP 8093. After "GBPHONE1 <token>" / "OK" both sides exchange JSON
  * lines: the phone sends every posted / removed notification plus a snapshot after each connect, and any PC can send
- * "dismiss" (clears here and thus on the other PCs too), "reply", or "mediactl".
+ * "dismiss" (clears here and thus on the other PCs too), "reply", "mediactl", or "callctl" (answer / decline / hang up
+ * a call through its own notification's buttons).
  */
 final class PhoneBridge {
     private static final String TAG = "GBPhoneBridge";
@@ -124,12 +127,15 @@ final class PhoneBridge {
             CharSequence text = lastMessage(x);
             if (text == null) text = x.getCharSequence(Notification.EXTRA_BIG_TEXT);
             if (text == null) text = x.getCharSequence(Notification.EXTRA_TEXT);
-            return new JSONObject()
+            JSONObject o = new JSONObject()
                     .put("t", "notif").put("key", sbn.getKey()).put("pkg", pkg).put("app", label(pkg))
                     .put("title", clip(title)).put("text", clip(text))
                     .put("reply", replyAction(n) != null)
                     .put("silent", isSilent(sbn))
                     .put("ongoing", (n.flags & Notification.FLAG_ONGOING_EVENT) != 0);
+            JSONObject call = callInfo(x);
+            if (call != null) o.put("call", call);
+            return o;
         } catch (Exception e) {
             Log.w(TAG, "notif " + sbn.getKey() + ": " + e);
             return null;
@@ -155,6 +161,32 @@ final class PhoneBridge {
         String b64Icon = iconBase64(pkg);
         for (PeerLink p : peers.values()) {
             enqueueNotifForPeer(p, sbn, payload, b64Icon);
+        }
+    }
+
+    /**
+     * A call notification (Notification.CallStyle: the phone app's, and VoIP apps' that use it): what kind of call and
+     * which of its buttons exist, so a PC can offer them. Null for anything else.
+     */
+    private static JSONObject callInfo(Bundle x) throws Exception {
+        int type = x.getInt(Notification.EXTRA_CALL_TYPE, 0);
+        if (type == 0) return null;
+        String kind = type == Notification.CallStyle.CALL_TYPE_INCOMING ? "incoming"
+                : type == Notification.CallStyle.CALL_TYPE_ONGOING ? "ongoing"
+                : type == Notification.CallStyle.CALL_TYPE_SCREENING ? "screening" : "other";
+        Person who = x.getParcelable(Notification.EXTRA_CALL_PERSON, Person.class);
+        return new JSONObject().put("type", kind)
+                .put("caller", who != null && who.getName() != null ? clip(who.getName()) : "")
+                .put("answer", callIntent(x, Notification.EXTRA_ANSWER_INTENT) != null)
+                .put("decline", callIntent(x, Notification.EXTRA_DECLINE_INTENT) != null)
+                .put("hangup", callIntent(x, Notification.EXTRA_HANG_UP_INTENT) != null);
+    }
+
+    private static PendingIntent callIntent(Bundle x, String extra) {
+        try {
+            return x.getParcelable(extra, PendingIntent.class);
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -219,6 +251,45 @@ final class PhoneBridge {
             reply(key, m.optString("text"));
         } else if ("mediactl".equals(t)) {
             media.control(m.optString("cmd"));
+        } else if ("callctl".equals(t) && !key.isEmpty()) {
+            callControl(key, m.optString("action"));
+        }
+    }
+
+    /**
+     * Press a call notification's own Answer / Decline / Hang up button, exactly as the shade would. A ringing call
+     * offers Decline, a live one Hang up; either stands in for the other.
+     */
+    private void callControl(String key, String action) {
+        try {
+            StatusBarNotification[] found = listener.getActiveNotifications(new String[]{key});
+            if (found == null || found.length == 0) {
+                Log.i(TAG, "callctl: notification gone " + key);
+                return;
+            }
+            Bundle x = found[0].getNotification().extras;
+            PendingIntent pi = null;
+            if ("answer".equals(action)) {
+                pi = callIntent(x, Notification.EXTRA_ANSWER_INTENT);
+            } else if ("decline".equals(action) || "hangup".equals(action)) {
+                boolean decline = "decline".equals(action);
+                pi = callIntent(x, decline ? Notification.EXTRA_DECLINE_INTENT : Notification.EXTRA_HANG_UP_INTENT);
+                if (pi == null)
+                    pi = callIntent(x, decline ? Notification.EXTRA_HANG_UP_INTENT : Notification.EXTRA_DECLINE_INTENT);
+            }
+            if (pi == null) {
+                Log.i(TAG, "callctl: no " + action + " button on " + key);
+                return;
+            }
+            // the phone app may answer by bringing up its in-call screen: let that start from here
+            Bundle opts = ActivityOptions.makeBasic().setPendingIntentBackgroundActivityStartMode(
+                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED).toBundle();
+            pi.send(listener, 0, null, null, null, null, opts);
+            Log.i(TAG, "callctl " + action + " sent to " + found[0].getPackageName());
+        } catch (PendingIntent.CanceledException e) {
+            Log.w(TAG, "callctl: button cancelled " + key);
+        } catch (Exception e) {
+            Log.w(TAG, "callctl " + key + ": " + e);
         }
     }
 

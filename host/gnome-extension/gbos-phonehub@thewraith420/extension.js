@@ -1811,6 +1811,31 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         dialog.open();
     }
 
+    /*
+     * The link daemon answered offstage_full: the phone already streams as many windows as it can (every PC's count),
+     * and one more would open blank. `what` names what was being opened.
+     */
+    _showWindowsFull(info, what) {
+        this.menu.close();
+        const max = Number(info.max) || 4;
+        const elsewhere = Math.min(Number(info.elsewhere) || 0, max);
+        this._subLabel.text = 'Maximum phone windows reached';
+        let description = `Your phone can show ${max} windows at once. Close one of them to open ${what}.`;
+        if (elsewhere === max)
+            description += ' They are all open on another computer.';
+        else if (elsewhere > 0)
+            description += ` ${elsewhere} of them ${elsewhere === 1 ? 'is' : 'are'} open on another computer.`;
+        const dialog = new ModalDialog.ModalDialog({styleClass: 'prompt-dialog'});
+        dialog.contentLayout.add_child(new Dialog.MessageDialogContent({
+            title: 'Maximum phone windows reached',
+            description,
+        }));
+        dialog.setButtons([
+            {label: 'OK', action: () => dialog.close(), key: Clutter.KEY_Escape, default: true},
+        ]);
+        dialog.open();
+    }
+
     _ring(how) {
         this._sendDaemonCommand(`RING ${how}`, reply => {
             if (this._destroyed)
@@ -1907,6 +1932,10 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                     this._subLabel.text = 'Start Full GBOS Desktop to use Mirror / Desktop';
                     return;
                 }
+                if (parsed.error === 'offstage_full') {
+                    this._showWindowsFull(parsed, 'the phone desktop');
+                    return;
+                }
                 if (parsed.error) {
                     this._subLabel.text = `Failed to open phone desktop: ${parsed.error}`;
                     return;
@@ -1936,6 +1965,10 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                 const parsed = JSON.parse(reply);
                 if (parsed.error === 'gbos_stopped') {
                     this._subLabel.text = 'Start Full GBOS Desktop to use Mirror / Desktop';
+                    return;
+                }
+                if (parsed.error === 'offstage_full') {
+                    this._showWindowsFull(parsed, 'the phone mirror');
                     return;
                 }
                 if (parsed.error) {
@@ -1968,6 +2001,10 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                 const parsed = JSON.parse(reply);
                 if (parsed.error === 'phone_locked') {
                     this._unlockInPocket(() => this._openPhoneAppNow(app));
+                    return;
+                }
+                if (parsed.error === 'offstage_full') {
+                    this._showWindowsFull(parsed, app.label);
                     return;
                 }
                 if (parsed.error) {

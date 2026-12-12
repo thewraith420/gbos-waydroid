@@ -38,6 +38,7 @@ Gst.init(None)
 
 DEFAULT_TOKEN = "gbos-cast-v1"
 OFFSTAGE_DIR = gbos_env.run_path("offstage")
+OFFSTAGE_MAX = 4            # = OffstageStream.MAX_SESSIONS in the phone helper (the phone's limit: every PC's windows count)
 # Apps whose windows get two-finger scrolls as a finger swipe instead of a mouse wheel; more can be listed, one package
 # per line, in TOUCH_SCROLL_APPS_FILE. Chrome: pages turned an up/down wheel into carousel movement even with no
 # sideways travel (FOUND 2026-12-03), which a finger, as on the phone itself, does not.
@@ -1348,7 +1349,28 @@ class OffstageViewerApp(Adw.Application):
             cmd += f" {target_pkg}"
             if self.mode == "app" and re.fullmatch(r"[0-9a-fA-F]{2,2048}", self.notif_key_hex):
                 cmd += f" {self.notif_key_hex}"
-        self.ctl_conn.send(cmd, expect_reply=True)
+        rep = self.ctl_conn.send(cmd, expect_reply=True)
+        full = phone_windows_full(rep, self.sid)
+        if full:
+            print(f"[gb-offstage-viewer] session {self.sid} refused: the phone already streams {full} windows",
+                  flush=True)
+            GLib.idle_add(self._show_windows_full, full)
+
+    def _show_windows_full(self, limit):
+        """The phone turned this window away (it streams at most `limit`, every PC's windows counted): say so instead of
+        staying blank, then close. The link daemon checks first, so this is for a window that lost a race."""
+        if self.closing:
+            return False
+        self.taken_over = True          # it never had a session: nothing to stop on the phone, no Home for a mirror
+        dlg = Adw.AlertDialog(heading="Maximum phone windows reached",
+                              body=f"Your phone can show {limit} windows at once. Close one of them, then open "
+                                   f"{app_label(self.pkg, self.mode)} again.")
+        dlg.add_response("ok", "OK")
+        dlg.set_default_response("ok")
+        dlg.set_close_response("ok")
+        dlg.connect("response", lambda *_a: self._close_taken_over())
+        dlg.present(self.win)
+        return False
 
     def _start_video_server(self):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1546,6 +1568,22 @@ class OffstageViewerApp(Adw.Application):
         self.offstage_conn.close()
         self.mirror_conn.close()
         self.ctl_conn.close()
+
+
+def phone_windows_full(reply, sid):
+    """The phone helper's answer to "offstage2 start" lists its sessions ("offstage count=N sid:mode:..."); if it is at
+    its limit and `sid` is not among them, the start was refused: return the limit (else None). A session missing for
+    any other reason (count below the limit) is not called full."""
+    parts = reply.split() if isinstance(reply, str) else []
+    if len(parts) < 2 or parts[0] != "offstage" or not parts[1].startswith("count="):
+        return None
+    try:
+        count = int(parts[1].split("=", 1)[1])
+    except ValueError:
+        return None
+    if count < OFFSTAGE_MAX or sid in [x.split(":", 1)[0] for x in parts[2:] if ":" in x]:
+        return None
+    return count
 
 
 def send_ctrl(cmd, sid="default"):

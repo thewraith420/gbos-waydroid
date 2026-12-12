@@ -359,6 +359,37 @@ def _native_offstage_status(pkg):
     return "ok", ""
 
 
+# = OffstageStream.MAX_SESSIONS in the phone helper. The limit is the phone's: every PC's phone windows count toward it.
+OFFSTAGE_MAX = 4
+
+
+def _offstage_full(pkg):
+    """None if a phone window for `pkg` can open; otherwise the reply that says why not.
+
+    The phone helper keeps at most OFFSTAGE_MAX sessions and silently ignores one more, so a fifth window used to open
+    and stay blank (FOUND 2026-12-11). A window that is already open (same session) is only raised, so it always fits.
+    """
+    sid = _offstage_sid(pkg)
+    st = _helper_cast("offstage2 status")       # an unknown offstage2 action answers with the session list
+    parts = st.split() if st else []
+    if len(parts) < 2 or parts[0] != "offstage" or not parts[1].startswith("count="):
+        return None                             # can't tell: let it try (the window reports a refusal itself)
+    try:
+        count = int(parts[1].split("=", 1)[1])
+        limit = next((int(x.split("=", 1)[1]) for x in parts if x.startswith("max=")), OFFSTAGE_MAX)
+    except ValueError:
+        return None
+    sids = [x.split(":", 1)[0] for x in parts[2:] if ":" in x]
+    if count < limit or sid in sids:
+        return None
+    try:
+        here = {f[:-5] for f in os.listdir(gbos_env.run_path("offstage")) if f.endswith(".sock")}
+    except OSError:
+        here = set()
+    return {"error": "offstage_full", "open": count, "max": limit,
+            "elsewhere": sum(1 for x in sids if x not in here)}
+
+
 def _can_use_native_offstage(pkg):
     """True if `pkg` can open directly in the native libadwaita Offstage viewer (unlocked phone + v31+ helper)."""
     return _native_offstage_status(pkg)[0] == "ok"
@@ -477,7 +508,10 @@ def handle_client(conn, addr):
             )
             conn.sendall(b'{"status":"launched"}\n')
         elif verb.startswith("OPEN_PHONE_HOME"):
-            if _helper_supports("offstagemodes"):
+            full = _offstage_full("gbos.phone.mirror")
+            if full:
+                conn.sendall((json.dumps(full) + "\n").encode())
+            elif _helper_supports("offstagemodes"):
                 _open_offstage_mode("mirror", 384, 900)
                 conn.sendall(b'{"status":"opened"}\n')
             else:
@@ -499,7 +533,10 @@ def handle_client(conn, addr):
                 conn.sendall(b'{"status":"opened"}\n')
         elif verb.startswith("OPEN_PHONE_DESKTOP"):
             mode, err = _native_offstage_status("gbos.phone.desktop")
-            if mode == "ok" and _helper_supports("offstagemodes"):
+            full = _offstage_full("gbos.phone.desktop") if mode == "ok" else None
+            if full:
+                conn.sendall((json.dumps(full) + "\n").encode())
+            elif mode == "ok" and _helper_supports("offstagemodes"):
                 _open_offstage_mode("desktop", 1440, 900)
                 conn.sendall(b'{"status":"opened"}\n')
             elif mode == "locked":
@@ -525,9 +562,12 @@ def handle_client(conn, addr):
                 conn.sendall(b'{"error":"invalid_package"}\n')
             else:
                 mode, err = _native_offstage_status(arg)
+                full = _offstage_full(arg) if mode == "ok" else None
                 # Always its own window on this PC, never GBOS's cast window, whether GBOS runs or not. A locked phone
                 # answers phone_locked, and the extension asks for the PIN.
-                if mode == "ok":
+                if full:
+                    conn.sendall((json.dumps(full) + "\n").encode())
+                elif mode == "ok":
                     _open_offstage_popout(arg, return_home=False)
                     conn.sendall((json.dumps({"status": "opened", "pkg": arg}) + "\n").encode())
                 else:
@@ -535,6 +575,8 @@ def handle_client(conn, addr):
         elif verb == "OPEN_POPOUT":
             if not re.fullmatch(r"[A-Za-z0-9._]{1,256}", arg):
                 conn.sendall(b'{"error":"invalid_package"}\n')
+            elif full := _offstage_full(arg):
+                conn.sendall((json.dumps(full) + "\n").encode())
             else:
                 _open_offstage_popout(arg, return_home=False)
                 conn.sendall((json.dumps({"status": "opened", "pkg": arg}) + "\n").encode())
@@ -552,7 +594,10 @@ def handle_client(conn, addr):
             else:
                 # its own window on this PC, never GBOS's cast window (that is only for what is opened inside GBOS)
                 mode, err = _native_offstage_status(pkg)
-                if mode == "ok":
+                full = _offstage_full(pkg) if mode == "ok" else None
+                if full:
+                    conn.sendall((json.dumps(full) + "\n").encode())
+                elif mode == "ok":
                     _open_offstage_popout(pkg, return_home=False, notif_key=key)
                     conn.sendall((json.dumps({"status": "opened", "pkg": pkg}) + "\n").encode())
                 else:

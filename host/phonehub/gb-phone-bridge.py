@@ -6,10 +6,12 @@ The GBOS Cast app (NotifListener + PhoneBridge.java) dials this on TCP 8093 and 
   phone -> laptop                                   laptop -> phone
   {"t":"hello","v":1,"dev":"Pixel 7"}               {"t":"dismiss","key":K}     user closed it in GNOME
   {"t":"icon","pkg":P,"png":base64}                 {"t":"reply","key":K,"text":S}
-  {"t":"snapshot","keys":[K,...]}  (after connect)  {"t":"hb"}
-  {"t":"notif","key":K,"pkg":P,"app":L,"title":T,"text":B,"reply":bool,"silent":bool,"ongoing":bool}
-  {"t":"removed","key":K}
+  {"t":"snapshot","keys":[K,...]}  (after connect)  {"t":"callctl","key":K,"action":"answer|decline|hangup"}
+  {"t":"notif","key":K,"pkg":P,"app":L,"title":T,"text":B,"reply":bool,"silent":bool,"ongoing":bool,
+   "call":{"type":"incoming|ongoing|screening|other","caller":S,"answer":bool,"decline":bool,"hangup":bool}}
+  {"t":"removed","key":K}                           {"t":"hb"}
   {"t":"hb"}
+  ("call" is only there for a call notification, i.e. Android's CallStyle.)
 
 Handshake: the phone first sends "GBPHONE1 <token>\\n" (the token the other phone->laptop channels use) and gets "OK\\n".
 
@@ -19,6 +21,11 @@ Behaviour (chosen 2026-11-29):
     phone removal -> closed here;
   * clicking one opens it Offstage (link daemon OPEN_NOTIF); "Reply" asks for text and sends it to the app's reply action;
   * the phone's quiet levels are kept: a silent phone notification goes to the tray without a banner (low urgency).
+  * when this bridge starts (login, update), what the phone already had goes to the tray without banners: the phone
+    replays it all before its first snapshot, and a dozen old banners in a row is noise. A ringing call still shows.
+  * a call gets the phone's own call buttons (Answer / Decline, or Hang up) and the phone presses them; an incoming call
+    is critical, so its banner stays up (and shows through Do Not Disturb) until it is answered, declined or missed.
+    Closing a call banner here only hides it; the call itself is never touched by that.
 """
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "lib"))
@@ -52,6 +59,8 @@ PHONE_SILENT_S = 10          # no heartbeat for this long = phone gone (its noti
 NOTIF_BUS, NOTIF_PATH, NOTIF_IFACE = "org.freedesktop.Notifications", "/org/freedesktop/Notifications", \
     "org.freedesktop.Notifications"
 REASON_DISMISSED = 2         # NotificationClosed reason: closed by the user
+URGENCY_LOW, URGENCY_NORMAL, URGENCY_CRITICAL = 0, 1, 2
+CALL_ACTIONS = {"call-answer": "answer", "call-decline": "decline", "call-hangup": "hangup"}
 
 
 def log(msg):
@@ -103,6 +112,7 @@ class Bridge:
         # screen instead of the notification's own screen (MEASURED 2026-11-29 21:26: cancel 0.84 s ahead of the open).
         self.activated = set()
         self.notif_enabled = not os.path.exists(NOTIF_SYNC_OFF)
+        self.quiet_replay = True  # until the first snapshot: the phone's replay of what it already had (no banners)
         self.conn = None          # the phone's socket
         self.peer = None          # and its address
         self.media = gb_phone_media.PhoneMedia(
@@ -135,23 +145,50 @@ class Bridge:
                 return False
 
     # ---- GNOME notifications
-    def _notify(self, n, replaces_id):
+    @staticmethod
+    def _call_actions(call):
+        """The phone's own call buttons, in the phone's order. A call that is ringing shows Answer / Decline; once it
+        is up, Hang up. (Some apps give an incoming call only a hang-up intent for declining.)"""
+        acts = []
+        if call.get("answer"):
+            acts += ["call-answer", "Answer"]
+        if call.get("type") == "ongoing" or not call.get("answer"):
+            if call.get("hangup") or call.get("decline"):
+                acts += ["call-hangup", "Hang up"]
+        elif call.get("decline") or call.get("hangup"):
+            acts += ["call-decline", "Decline"]
+        return acts
+
+    def _notify(self, n, replaces_id, quiet=False):
         pkg = n.get("pkg", "")
         icon = os.path.join(ICON_DIR, pkg + ".png")
+        call = n.get("call")
+        # A call's "default" (clicking its body) does nothing: its content intent is the phone's in-call screen, and
+        # opening that Offstage would take it off the phone in the middle of a call.
         actions = ["default", "Open"]
-        if n.get("reply"):
+        if call:
+            actions += self._call_actions(call)
+        elif n.get("reply"):
             actions += ["reply", "Reply"]
+        urgency = URGENCY_LOW if n.get("silent") else URGENCY_NORMAL
+        if call and call.get("type") == "incoming" and not n.get("silent"):
+            urgency = URGENCY_CRITICAL     # stays on screen until answered / declined / missed, and through DND
+        elif quiet:
+            urgency = URGENCY_LOW
         # Resident: clicking keeps it in the panel (GNOME otherwise deletes a clicked notification, so one clicked while
         # GBOS was off was simply lost). The phone removes it once it is really opened, and remove() mirrors that.
-        hints = {"urgency": GLib.Variant("y", 0 if n.get("silent") else 1), "resident": GLib.Variant("b", True)}
+        hints = {"urgency": GLib.Variant("y", urgency), "resident": GLib.Variant("b", True)}
+        if call:
+            hints["category"] = GLib.Variant("s", "call.incoming" if call.get("type") == "incoming" else "call")
         if os.path.exists(icon):
             hints["image-path"] = GLib.Variant("s", "file://" + icon)
         if n.get("silent") or n.get("ongoing"):
             hints["suppress-sound"] = GLib.Variant("b", True)
+        title = n.get("title") or (call or {}).get("caller") or ""
         res = self.bus.call_sync(
             NOTIF_BUS, NOTIF_PATH, NOTIF_IFACE, "Notify",
             GLib.Variant("(susssasa{sv}i)", (n.get("app") or pkg, replaces_id, icon if os.path.exists(icon) else "",
-                                             n.get("title") or "", n.get("text") or "", actions, hints, -1)),
+                                             title, n.get("text") or "", actions, hints, -1)),
             GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 5000, None)
         return res.unpack()[0]
 
@@ -212,15 +249,19 @@ class Bridge:
             self.last_notifs[key] = n
         if not self.notif_enabled or not key or self.block.blocked(pkg):
             return
-        sig = (n.get("title"), n.get("text"), n.get("reply"), n.get("silent"))
+        call = n.get("call")
+        sig = (n.get("title"), n.get("text"), n.get("reply"), n.get("silent"),
+               json.dumps(call, sort_keys=True) if call else None)
         cur = self.by_key.get(key)
         if cur and cur["sig"] == sig:
             return                                   # unchanged (snapshot replay, ongoing refresh): no new banner
-        nid = self._notify(n, cur["id"] if cur else 0)
-        self.by_key[key] = {"id": nid, "sig": sig, "pkg": pkg}
+        ringing = bool(call) and call.get("type") == "incoming"
+        quiet = self.quiet_replay and not cur and not ringing
+        nid = self._notify(n, cur["id"] if cur else 0, quiet)
+        self.by_key[key] = {"id": nid, "sig": sig, "pkg": pkg, "call": bool(call)}
         self.by_id[nid] = key
         self._save_active_ids()
-        log(f"notif: {pkg} (id={nid})")
+        log(f"notif: {pkg} (id={nid}){' (replay, no banner)' if quiet else ''}")
 
     def remove(self, key):
         self.last_notifs.pop(key, None)
@@ -235,6 +276,7 @@ class Bridge:
     def reconcile(self, keys):
         """After a reconnect: anything we still show that the phone no longer has was cleared while we were apart."""
         keep = set(keys)
+        self.quiet_replay = False
         log(f"snapshot: {len(keys)} active")
         for k in [k for k in self.last_notifs if k not in keep]:
             self.last_notifs.pop(k, None)
@@ -246,9 +288,17 @@ class Bridge:
         key = self.by_id.get(nid)
         if key is None:
             return
-        pkg = self.by_key.get(key, {}).get("pkg", "")
+        cur = self.by_key.get(key, {})
+        pkg = cur.get("pkg", "")
         self.activated.add(nid)
-        if action == "default":
+        if action in CALL_ACTIONS:
+            ok = self.send({"t": "callctl", "key": key, "action": CALL_ACTIONS[action]})
+            log(f"call {CALL_ACTIONS[action]} {'sent' if ok else 'NOT sent (phone not connected)'}")
+            if not ok:
+                _notify_info("Phone not connected", "The call is still on your phone: answer or decline it there.")
+        elif action == "default" and cur.get("call"):
+            pass                       # the call's own screen stays on the phone (see _notify)
+        elif action == "default":
             threading.Thread(target=self._open_or_prompt, args=(pkg, key), daemon=True).start()
         elif action == "reply":
             threading.Thread(target=self._ask_reply, args=(key,), daemon=True).start()
@@ -276,6 +326,10 @@ class Bridge:
         elif err == "helper_outdated":
             _notify_info("Could not open it on this PC", "The phone helper is out of date: press Re-arm in GBOS Cast, "
                                                          "then click again.")
+        elif err == "offstage_full":
+            _notify_info("Maximum phone windows reached",
+                         f"Your phone can show {rep.get('max', 4)} windows at once. Close one of them, then click the "
+                         f"notification again.")
         else:
             _notify_info("Could not open it on this PC",
                          "The phone did not answer. Check that USB debugging is on, press Re-arm in GBOS Cast, then "
@@ -289,11 +343,13 @@ class Bridge:
         key = self.by_id.pop(nid, None)
         if key is None:
             return
-        self.by_key.pop(key, None)
+        cur = self.by_key.pop(key, None) or {}
         self._save_active_ids()
         if nid in self.activated:      # clicked, not cleared: the phone clears it itself once it's opened
             self.activated.discard(nid)
             return
+        if cur.get("call"):
+            return                     # hiding a call's banner is not declining or hanging up
         if reason == REASON_DISMISSED:
             self.send({"t": "dismiss", "key": key})   # cleared here -> cleared on the phone (and GBOS's mirror)
 
