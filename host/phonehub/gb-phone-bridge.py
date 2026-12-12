@@ -13,6 +13,7 @@ The GBOS Cast app (NotifListener + PhoneBridge.java) dials this on TCP 8093 and 
   {"t":"hb"}                                        {"t":"dwctl","op":"providers|list|add|remove|tap",...}
   {"t":"dwidget","id":N,"w":px,"h":px,"png":base64} (phone widgets for the desktop; see DeskWidgets.java)
   {"t":"dwproviders|dwlist|dwadded|dwremoved|dwerror",...}
+  {"t":"dwopen","pkg":P,"key":"dw|P|token"}        (a tapped widget opens its app in a phone window)
   ("call" is only there for a call notification, i.e. Android's CallStyle.)
 
 Handshake: the phone first sends "GBPHONE1 <token>\\n" (the token the other phone->laptop channels use) and gets "OK\\n".
@@ -39,6 +40,7 @@ import base64
 import ipaddress
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -307,16 +309,17 @@ class Bridge:
         elif action == "reply":
             threading.Thread(target=self._ask_reply, args=(key,), daemon=True).start()
 
-    def _open_or_prompt(self, pkg, key):
-        """A clicked phone notification: open it in its own window on this PC (Offstage on the phone), never in GBOS's
-        cast window, whether GBOS runs or not. GBOS's own cast is only for what is opened inside GBOS."""
+    def _open_or_prompt(self, pkg, key, what="notification"):
+        """A clicked phone notification (or a tapped desktop widget's app, what="widget"): open it in its own window on
+        this PC (Offstage on the phone), never in GBOS's cast window, whether GBOS runs or not. GBOS's own cast is only
+        for what is opened inside GBOS."""
         rep = open_notification(pkg, key)
         if rep.get("status") == "opened":
             return
         err = rep.get("error", "")
         if err == "phone_locked":
             # the same PIN prompt as the Phone Hub menu (the extension's dialog), then open it
-            asked = gbos_env.ask_pin("this notification")
+            asked = gbos_env.ask_pin(f"this {what}")
             if asked is False:
                 return                  # cancelled
             if asked:
@@ -326,14 +329,14 @@ class Bridge:
                 err = rep.get("error", "")
         if err == "phone_locked":
             _notify_info("Your phone is locked", "Unlock it (or open a phone app from the Phone Hub menu, which asks "
-                                                 "for your PIN), then click the notification again.")
+                                                 f"for your PIN), then click the {what} again.")
         elif err == "helper_outdated":
             _notify_info("Could not open it on this PC", "The phone helper is out of date: press Re-arm in GBOS Cast, "
                                                          "then click again.")
         elif err == "offstage_full":
             _notify_info("Maximum phone windows reached",
                          f"Your phone can show {rep.get('max', 4)} windows at once. Close one of them, then click the "
-                         f"notification again.")
+                         f"{what} again.")
         else:
             _notify_info("Could not open it on this PC",
                          "The phone did not answer. Check that USB debugging is on, press Re-arm in GBOS Cast, then "
@@ -428,6 +431,8 @@ class Bridge:
                     self._save_widget(m)
                 elif t in ("dwproviders", "dwlist", "dwadded", "dwremoved", "dwerror"):
                     self._widget_event(m)
+                elif t == "dwopen":
+                    self._widget_open(m)
                 elif t == "hello":
                     log(f"phone says hello: {m.get('dev', '?')} v{m.get('v')}")
                     if m.get("dev"):
@@ -511,6 +516,16 @@ class Bridge:
         with open(tmp, "w") as f:
             json.dump(st, f)
         os.replace(tmp, path)
+
+    def _widget_open(self, m):
+        """A widget tapped on this desktop wants to open its app (the phone holds the launch under the key's token)."""
+        pkg, key = str(m.get("pkg", "")), str(m.get("key", ""))
+        if not re.fullmatch(r"[A-Za-z0-9._]{1,256}", pkg):
+            return
+        if not re.fullmatch(rf"dw\|{re.escape(pkg)}\|[0-9a-f]{{32}}", key):
+            return
+        log(f"phone widget opens {pkg}")
+        threading.Thread(target=self._open_or_prompt, args=(pkg, key, "widget"), daemon=True).start()
 
     def control(self, conn):
         """One local client: JSON lines, only {"t":"dwctl",...} is passed on to the phone. Answers {"ok":bool}."""

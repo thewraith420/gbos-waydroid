@@ -21,6 +21,8 @@ import java.nio.charset.StandardCharsets;
  * sent by the foreground activity with the BAL opt-in below is allowed. The activity is translucent
  * and finishes immediately. If the notification is gone (dismissed on the phone, or no listener
  * access), it falls back to launching the notification's app.
+ *
+ * It also opens the app of a widget tapped on a PC's desktop: keyhex then holds "dw|pkg|token" (see DeskWidgets).
  */
 public class OpenNotifActivity extends Activity {
     private static final String TAG = "GBNotif";
@@ -51,12 +53,15 @@ public class OpenNotifActivity extends Activity {
 
     private void open(String key) {
         if (key == null) return;
-        // key = "user|pkg|id|tag|uid"
+        // key = "user|pkg|id|tag|uid", or "dw|pkg|token" for a tapped desktop widget's app (DeskWidgets)
         String[] parts = key.split("\\|", 5);
         String pkg = parts.length > 1 ? parts[1] : null;
 
         NotifListener l = NotifListener.instance;
-        if (l == null) {
+        if ("dw".equals(parts[0])) {
+            if (parts.length > 2 && DeskWidgets.launchPending(parts[2], this)) return;
+            Log.i(TAG, "widget launch no longer held — launching " + pkg);
+        } else if (l == null) {
             Log.w(TAG, "no notification listener (grant Notification access to GBOS Cast) — launching " + pkg);
         } else {
             StatusBarNotification sbn = null;

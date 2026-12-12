@@ -1,5 +1,8 @@
 package com.gbos.cast;
 
+import android.app.Activity;
+import android.app.ActivityOptions;
+import android.app.PendingIntent;
 import android.app.Presentation;
 import android.appwidget.AppWidgetHost;
 import android.appwidget.AppWidgetHostView;
@@ -7,6 +10,9 @@ import android.appwidget.AppWidgetManager;
 import android.appwidget.AppWidgetProviderInfo;
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.ContextWrapper;
+import android.content.Intent;
+import android.content.IntentSender;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Color;
@@ -20,10 +26,12 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.Parcel;
 import android.os.SystemClock;
 import android.util.Base64;
 import android.util.Log;
 import android.util.SizeF;
+import android.view.Display;
 import android.view.MotionEvent;
 import android.view.Window;
 import android.widget.FrameLayout;
@@ -33,6 +41,7 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -51,6 +60,11 @@ import java.util.function.Consumer;
  * ("package/class"), "remove" with "id", "tap" with "id" and "x"/"y" as fractions of the widget, and "list"
  * (answered with "dwlist" and every widget's latest picture).
  *
+ * A tap that would open an app: Android refuses activities on our private display, so the launch is held under a
+ * one-time token and the PC that tapped gets {"t":"dwopen","pkg":...,"key":"dw|pkg|token"}. It opens a phone window
+ * for that app the way it opens a clicked notification, and OpenNotifActivity, started inside that window, fires the
+ * held launch there (launchPending).
+ *
  * The display only exists while at least one widget is placed. Phone Desktop's widgets are a separate host (0x6b05).
  */
 final class DeskWidgets {
@@ -60,6 +74,24 @@ final class DeskWidgets {
     private static final int W = 1440, H = 2600;
     private static final int GAP = 32;
     private static final long MIN_INTERVAL_MS = 1000;
+    private static final long TAP_REPLY_MS = 1500;      // a tap's click runs within this; its app opens on that PC
+    private static final long PENDING_MS = 60_000;      // a held launch waits this long for its phone window
+
+    /** Launches held for a phone window, by token. Shared with OpenNotifActivity (same process). */
+    private static final Map<String, Launch> PENDING = new HashMap<>();
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    private static final class Launch {
+        final PendingIntent pi;
+        final Intent fillIn;
+        final long at;
+
+        Launch(PendingIntent pi, Intent fillIn, long at) {
+            this.pi = pi;
+            this.fillIn = fillIn;
+            this.at = at;
+        }
+    }
 
     private final Context ctx;
     private final Consumer<JSONObject> out;
@@ -76,6 +108,9 @@ final class DeskWidgets {
     private Handler img;
     private Presentation pres;
     private FrameLayout root;
+    /** Main thread: the PC whose tap is being delivered, until tapReplyUntil. */
+    private Consumer<JSONObject> tapReply;
+    private long tapReplyUntil;
 
     /** Read on the image thread: where each widget sits on the display. Replaced whole on layout changes. */
     private volatile Map<Integer, int[]> rects = Collections.emptyMap();
@@ -130,7 +165,8 @@ final class DeskWidgets {
         main.post(this::teardown);
     }
 
-    void handle(JSONObject m) {
+    /** One "dwctl" from a PC; `reply` reaches only that PC. */
+    void handle(JSONObject m, Consumer<JSONObject> reply) {
         String op = m.optString("op");
         main.post(() -> {
             try {
@@ -141,7 +177,7 @@ final class DeskWidgets {
                 } else if ("remove".equals(op)) {
                     remove(m.optInt("id", -1));
                 } else if ("tap".equals(op)) {
-                    tap(m.optInt("id", -1), m.optDouble("x", -1), m.optDouble("y", -1));
+                    tap(m.optInt("id", -1), m.optDouble("x", -1), m.optDouble("y", -1), reply);
                 } else if ("list".equals(op)) {
                     sendList();
                 }
@@ -221,11 +257,13 @@ final class DeskWidgets {
     }
 
     /** A finger tap at a fraction of the widget, delivered to the widget's own views like a touch on a home screen. */
-    private void tap(int id, double fx, double fy) {
+    private void tap(int id, double fx, double fy, Consumer<JSONObject> reply) {
         Slot s = slots.get(id);
         if (s == null || fx < 0 || fx > 1 || fy < 0 || fy > 1) return;
         float x = (float) (fx * s.w), y = (float) (fy * s.h);
         long t = SystemClock.uptimeMillis();
+        tapReply = reply;
+        tapReplyUntil = t + TAP_REPLY_MS;
         MotionEvent down = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0);
         s.view.dispatchTouchEvent(down);
         down.recycle();
@@ -259,7 +297,7 @@ final class DeskWidgets {
         int wdp = info.targetCellWidth > 0 ? info.targetCellWidth * 96 : Math.max(px2dp(info.minWidth), 180);
         int hdp = info.targetCellHeight > 0 ? info.targetCellHeight * 100 : Math.max(px2dp(info.minHeight), 110);
         int w = Math.min(dp(wdp), W), h = Math.min(dp(hdp), H / 2);
-        AppWidgetHostView v = host.createView(root.getContext(), id, info);
+        AppWidgetHostView v = host.createView(new LaunchCatcher(root.getContext()), id, info);
         try {
             v.updateAppWidgetSize(new Bundle(), Collections.singletonList(new SizeF(px2dp(w), px2dp(h))));
         } catch (Exception e) {
@@ -333,6 +371,97 @@ final class DeskWidgets {
         root = null;
         if (!slots.isEmpty()) slots.clear();
         rects = Collections.emptyMap();
+    }
+
+    // ---- taps that open an app
+
+    /**
+     * The widgets' context. A widget click sends its PendingIntent with the clicked view's context, which passes it on
+     * to this one: an activity goes to a phone window on the PC that tapped (see openOnPc); anything else (a broadcast
+     * or service: refresh, toggles, list paging) is sent as usual.
+     */
+    private final class LaunchCatcher extends ContextWrapper {
+        LaunchCatcher(Context base) {
+            super(base);
+        }
+
+        @Override
+        public void startIntentSender(IntentSender sender, Intent fillIn, int flagsMask, int flagsValues,
+                int extraFlags) throws IntentSender.SendIntentException {
+            startIntentSender(sender, fillIn, flagsMask, flagsValues, extraFlags, null);
+        }
+
+        @Override
+        public void startIntentSender(IntentSender sender, Intent fillIn, int flagsMask, int flagsValues,
+                int extraFlags, Bundle options) throws IntentSender.SendIntentException {
+            PendingIntent pi = asPendingIntent(sender);
+            if (pi != null && pi.isActivity() && openOnPc(pi, fillIn)) return;
+            super.startIntentSender(sender, fillIn, flagsMask, flagsValues, extraFlags, options);
+        }
+    }
+
+    /** The same sender as a PendingIntent (both travel as the one binder), to ask what it starts. */
+    private static PendingIntent asPendingIntent(IntentSender sender) {
+        if (sender == null) return null;
+        Parcel p = Parcel.obtain();
+        try {
+            sender.writeToParcel(p, 0);
+            p.setDataPosition(0);
+            return PendingIntent.readPendingIntentOrNullFromParcel(p);
+        } catch (Exception e) {
+            return null;
+        } finally {
+            p.recycle();
+        }
+    }
+
+    /** Main thread, inside a tap's click: hold the launch and ask the PC that tapped to open a phone window for it. */
+    private boolean openOnPc(PendingIntent pi, Intent fillIn) {
+        Consumer<JSONObject> reply = tapReply;
+        if (reply == null || SystemClock.uptimeMillis() > tapReplyUntil) return false;
+        tapReply = null;                                // one tap opens one window
+        String pkg = pi.getCreatorPackage();
+        if (pkg == null || !pkg.matches("[A-Za-z0-9._]{1,256}")) return false;
+        byte[] b = new byte[16];
+        RANDOM.nextBytes(b);
+        StringBuilder token = new StringBuilder();
+        for (byte x : b) token.append(String.format("%02x", x));
+        long now = SystemClock.uptimeMillis();
+        synchronized (PENDING) {
+            PENDING.values().removeIf(l -> now - l.at > PENDING_MS);
+            PENDING.put(token.toString(), new Launch(pi, fillIn == null ? null : new Intent(fillIn), now));
+        }
+        try {
+            reply.accept(new JSONObject().put("t", "dwopen").put("pkg", pkg).put("key", "dw|" + pkg + "|" + token));
+        } catch (Exception e) {
+            return false;
+        }
+        Log.i(TAG, "tap opens " + pkg + " in a phone window");
+        return true;
+    }
+
+    /**
+     * Fire a held launch from `from` (OpenNotifActivity, resumed in the phone window the PC opened for it), so the app
+     * opens in that window. False if the token is unknown or too old.
+     */
+    static boolean launchPending(String token, Activity from) {
+        Launch l;
+        synchronized (PENDING) {
+            l = PENDING.remove(token);
+        }
+        if (l == null || SystemClock.uptimeMillis() - l.at > PENDING_MS) return false;
+        ActivityOptions o = ActivityOptions.makeBasic();
+        o.setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
+        Display d = from.getDisplay();
+        if (d != null && d.getDisplayId() != Display.DEFAULT_DISPLAY) o.setLaunchDisplayId(d.getDisplayId());
+        try {
+            l.pi.send(from, 0, l.fillIn, null, null, null, o.toBundle());
+            Log.i(TAG, "opened a widget's app on display " + (d != null ? d.getDisplayId() : -1));
+            return true;
+        } catch (PendingIntent.CanceledException e) {
+            Log.w(TAG, "widget launch: " + e);
+            return false;
+        }
     }
 
     // ---- pictures (image thread)

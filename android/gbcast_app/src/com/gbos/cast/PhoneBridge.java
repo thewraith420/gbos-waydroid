@@ -247,7 +247,7 @@ final class PhoneBridge {
         return null;
     }
 
-    private void handle(JSONObject m) {
+    private void handle(JSONObject m, PeerLink from) {
         String t = m.optString("t"), key = m.optString("key");
         if ("dismiss".equals(t) && !key.isEmpty()) {
             try {
@@ -262,7 +262,7 @@ final class PhoneBridge {
         } else if ("callctl".equals(t) && !key.isEmpty()) {
             callControl(key, m.optString("action"));
         } else if ("dwctl".equals(t)) {
-            desk.handle(m);
+            desk.handle(m, o -> from.offer(o.toString()));
         }
     }
 
@@ -428,7 +428,7 @@ final class PhoneBridge {
                     if (host.equals(CaptureService.host(listener))) {
                         AppSync.pushIfStale(listener);
                     }
-                    Thread reader = new Thread(() -> readLoop(in, s), "gb-phone-bridge-in-" + host);
+                    Thread reader = new Thread(() -> readLoop(in, s, this), "gb-phone-bridge-in-" + host);
                     reader.setDaemon(true);
                     reader.start();
                     long lastBeat = 0;
@@ -462,12 +462,12 @@ final class PhoneBridge {
         }
     }
 
-    private void readLoop(BufferedReader in, Socket s) {
+    private void readLoop(BufferedReader in, Socket s, PeerLink from) {
         try {
             String line;
             while ((line = in.readLine()) != null) {
                 try {
-                    handle(new JSONObject(line));
+                    handle(new JSONObject(line), from);
                 } catch (Exception ignored) {
                 }
             }
