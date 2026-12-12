@@ -68,8 +68,8 @@ x360 with Ubuntu 26.04). Expect to read the docs and do some troubleshooting. Ba
 - An incoming call shows a banner with **Answer** and **Decline** that stays on screen until you choose, also in Do Not
   Disturb; once you're talking it offers **Hang up**. The phone presses its own buttons, so the voice stays on the
   phone or your earbuds.
-- Only apps that use Android's standard call notification get the buttons. Answering a real call from the banner
-  works; Decline and Hang up have been tried with simulated calls only so far.
+- Only apps that use Android's standard call notification get the buttons. Answer, Decline and Hang up were tested
+  with real phone calls, with every paired PC's banner following the call.
 
 ### Notifications
 
@@ -138,8 +138,7 @@ first: that release encrypted the phone link, and the phone has to be paired aga
 
 ## Known limits
 
-- Decline and Hang up are tested with simulated calls only (Answer also with a real call), and the call's sound stays
-  on the phone: talking through the PC is not there yet.
+- The call's sound stays on the phone: talking through the PC is not there yet.
 - The clean installs on the second machine were done during this release, before its last changes; those ran only on
   the developer's install. The graphical installer has had few runs outside the developer's machine.
 - Starting the phone helper by itself after a phone restart is new and lightly tested.

@@ -214,8 +214,8 @@ switch on features Google has not rolled out to this device. Details:
 * **The graphical installer** has had few runs outside the developer's machine. If a step fails, its Output pane shows
   the command to run in a terminal.
 * **Two PCs, one phone** (a Pixel 7). Reports from other hardware are very welcome.
-* **Calls are new.** Answering a real call from the banner works; Decline and Hang up were tested with simulated calls
-  only so far. Only apps that use Android's standard call notification get the buttons. The call's sound stays on the phone: talking
+* **Calls are new.** Answer, Decline and Hang up work with real phone calls, but only apps that use Android's standard
+  call notification get the buttons. The call's sound stays on the phone: talking
   through the PC is not there yet.
 * **Four phone windows at a time**, counted across all your PCs: the phone helper streams no more than that.
 * **After a phone restart**, GBOS Cast now starts the phone helper again by itself once the phone is unlocked and back
