@@ -62,10 +62,12 @@ GBOS is two things that work together:
   delete, over an encrypted connection.
 * **Phone widgets on the desktop.** Choose any of your phone's home-screen widgets with **Add widget** in the top-bar
   menu and it sits on the GNOME desktop, above the desktop icons and below your windows, updating when it changes on
-  the phone. Click it as you would on the phone, scroll its lists with the mouse wheel or touchpad, drag it anywhere,
-  and right-click for **Larger**, **Smaller** or **Remove from desktop**. A click that opens an app opens it in a phone
-  window, and a widget that asks for settings when you add it shows them in one. Widgets don't count toward the four
-  phone windows. Not in a release yet: it is on `main` after v0.6.0-pre.
+  the phone. Click it as you would on the phone, scroll its lists with the mouse wheel or touchpad, and drag it
+  anywhere. Resize it by dragging its corner handle or with **Wider**, **Narrower**, **Taller** and **Shorter** in the
+  right-click menu: like on the phone's home screen, a bigger widget can show more. **Zoom in** and **Zoom out** only
+  make the picture bigger or smaller. A click that opens an app opens it in a phone window, and a widget that asks for
+  settings when you add it shows them in one. Each PC has its own widgets. Widgets don't count toward the four phone
+  windows. Not in a release yet: it is on `main` after v0.6.0-pre.
 
 * **Media, battery and focus.** What's playing on the phone shows in the desktop's media controls. A **battery panel**
   lists the phone and every Bluetooth device connected to it that reports a battery (a watch, earbuds with left, right

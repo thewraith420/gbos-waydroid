@@ -44,23 +44,37 @@ import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * Phone widgets for the PC's own desktop. The widgets live in a window on a private virtual display that only this
  * app can see (so they are attached, tick and load their lists like on a home screen, while the phone's screen is left
- * alone). Whenever that display changes, each widget's area is cut out and sent to every paired PC as a PNG:
+ * alone). Whenever that display changes, each widget's area is cut out and sent as a PNG to the PC it belongs to:
  * {"t":"dwidget","id":N,"w":px,"h":px,"png":base64}, at most one per widget per second.
+ *
+ * Each widget belongs to the paired PC that added it (by its certificate fingerprint), like a widget on one home
+ * screen: only that PC gets its pictures and its list entry, and only that PC may tap, scroll, resize or remove it.
+ * Another PC adds its own copy, with its own size. Widgets without a PC (placed by GBOS Cast 1.33 and older, or whose
+ * PC was unpaired) show on every PC until one sends a "dwctl": they become that PC's, and the others get a fresh
+ * "dwlist" without them. A PC also gets its "dwlist" each time it connects, so it drops pictures that are not its own.
  *
  * The PCs send {"t":"dwctl","op":...}: "providers" (answered with "dwproviders"), "add" with "provider"
  * ("package/class"), "remove" with "id", "tap" with "id" and "x"/"y" as fractions of the widget, "scroll" with "id",
- * "x"/"y" and "dy" in mouse-wheel notches (positive: further down the list), and "list" (answered with "dwlist" and
- * every widget's latest picture). For a few seconds after a tap or scroll, pictures are sent up to four times a second.
+ * "x"/"y" and "dy" in mouse-wheel notches (positive: further down the list), "resize" with "id" and "cw"/"ch", the new
+ * size in home-screen cells, and "list" (answered with "dwlist" and the latest picture of each of that PC's widgets).
+ * For a few seconds after a tap, scroll or resize, pictures are sent up to four times a second.
+ *
+ * Resizing works like on a home screen: the widget is told its new size and lays itself out again, so a bigger one can
+ * show more (not just the same thing larger). The size is kept within what the widget allows; afterwards the PC gets a
+ * fresh "dwlist", whose entries carry each widget's "cw"/"ch" and its limits "mincw"/"maxcw"/"minch"/"maxch".
  *
  * A tap that would open an app: Android refuses activities on our private display, so the launch is held under a
  * one-time token and the PC that tapped gets {"t":"dwopen","pkg":...,"key":"dw|pkg|token"}. It opens a phone window
@@ -78,7 +92,11 @@ final class DeskWidgets {
     private static final String TAG = "GBDeskWidgets";
     private static final int HOST_ID = 0x6b06;
     private static final String PREFS = "desk_widgets", KEY = "widgets_v1";
-    private static final int W = 1440, H = 2600;
+    private static final int W = 1440;                      // the display's width; its height grows with the widgets
+    private static final int MIN_H = 1600, MAX_H = 4096, H_STEP = 512;
+    private static final int CELL_W_DP = 96, CELL_H_DP = 100;   // one home-screen cell
+    private static final int MAX_ROWS = 8;
+    private static final String NO_ROOM = "no room left on the phone's widget page: make a widget smaller or remove one";
     private static final int GAP = 32;
     private static final long MIN_INTERVAL_MS = 1000;
     private static final long FAST_INTERVAL_MS = 250;   // just after a tap or scroll, so the PC sees the result soon
@@ -98,16 +116,17 @@ final class DeskWidgets {
         final DeskWidgets owner;
         final int id;
         final AppWidgetProviderInfo info;
-        final String provider, pkg;
+        final String provider, pkg, pc;
         final Consumer<JSONObject> reply;
 
-        Setup(DeskWidgets owner, int id, AppWidgetProviderInfo info, String provider, String pkg,
+        Setup(DeskWidgets owner, int id, AppWidgetProviderInfo info, String provider, String pkg, String pc,
                 Consumer<JSONObject> reply) {
             this.owner = owner;
             this.id = id;
             this.info = info;
             this.provider = provider;
             this.pkg = pkg;
+            this.pc = pc;
             this.reply = reply;
         }
     }
@@ -125,7 +144,12 @@ final class DeskWidgets {
     }
 
     private final Context ctx;
-    private final Consumer<JSONObject> out;
+    /** (PC fingerprint, message): to that paired PC only ("": to every connected PC). */
+    private final BiConsumer<String, JSONObject> toPc;
+    /** The fingerprints of the PCs connected now. */
+    private final Supplier<Collection<String>> connectedPcs;
+    /** Main thread: the PC whose request is being handled, for errors. */
+    private Consumer<JSONObject> current;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AppWidgetHost host;
     private final AppWidgetManager awm;
@@ -139,6 +163,8 @@ final class DeskWidgets {
     private Handler img;
     private Presentation pres;
     private FrameLayout root;
+    /** The display's height while it exists (main thread). */
+    private int dispH;
     /** Main thread: the PC whose tap is being delivered, until tapReplyUntil. */
     private Consumer<JSONObject> tapReply;
     private long tapReplyUntil;
@@ -147,6 +173,8 @@ final class DeskWidgets {
     private volatile long fastUntil;
     /** Read on the image thread: where each widget sits on the display. Replaced whole on layout changes. */
     private volatile Map<Integer, int[]> rects = Collections.emptyMap();
+    /** Read on the image thread: each widget's PC. Replaced whole when that changes. */
+    private volatile Map<Integer, String> owners = Collections.emptyMap();
     /** Image thread only. */
     private final Map<Integer, Bitmap> lastSent = new HashMap<>();
     private final Map<Integer, Long> lastSentAt = new HashMap<>();
@@ -154,22 +182,26 @@ final class DeskWidgets {
     /** The newest PNG per widget, for "list" and new PCs. */
     private final Map<Integer, JSONObject> latest = Collections.synchronizedMap(new HashMap<>());
 
+    /** A placed widget (main thread). */
     private static final class Slot {
         final int id;
-        final AppWidgetHostView view;
-        final int w, h;
+        final AppWidgetProviderInfo info;
+        String pc;              // the PC it belongs to (certificate fingerprint; "" = none yet)
+        AppWidgetHostView view;
+        int cw, ch;             // its size in home-screen cells
+        int w, h;               // and in pixels on our display
 
-        Slot(int id, AppWidgetHostView view, int w, int h) {
+        Slot(int id, AppWidgetProviderInfo info, String pc) {
             this.id = id;
-            this.view = view;
-            this.w = w;
-            this.h = h;
+            this.info = info;
+            this.pc = pc;
         }
     }
 
-    DeskWidgets(Context ctx, Consumer<JSONObject> out) {
+    DeskWidgets(Context ctx, BiConsumer<String, JSONObject> toPc, Supplier<Collection<String>> connectedPcs) {
         this.ctx = ctx;
-        this.out = out;
+        this.toPc = toPc;
+        this.connectedPcs = connectedPcs;
         this.host = new AppWidgetHost(ctx.getApplicationContext(), HOST_ID);
         this.awm = AppWidgetManager.getInstance(ctx);
         this.dpi = ctx.getResources().getDisplayMetrics().densityDpi;
@@ -177,9 +209,9 @@ final class DeskWidgets {
 
     void start() {
         main.post(() -> {
-            List<int[]> saved = loadSaved();
+            List<JSONObject> saved = loadSaved();
             List<Integer> keep = new ArrayList<>();
-            for (int[] s : saved) keep.add(s[0]);
+            for (JSONObject s : saved) keep.add(s.optInt("id"));
             synchronized (SETUPS) {
                 for (Setup st : SETUPS.values()) keep.add(st.id);     // its settings screen may still be open
             }
@@ -189,11 +221,17 @@ final class DeskWidgets {
             } catch (Exception e) {
                 Log.w(TAG, "cleanup: " + e);
             }
-            for (int[] s : saved) {
-                AppWidgetProviderInfo info = awm.getAppWidgetInfo(s[0]);
-                if (info == null) continue;
-                place(s[0], info);
+            List<Slot> found = new ArrayList<>();
+            for (JSONObject s : saved) {
+                int id = s.optInt("id");
+                AppWidgetProviderInfo info = awm.getAppWidgetInfo(id);
+                if (info != null) found.add(sized(new Slot(id, info, s.optString("pc")), s.optInt("cw"), s.optInt("ch")));
             }
+            java.util.Set<String> paired = pairedPcs();
+            for (Slot s : found) if (!paired.contains(s.pc)) s.pc = "";     // its PC was unpaired
+            if (found.isEmpty() || !ensureDisplay(displayHeightFor(arrange(found, null)))) return;
+            for (Slot s : found) attach(s);
+            relayout();
         });
     }
 
@@ -201,41 +239,107 @@ final class DeskWidgets {
         main.post(this::teardown);
     }
 
-    /** One "dwctl" from a PC; `reply` reaches only that PC. */
-    void handle(JSONObject m, Consumer<JSONObject> reply) {
+    /** One "dwctl" from the paired PC `pc` (certificate fingerprint); `reply` reaches only that PC. */
+    void handle(JSONObject m, String pc, Consumer<JSONObject> reply) {
         String op = m.optString("op");
         main.post(() -> {
+            current = reply;
             try {
+                adoptOrphans(pc);
+                int id = m.optInt("id", -1);
                 if ("providers".equals(op)) {
-                    sendProviders();
+                    sendProviders(reply);
                 } else if ("add".equals(op)) {
-                    add(m.optString("provider"), reply);
-                } else if ("remove".equals(op)) {
-                    remove(m.optInt("id", -1));
-                } else if ("tap".equals(op)) {
-                    tap(m.optInt("id", -1), m.optDouble("x", -1), m.optDouble("y", -1), reply);
-                } else if ("scroll".equals(op)) {
-                    scroll(m.optInt("id", -1), m.optDouble("x", -1), m.optDouble("y", -1), m.optDouble("dy", 0));
+                    add(m.optString("provider"), pc, reply);
                 } else if ("list".equals(op)) {
-                    sendList();
+                    sendList(pc, true);
+                } else if (!ownedBy(id, pc)) {
+                    Log.w(TAG, "dwctl " + op + ": widget " + id + " is not that PC's");
+                } else if ("remove".equals(op)) {
+                    remove(id, reply);
+                } else if ("tap".equals(op)) {
+                    tap(id, m.optDouble("x", -1), m.optDouble("y", -1), reply);
+                } else if ("scroll".equals(op)) {
+                    scroll(id, m.optDouble("x", -1), m.optDouble("y", -1), m.optDouble("dy", 0));
+                } else if ("resize".equals(op)) {
+                    resize(id, m.optInt("cw", 0), m.optInt("ch", 0));
                 }
             } catch (Exception e) {
                 Log.w(TAG, "dwctl " + op + ": " + e);
                 error(op, String.valueOf(e.getMessage()));
+            } finally {
+                current = null;
             }
         });
     }
 
-    /** Every widget's newest picture, for a PC that just connected. */
-    List<JSONObject> latestPictures() {
-        synchronized (latest) {
-            return new ArrayList<>(latest.values());
+    private boolean ownedBy(int id, String pc) {
+        Slot s = slots.get(id);
+        return s != null && s.pc.equals(pc);
+    }
+
+    private java.util.Set<String> pairedPcs() {
+        return Link.pins(ctx.getSharedPreferences(Link.PREFS, Context.MODE_PRIVATE));
+    }
+
+    /** Widgets with no PC, or whose PC is no longer paired, become `pc`'s; the other PCs are told they are gone. */
+    private void adoptOrphans(String pc) throws Exception {
+        java.util.Set<String> paired = pairedPcs();
+        boolean changed = false;
+        for (Slot s : slots.values()) {
+            if (s.pc.isEmpty() || !paired.contains(s.pc)) {
+                s.pc = pc;
+                changed = true;
+            }
         }
+        if (!changed) return;
+        noteOwners();
+        save();
+        Log.i(TAG, "widgets without a PC now belong to the PC that asked");
+        for (String other : new java.util.HashSet<>(connectedPcs.get())) {
+            if (!other.isEmpty() && !other.equals(pc)) sendList(other, false);
+        }
+    }
+
+    /** A PC just connected: its widget list, so it drops pictures it should not show (its pictures follow). */
+    void connected(String pc) {
+        if (pc.isEmpty()) return;
+        main.post(() -> {
+            try {
+                sendList(pc, false);
+            } catch (Exception e) {
+                Log.w(TAG, "list for a new PC: " + e);
+            }
+        });
+    }
+
+    /** Its own widgets, and those of no PC yet. */
+    private static boolean shownOn(String owner, String pc) {
+        return owner == null || owner.isEmpty() || owner.equals(pc);
+    }
+
+    /** Main thread: publish each widget's PC for the image thread. */
+    private void noteOwners() {
+        Map<Integer, String> o = new HashMap<>();
+        for (Slot s : slots.values()) o.put(s.id, s.pc);
+        owners = o;
+    }
+
+    /** The newest picture of each of `pc`'s widgets, for that PC just connected. */
+    List<JSONObject> latestPictures(String pc) {
+        Map<Integer, String> o = owners;
+        List<JSONObject> r = new ArrayList<>();
+        synchronized (latest) {
+            for (Map.Entry<Integer, JSONObject> e : latest.entrySet()) {
+                if (o.containsKey(e.getKey()) && shownOn(o.get(e.getKey()), pc)) r.add(e.getValue());
+            }
+        }
+        return r;
     }
 
     // ---- commands (main thread)
 
-    private void sendProviders() throws Exception {
+    private void sendProviders(Consumer<JSONObject> reply) throws Exception {
         JSONArray list = new JSONArray();
         for (AppWidgetProviderInfo info : awm.getInstalledProviders()) {
             boolean optional = (info.widgetFeatures & AppWidgetProviderInfo.WIDGET_FEATURE_CONFIGURATION_OPTIONAL) != 0;
@@ -246,10 +350,10 @@ final class DeskWidgets {
                     .put("minw", px2dp(info.minWidth)).put("minh", px2dp(info.minHeight))
                     .put("setup", info.configure != null && !optional));
         }
-        out.accept(new JSONObject().put("t", "dwproviders").put("list", list));
+        reply.accept(new JSONObject().put("t", "dwproviders").put("list", list));
     }
 
-    private void add(String provider, Consumer<JSONObject> reply) throws Exception {
+    private void add(String provider, String pc, Consumer<JSONObject> reply) throws Exception {
         ComponentName cn = ComponentName.unflattenFromString(provider);
         AppWidgetProviderInfo info = null;
         if (cn != null) {
@@ -274,21 +378,24 @@ final class DeskWidgets {
             return;
         }
         if (needsSetup) {
-            beginSetup(id, info, provider, reply);
+            beginSetup(id, info, provider, pc, reply);
             return;
         }
-        place(id, info);
+        if (!place(id, info, pc)) {
+            host.deleteAppWidgetId(id);
+            return;
+        }
         save();
-        out.accept(new JSONObject().put("t", "dwadded").put("id", id).put("provider", provider));
+        reply.accept(new JSONObject().put("t", "dwadded").put("id", id).put("provider", provider));
         Log.i(TAG, "added " + provider + " as " + id);
     }
 
     /** Main thread: ask the PC that added it to open a phone window for the widget's settings screen. */
-    private void beginSetup(int id, AppWidgetProviderInfo info, String provider, Consumer<JSONObject> reply)
-            throws Exception {
+    private void beginSetup(int id, AppWidgetProviderInfo info, String provider, String pc,
+            Consumer<JSONObject> reply) throws Exception {
         String pkg = info.configure.getPackageName();
         String token = newToken();
-        Setup st = new Setup(this, id, info, provider, pkg, reply);
+        Setup st = new Setup(this, id, info, provider, pkg, pc, reply);
         synchronized (SETUPS) {
             SETUPS.put(token, st);
         }
@@ -331,19 +438,22 @@ final class DeskWidgets {
 
     /** Main thread. */
     private void finishSetup(Setup st, boolean ok) {
+        current = st.reply;
         try {
-            if (ok) {
-                place(st.id, st.info);
+            boolean placed = ok && place(st.id, st.info, st.pc);
+            if (placed) {
                 save();
-                out.accept(new JSONObject().put("t", "dwadded").put("id", st.id).put("provider", st.provider));
+                st.reply.accept(new JSONObject().put("t", "dwadded").put("id", st.id).put("provider", st.provider));
                 Log.i(TAG, "added " + st.provider + " as " + st.id + " after its settings");
             } else {
                 host.deleteAppWidgetId(st.id);
-                Log.i(TAG, "widget " + st.id + " dropped: its settings were not finished");
+                if (!ok) Log.i(TAG, "widget " + st.id + " dropped: its settings were not finished");
             }
-            st.reply.accept(new JSONObject().put("t", "dwsetup").put("pkg", st.pkg).put("ok", ok));
+            st.reply.accept(new JSONObject().put("t", "dwsetup").put("pkg", st.pkg).put("ok", placed));
         } catch (Exception e) {
             Log.w(TAG, "setup " + st.id + ": " + e);
+        } finally {
+            current = null;
         }
     }
 
@@ -355,7 +465,7 @@ final class DeskWidgets {
         return t.toString();
     }
 
-    private void remove(int id) throws Exception {
+    private void remove(int id, Consumer<JSONObject> reply) throws Exception {
         Slot s = slots.remove(id);
         if (s == null) return;
         if (root != null) root.removeView(s.view);
@@ -363,7 +473,7 @@ final class DeskWidgets {
         latest.remove(id);
         save();
         relayout();
-        out.accept(new JSONObject().put("t", "dwremoved").put("id", id));
+        reply.accept(new JSONObject().put("t", "dwremoved").put("id", id));
         if (slots.isEmpty()) teardown();
     }
 
@@ -406,64 +516,214 @@ final class DeskWidgets {
         e.recycle();
     }
 
-    private void sendList() throws Exception {
-        JSONArray ids = new JSONArray();
-        for (Slot s : slots.values()) ids.put(new JSONObject().put("id", s.id).put("w", s.w).put("h", s.h));
-        out.accept(new JSONObject().put("t", "dwlist").put("widgets", ids));
-        for (JSONObject pic : latestPictures()) out.accept(pic);
+    /** A new size in cells: the widget lays itself out again for it, like when resized on a home screen. */
+    private void resize(int id, int cw, int ch) throws Exception {
+        Slot s = slots.get(id);
+        if (s == null) return;
+        int[] lim = limits(s.info, s.cw, s.ch);
+        cw = Math.max(lim[0], Math.min(lim[1], cw));
+        ch = Math.max(lim[2], Math.min(lim[3], ch));
+        if (cw != s.cw || ch != s.ch) {
+            int ocw = s.cw, och = s.ch;
+            sized(s, cw, ch);
+            if (arrange(slots.values(), null) > MAX_H) {
+                sized(s, ocw, och);
+                error("resize", NO_ROOM);
+                sendList(s.pc, false);      // so the PC drops the size it assumed
+                return;
+            }
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) s.view.getLayoutParams();
+            lp.width = s.w;
+            lp.height = s.h;
+            s.view.setLayoutParams(lp);
+            tellSize(s);
+            fastUntil = SystemClock.uptimeMillis() + FAST_FOR_MS;
+            relayout();
+            save();
+            Log.i(TAG, "widget " + id + " resized to " + s.cw + "x" + s.ch + " cells");
+        }
+        sendList(s.pc, false);
     }
 
+    /** `pc`'s widgets (and their latest pictures), to that PC. */
+    private void sendList(String pc, boolean pictures) throws Exception {
+        JSONArray ids = new JSONArray();
+        for (Slot s : slots.values()) {
+            if (!shownOn(s.pc, pc)) continue;
+            int[] lim = limits(s.info, s.cw, s.ch);
+            ids.put(new JSONObject().put("id", s.id).put("w", s.w).put("h", s.h).put("cw", s.cw).put("ch", s.ch)
+                    .put("mincw", lim[0]).put("maxcw", lim[1]).put("minch", lim[2]).put("maxch", lim[3]));
+        }
+        toPc.accept(pc, new JSONObject().put("t", "dwlist").put("widgets", ids));
+        if (pictures) for (JSONObject pic : latestPictures(pc)) toPc.accept(pc, pic);
+    }
+
+    /** To the PC whose request is being handled (only logged when there is none). */
     private void error(String op, String why) {
-        try {
-            out.accept(new JSONObject().put("t", "dwerror").put("op", op).put("why", why));
-        } catch (Exception ignored) {
+        Consumer<JSONObject> to = current;
+        if (to != null) {
+            try {
+                to.accept(new JSONObject().put("t", "dwerror").put("op", op).put("why", why));
+            } catch (Exception ignored) {
+            }
         }
         Log.w(TAG, op + ": " + why);
     }
 
     // ---- hosting (main thread)
 
-    private void place(int id, AppWidgetProviderInfo info) {
-        if (!ensureDisplay()) return;
-        int wdp = info.targetCellWidth > 0 ? info.targetCellWidth * 96 : Math.max(px2dp(info.minWidth), 180);
-        int hdp = info.targetCellHeight > 0 ? info.targetCellHeight * 100 : Math.max(px2dp(info.minHeight), 110);
-        int w = Math.min(dp(wdp), W), h = Math.min(dp(hdp), H / 2);
-        AppWidgetHostView v = host.createView(new LaunchCatcher(root.getContext()), id, info);
+    /** A new widget at its default size (false: not placed; the PC has been told why). */
+    private boolean place(int id, AppWidgetProviderInfo info, String pc) {
+        Slot s = sized(new Slot(id, info, pc), 0, 0);
+        List<Slot> all = new ArrayList<>(slots.values());
+        all.add(s);
+        int need = arrange(all, null);
+        if (need > MAX_H) {
+            error("add", NO_ROOM);
+            return false;
+        }
+        if (!ensureDisplay(displayHeightFor(need))) return false;
+        attach(s);
+        relayout();
+        return true;
+    }
+
+    /** Puts the widget's view on our display (the caller then runs relayout). */
+    private void attach(Slot s) {
+        s.view = host.createView(new LaunchCatcher(root.getContext()), s.id, s.info);
+        tellSize(s);
+        slots.put(s.id, s);
+        root.addView(s.view, new FrameLayout.LayoutParams(s.w, s.h));
+    }
+
+    /** Tells the widget the size it has, so it picks the layout for it. */
+    private void tellSize(Slot s) {
         try {
-            v.updateAppWidgetSize(new Bundle(), Collections.singletonList(new SizeF(px2dp(w), px2dp(h))));
+            s.view.updateAppWidgetSize(new Bundle(),
+                    Collections.singletonList(new SizeF(px2dp(s.w), px2dp(s.h))));
         } catch (Exception e) {
             Log.w(TAG, "size: " + e);
         }
-        slots.put(id, new Slot(id, v, w, h));
-        root.addView(v, new FrameLayout.LayoutParams(w, h));
-        relayout();
     }
 
-    /** One column, top to bottom, with a gap between widgets so a cut never takes in a neighbour. */
+    /** Sets the slot to cw x ch cells (0: the widget's own default), kept within what the widget allows. */
+    private Slot sized(Slot s, int cw, int ch) {
+        AppWidgetProviderInfo info = s.info;
+        if (cw <= 0) {
+            cw = info.targetCellWidth > 0 ? info.targetCellWidth
+                    : cellsFor(Math.max(px2dp(info.minWidth), 180), CELL_W_DP);
+        }
+        if (ch <= 0) {
+            ch = info.targetCellHeight > 0 ? info.targetCellHeight
+                    : cellsFor(Math.max(px2dp(info.minHeight), 110), CELL_H_DP);
+        }
+        cw = Math.max(1, Math.min(maxCellsWide(), cw));
+        ch = Math.max(1, Math.min(MAX_ROWS, ch));
+        s.cw = cw;
+        s.ch = ch;
+        int wdp = cw * CELL_W_DP, hdp = ch * CELL_H_DP;
+        // the last cell may hold only part of one: no more than the widget's own maximum
+        if ((info.resizeMode & AppWidgetProviderInfo.RESIZE_HORIZONTAL) != 0 && info.maxResizeWidth > 0) {
+            wdp = Math.min(wdp, Math.max(px2dp(info.maxResizeWidth), (cw - 1) * CELL_W_DP + 1));
+        }
+        if ((info.resizeMode & AppWidgetProviderInfo.RESIZE_VERTICAL) != 0 && info.maxResizeHeight > 0) {
+            hdp = Math.min(hdp, Math.max(px2dp(info.maxResizeHeight), (ch - 1) * CELL_H_DP + 1));
+        }
+        s.w = Math.min(dp(wdp), W);
+        s.h = dp(hdp);
+        return s;
+    }
+
+    /**
+     * {mincw, maxcw, minch, maxch}: how far the widget lets itself be resized, in cells, from its resize mode and
+     * minimum and maximum resize sizes. The current size (cw x ch) always stays within them.
+     */
+    private int[] limits(AppWidgetProviderInfo info, int cw, int ch) {
+        boolean rx = (info.resizeMode & AppWidgetProviderInfo.RESIZE_HORIZONTAL) != 0;
+        boolean ry = (info.resizeMode & AppWidgetProviderInfo.RESIZE_VERTICAL) != 0;
+        int minw = cw, maxw = cw, minh = ch, maxh = ch;
+        if (rx) {
+            minw = cellsFor(px2dp(info.minResizeWidth > 0 ? info.minResizeWidth : info.minWidth), CELL_W_DP);
+            maxw = maxCellsWide();
+            if (info.maxResizeWidth > 0) maxw = Math.min(maxw, cellsFor(px2dp(info.maxResizeWidth), CELL_W_DP));
+        }
+        if (ry) {
+            minh = cellsFor(px2dp(info.minResizeHeight > 0 ? info.minResizeHeight : info.minHeight), CELL_H_DP);
+            maxh = MAX_ROWS;
+            if (info.maxResizeHeight > 0) maxh = Math.min(maxh, cellsFor(px2dp(info.maxResizeHeight), CELL_H_DP));
+        }
+        return new int[]{Math.min(minw, cw), Math.max(maxw, cw), Math.min(minh, ch), Math.max(maxh, ch)};
+    }
+
+    /** The fewest cells that hold `sizeDp` (a few dp over still counts as fitting, like a launcher's rounding). */
+    private static int cellsFor(int sizeDp, int cellDp) {
+        return Math.max(1, (int) Math.ceil((sizeDp - 4) / (double) cellDp));
+    }
+
+    private int maxCellsWide() {
+        return Math.max(1, px2dp(W) / CELL_W_DP);
+    }
+
+    /** Rows, left to right, with a gap so a cut never takes in a neighbour. Returns the height they need. */
+    private static int arrange(Iterable<Slot> list, Map<Integer, int[]> into) {
+        int x = 0, y = 0, rowH = 0;
+        for (Slot s : list) {
+            if (x > 0 && x + s.w > W) {
+                x = 0;
+                y += rowH + GAP;
+                rowH = 0;
+            }
+            if (into != null) into.put(s.id, new int[]{x, y, s.w, s.h});
+            x += s.w + GAP;
+            rowH = Math.max(rowH, s.h);
+        }
+        return y + rowH;
+    }
+
+    private static int displayHeightFor(int need) {
+        return Math.min(MAX_H, Math.max(MIN_H, (need + H_STEP - 1) / H_STEP * H_STEP));
+    }
+
+    /** Moves every widget to its place (see arrange); a display they have outgrown is made again, taller. */
     private void relayout() {
         Map<Integer, int[]> r = new LinkedHashMap<>();
-        int y = 0;
+        int need = arrange(slots.values(), r);
+        if (pres != null && need > dispH && dispH < MAX_H) {
+            rebuild(displayHeightFor(need));
+            return;
+        }
         for (Slot s : slots.values()) {
+            int[] rc = r.get(s.id);
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) s.view.getLayoutParams();
-            lp.leftMargin = 0;
-            lp.topMargin = y;
+            lp.leftMargin = rc[0];
+            lp.topMargin = rc[1];
             s.view.setLayoutParams(lp);
-            r.put(s.id, new int[]{0, y, s.w, s.h});
-            y += s.h + GAP;
         }
         rects = r;
+        noteOwners();
     }
 
-    private boolean ensureDisplay() {
+    /** A taller display: the widgets' views are made again on it (a presentation cannot follow a resized display). */
+    private void rebuild(int h) {
+        List<Slot> keep = new ArrayList<>(slots.values());
+        teardown();
+        if (!ensureDisplay(h)) return;
+        for (Slot s : keep) attach(s);
+        relayout();
+        Log.i(TAG, "display rebuilt taller for " + keep.size() + " widgets");
+    }
+
+    private boolean ensureDisplay(int h) {
         if (pres != null) return true;
         try {
+            dispH = h;
             imgThread = new HandlerThread("gb-deskwidgets-img");
             imgThread.start();
             img = new Handler(imgThread.getLooper());
-            reader = ImageReader.newInstance(W, H, PixelFormat.RGBA_8888, 2);
+            reader = ImageReader.newInstance(W, dispH, PixelFormat.RGBA_8888, 2);
             reader.setOnImageAvailableListener(this::onImage, img);
             DisplayManager dm = ctx.getSystemService(DisplayManager.class);
-            vd = dm.createVirtualDisplay("gbos-desk-widgets", W, H, dpi, reader.getSurface(),
+            vd = dm.createVirtualDisplay("gbos-desk-widgets", W, dispH, dpi, reader.getSurface(),
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY);
             pres = new Presentation(ctx, vd.getDisplay());
             Window win = pres.getWindow();
@@ -476,7 +736,7 @@ final class DeskWidgets {
             pres.setContentView(root);
             pres.show();
             host.startListening();
-            Log.i(TAG, "display up: " + W + "x" + H + " @" + dpi);
+            Log.i(TAG, "display up: " + W + "x" + dispH + " @" + dpi);
             return true;
         } catch (Exception e) {
             Log.w(TAG, "display: " + e);
@@ -491,10 +751,17 @@ final class DeskWidgets {
         if (pres != null) {
             try { pres.dismiss(); } catch (Exception ignored) { }
         }
+        if (imgThread != null) {
+            imgThread.quitSafely();
+            try {
+                imgThread.join(500);    // its maps are reused by the next display's thread
+            } catch (InterruptedException ignored) {
+            }
+        }
         if (vd != null) vd.release();
         if (reader != null) reader.close();
-        if (imgThread != null) imgThread.quitSafely();
         pres = null;
+        dispH = 0;
         vd = null;
         reader = null;
         imgThread = null;
@@ -607,7 +874,7 @@ final class DeskWidgets {
             Image.Plane p = im.getPlanes()[0];
             ByteBuffer buf = p.getBuffer();
             int stridePx = p.getRowStride() / p.getPixelStride();
-            full = Bitmap.createBitmap(stridePx, H, Bitmap.Config.ARGB_8888);
+            full = Bitmap.createBitmap(stridePx, im.getHeight(), Bitmap.Config.ARGB_8888);
             if (buf.remaining() < full.getByteCount()) {     // the last row may come without its padding
                 ByteBuffer padded = ByteBuffer.allocate(full.getByteCount());
                 padded.put(buf);
@@ -624,7 +891,7 @@ final class DeskWidgets {
         long now = SystemClock.uptimeMillis();
         for (Map.Entry<Integer, int[]> e : rects.entrySet()) {
             int[] rc = e.getValue();
-            if (rc[1] + rc[3] > H) continue;
+            if (rc[0] + rc[2] > full.getWidth() || rc[1] + rc[3] > full.getHeight()) continue;
             Bitmap cut = Bitmap.createBitmap(full, rc[0], rc[1], rc[2], rc[3]);
             Bitmap prev = lastSent.get(e.getKey());
             if (prev != null && prev.sameAs(cut)) {
@@ -651,7 +918,8 @@ final class DeskWidgets {
             JSONObject o = new JSONObject().put("t", "dwidget").put("id", id).put("w", b.getWidth())
                     .put("h", b.getHeight()).put("png", Base64.encodeToString(png.toByteArray(), Base64.NO_WRAP));
             latest.put(id, o);
-            out.accept(o);
+            String pc = owners.get(id);
+            if (pc != null) toPc.accept(pc, o);         // "": a widget of no PC yet goes to every PC
         } catch (Exception e) {
             Log.w(TAG, "send " + id + ": " + e);
         }
@@ -659,11 +927,12 @@ final class DeskWidgets {
 
     // ---- saved placement
 
-    private List<int[]> loadSaved() {
-        List<int[]> r = new ArrayList<>();
+    /** Each placed widget: {"id", "cw", "ch", "pc"} (cells 0 or missing: its default size; "pc" missing: none). */
+    private List<JSONObject> loadSaved() {
+        List<JSONObject> r = new ArrayList<>();
         try {
             JSONArray a = new JSONArray(prefs().getString(KEY, "[]"));
-            for (int i = 0; i < a.length(); i++) r.add(new int[]{a.getJSONObject(i).getInt("id")});
+            for (int i = 0; i < a.length(); i++) r.add(a.getJSONObject(i));
         } catch (Exception e) {
             Log.w(TAG, "load: " + e);
         }
@@ -672,7 +941,9 @@ final class DeskWidgets {
 
     private void save() throws Exception {
         JSONArray a = new JSONArray();
-        for (Slot s : slots.values()) a.put(new JSONObject().put("id", s.id));
+        for (Slot s : slots.values()) {
+            a.put(new JSONObject().put("id", s.id).put("cw", s.cw).put("ch", s.ch).put("pc", s.pc));
+        }
         prefs().edit().putString(KEY, a.toString()).apply();
     }
 

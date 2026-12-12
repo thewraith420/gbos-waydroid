@@ -39,6 +39,19 @@ final class Link {
         return out;
     }
 
+    /** The fingerprint of the PC at the other end of a link from connect(): which paired PC it is ("" if unknown). */
+    static String peerPin(Socket s) {
+        try {
+            java.security.cert.Certificate cert = ((SSLSocket) s).getSession().getPeerCertificates()[0];
+            StringBuilder got = new StringBuilder(64);
+            for (byte b : MessageDigest.getInstance("SHA-256").digest(cert.getEncoded()))
+                got.append(Character.forDigit((b >> 4) & 15, 16)).append(Character.forDigit(b & 15, 16));
+            return got.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     static Socket connect(Context c, String host, int port, int timeoutMs) throws IOException {
         SharedPreferences p = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         final java.util.Set<String> pins = pins(p);

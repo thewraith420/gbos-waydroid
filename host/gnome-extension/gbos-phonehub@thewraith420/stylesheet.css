@@ -434,3 +434,19 @@
     font-size: 0.85em;
     color: rgba(255, 255, 255, 0.7);
 }
+
+/* phone widgets on the desktop: the corner handle that resizes one, and the outline while dragging it */
+.gbos-dw-grip {
+    width: 14px;
+    height: 14px;
+    margin: 6px;
+    border-radius: 8px;
+    background-color: rgba(255, 255, 255, 0.92);
+    border: 2px solid rgba(53, 132, 228, 0.95);
+}
+
+.gbos-dw-resize-frame {
+    border-radius: 12px;
+    border: 2px solid rgba(53, 132, 228, 0.95);
+    background-color: rgba(53, 132, 228, 0.12);
+}

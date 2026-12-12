@@ -56,7 +56,7 @@ final class PhoneBridge {
     private PhoneBridge(NotificationListenerService l) {
         listener = l;
         media = new PhoneMedia(l, this::broadcast);
-        desk = new DeskWidgets(l, this::broadcast);
+        desk = new DeskWidgets(l, this::sendToPc, this::connectedPcs);
     }
 
     static synchronized void start(NotificationListenerService l) {
@@ -103,6 +103,18 @@ final class PhoneBridge {
     private void broadcast(JSONObject o) {
         String s = o.toString();
         for (PeerLink p : peers.values()) p.offer(s);
+    }
+
+    /** To one paired PC only, by its certificate fingerprint ("": every PC); desk widgets belong to one PC. */
+    private void sendToPc(String pin, JSONObject o) {
+        String s = o.toString();
+        for (PeerLink p : peers.values()) if (pin.isEmpty() || pin.equals(p.pin)) p.offer(s);
+    }
+
+    private java.util.List<String> connectedPcs() {
+        java.util.List<String> r = new java.util.ArrayList<>();
+        for (PeerLink p : peers.values()) if (p.sock != null && !p.pin.isEmpty()) r.add(p.pin);
+        return r;
     }
 
     // ---- what we send
@@ -262,7 +274,7 @@ final class PhoneBridge {
         } else if ("callctl".equals(t) && !key.isEmpty()) {
             callControl(key, m.optString("action"));
         } else if ("dwctl".equals(t)) {
-            desk.handle(m, o -> from.offer(o.toString()));
+            if (!from.pin.isEmpty()) desk.handle(m, from.pin, o -> from.offer(o.toString()));
         }
     }
 
@@ -368,6 +380,8 @@ final class PhoneBridge {
         volatile boolean alive = true;
         volatile Socket sock;
         volatile int fails;
+        /** Which paired PC this is (its certificate fingerprint), once connected. */
+        volatile String pin = "";
 
         PeerLink(String host) {
             this.host = host;
@@ -412,6 +426,7 @@ final class PhoneBridge {
                 try (Socket s = Link.connect(listener, host, PORT, 3000)) {
                     s.setSoTimeout(20_000);              // the PCs heartbeat every 5 s (older ones every 2 s)
                     sock = s;
+                    pin = Link.peerPin(s);
                     OutputStream o = s.getOutputStream();
                     BufferedReader in = new BufferedReader(
                             new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
@@ -492,7 +507,8 @@ final class PhoneBridge {
                 }
             }
             p.offer(new JSONObject().put("t", "snapshot").put("keys", keys).toString());
-            for (JSONObject pic : desk.latestPictures()) p.offer(pic.toString());
+            desk.connected(p.pin);
+            for (JSONObject pic : desk.latestPictures(p.pin)) p.offer(pic.toString());
         } catch (Exception e) {
             Log.w(TAG, "snapshot: " + e);
         }

@@ -4,13 +4,15 @@
  * GBOS Cast hosts the chosen widgets on the phone and sends a picture of each one whenever it changes; gb-phone-bridge
  * keeps the latest as <state>/desk-widgets/<id>.png and the phone's answers in state.json there. This module draws the
  * pictures on the desktop: just above the desktop-icons window when there is one, below every other window. A click
- * becomes a tap on the phone's widget, the mouse wheel or touchpad scrolls its lists, a drag moves it, a right-click
- * (or a long press) offers size and removal. A tap
- * that opens an app, and a new widget that asks for its settings, open a phone window (gb-phone-bridge, "dwopen").
+ * becomes a tap on the phone's widget, the mouse wheel or touchpad scrolls its lists, a drag moves it, a drag on its
+ * corner handle resizes it, and a right-click (or a long press) offers resizing, zoom and removal. Resizing happens on
+ * the phone, in home-screen cells, so the widget lays itself out again and a bigger one can show more; zoom only
+ * scales the picture on this PC. A tap that opens an app, and a new widget that asks for its settings, open a phone
+ * window (gb-phone-bridge, "dwopen").
  * Requests go to the phone through the bridge's local socket as {"t":"dwctl","op":...} lines.
  *
- * Where each widget sits and how big it is: ~/.config/gbos/desk-widgets.json (one entry per widget id; every PC keeps
- * its own, while the set of widgets lives on the phone and shows on each linked PC).
+ * Where each widget sits and its zoom: ~/.config/gbos/desk-widgets.json (one entry per widget id; every PC keeps its
+ * own, while the set of widgets and their sizes in cells live on the phone and show on each linked PC).
  */
 
 import Clutter from 'gi://Clutter';
@@ -38,6 +40,7 @@ const DRAG_PX = 8;              // a press that moves less than this is a tap
 const LONG_PRESS_MS = 600;      // touch: hold this long without moving for the menu
 const PROVIDERS_WAIT_S = 8;     // how long the picker waits for the phone's widget list
 const SCROLL_BATCH_MS = 80;     // wheel and touchpad scrolling go to the phone in batches this far apart
+const GRIP_PX = 28;             // a press this close to the bottom-right corner resizes instead of moving
 const VERTICAL_BOX_PROPS = Clutter.Orientation?.VERTICAL !== undefined
     ? {orientation: Clutter.Orientation.VERTICAL}
     : {vertical: true};
@@ -103,7 +106,8 @@ export class DeskWidgets {
         this._confPath = GLib.build_filenamev([GLib.get_user_config_dir(), 'gbos', 'desk-widgets.json']);
         this._appLabel = appLabel;
         this._appIcon = appIcon;
-        this._widgets = new Map();          // id -> {actor, width, height, zoom}
+        this._widgets = new Map();          // id -> {actor, grip, width, height, zoom}
+        this._sizes = new Map();            // id -> the phone's {cw, ch, mincw, maxcw, minch, maxch} (from "dwlist")
         this._pending = new Set();          // ids whose picture changed, loaded on the next idle pass
         this._stateSeen = {};               // reply type -> "at" already acted on
         this._conf = _readJson(this._confPath) ?? {};
@@ -254,17 +258,25 @@ export class DeskWidgets {
             const saved = this._conf.widgets[id] ?? {};
             const z = Number(saved.zoom);
             const zoom = z > 0 ? Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z)) : DEFAULT_ZOOM;
-            const actor = new St.Widget({reactive: true, accessible_name: 'Phone widget'});
+            const actor = new St.Widget({reactive: true, track_hover: true, accessible_name: 'Phone widget',
+                layout_manager: new Clutter.BinLayout()});
             actor.set_content_scaling_filters(Clutter.ScalingFilter.TRILINEAR, Clutter.ScalingFilter.LINEAR);
-            w = {id, actor, zoom, width: 0, height: 0};
+            const grip = new St.Widget({style_class: 'gbos-dw-grip', visible: false, x_expand: true, y_expand: true,
+                x_align: Clutter.ActorAlign.END, y_align: Clutter.ActorAlign.END});
+            actor.add_child(grip);
+            w = {id, actor, grip, zoom, width: 0, height: 0};
             actor.connect('event', (_a, ev) => this._onEvent(w, ev));
+            actor.connect('notify::hover', () => this._showGrip(w));
             this._container.add_child(actor);
             this._widgets.set(id, w);
         }
         w.actor.set_content(img.content);
+        const resized = !fresh && (w.width !== img.width || w.height !== img.height);
         w.width = img.width;
         w.height = img.height;
         this._applySize(w);
+        if (resized)
+            this._keepOnScreen(w);          // it grows from its top-left corner, like on a home screen
         if (fresh) {
             const saved = this._conf.widgets[id];
             if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y))
@@ -357,6 +369,7 @@ export class DeskWidgets {
         const st = _readJson(GLib.build_filenamev([this._dir, 'state.json']));
         if (!st)
             return;
+        this._takeSizes(st.dwlist);
         const isNew = t => st[t] && Number(st[t].at) > 0 && st[t].at !== this._stateSeen[t];
         if (first) {
             for (const t of Object.keys(st))
@@ -370,6 +383,8 @@ export class DeskWidgets {
                 Main.notify('Could not add the phone widget', why);
             else if (st.dwerror.op === 'remove')
                 Main.notify('Could not remove the phone widget', why);
+            else if (st.dwerror.op === 'resize')
+                Main.notify('Could not resize the phone widget', why);
         }
         if (isNew('dwlist')) {
             this._stateSeen.dwlist = st.dwlist.at;
@@ -387,6 +402,30 @@ export class DeskWidgets {
             this._stateSeen.dwproviders = st.dwproviders.at;
             this._picker?.fill(st.dwproviders.list, false);
         }
+    }
+
+    /* Each widget's size in cells and how far it may be resized (GBOS Cast 1.33 and newer; older ones send none). */
+    _takeSizes(list) {
+        this._sizes.clear();
+        for (const o of list?.widgets ?? []) {
+            const v = ['cw', 'ch', 'mincw', 'maxcw', 'minch', 'maxch'].map(k => Number(o?.[k]));
+            if (v.every(n => Number.isInteger(n) && n > 0)) {
+                const [cw, ch, mincw, maxcw, minch, maxch] = v;
+                this._sizes.set(Number(o.id), {cw, ch, mincw, maxcw, minch, maxch});
+            }
+        }
+        for (const w of this._widgets.values())
+            this._showGrip(w);
+    }
+
+    _resizable(id) {
+        const z = this._sizes.get(id);
+        return !!z && (z.mincw < z.maxcw || z.minch < z.maxch);
+    }
+
+    _showGrip(w) {
+        const resizing = this._gesture?.resizing && this._gesture.w === w;
+        w.grip.visible = this._resizable(w.id) && (w.actor.hover || !!resizing);
     }
 
     /* A widget the phone no longer hosts: its last picture goes (the folder watch then takes it off the desktop). */
@@ -461,7 +500,7 @@ export class DeskWidgets {
         case T.TOUCH_BEGIN:
             if (g)
                 return Clutter.EVENT_STOP;
-            this._startGesture(w, ev, ev.get_event_sequence());
+            this._startGesture(w, ev, ev.get_event_sequence(), 1.5);    // a finger needs a bigger corner
             return Clutter.EVENT_STOP;
         case T.MOTION:
         case T.TOUCH_UPDATE:
@@ -529,11 +568,18 @@ export class DeskWidgets {
         return ev.get_event_sequence() === g.sequence;
     }
 
-    _startGesture(w, ev, sequence) {
+    _startGesture(w, ev, sequence, gripScale = 1) {
         const [x, y] = ev.get_coords();
-        this._gesture = {w, sequence, x0: x, y0: y, ax: w.actor.x, ay: w.actor.y, dragging: false,
-            grab: global.stage.grab(w.actor), longId: 0};
-        if (sequence !== null) {
+        const [, lx, ly] = w.actor.transform_stage_point(x, y);
+        const grip = GRIP_PX * gripScale * this._scale();
+        const resizing = this._resizable(w.id) && lx >= w.actor.width - grip && ly >= w.actor.height - grip;
+        this._gesture = {w, sequence, x0: x, y0: y, ax: w.actor.x, ay: w.actor.y, dragging: false, resizing,
+            grab: global.stage.grab(w.actor), longId: 0, frame: null};
+        if (resizing) {
+            const z = this._sizes.get(w.id);
+            Object.assign(this._gesture, {cw: z.cw, ch: z.ch, z,
+                cellW: w.actor.width / z.cw, cellH: w.actor.height / z.ch});
+        } else if (sequence !== null) {
             this._gesture.longId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, LONG_PRESS_MS, () => {
                 const g = this._gesture;
                 if (g?.w === w && !g.dragging) {
@@ -550,6 +596,10 @@ export class DeskWidgets {
         const g = this._gesture;
         const [x, y] = ev.get_coords();
         const dx = x - g.x0, dy = y - g.y0;
+        if (g.resizing) {
+            this._moveResize(g, dx, dy);
+            return;
+        }
         if (!g.dragging && Math.hypot(dx, dy) < DRAG_PX * this._scale())
             return;
         if (!g.dragging) {
@@ -569,6 +619,11 @@ export class DeskWidgets {
         const w = g.w;
         const dragged = g.dragging;
         this._dismissGesture();
+        if (g.resizing) {
+            if (g.cw !== g.z.cw || g.ch !== g.z.ch)
+                this._resize(w, g.cw, g.ch);
+            return;
+        }
         if (dragged) {
             w.actor.opacity = 255;
             this._remember(w);
@@ -604,14 +659,59 @@ export class DeskWidgets {
         if (g.longId)
             GLib.Source.remove(g.longId);
         g.grab?.dismiss();
+        g.frame?.destroy();
         this._gesture = null;
+        if (this._widgets.get(g.w.id) === g.w)
+            this._showGrip(g.w);
+    }
+
+    /* Corner drag: an outline shows the new size, snapped to whole cells within the widget's limits. */
+    _moveResize(g, dx, dy) {
+        const z = g.z;
+        const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+        g.cw = clamp(Math.round((g.w.actor.width + dx) / g.cellW), z.mincw, z.maxcw);
+        g.ch = clamp(Math.round((g.w.actor.height + dy) / g.cellH), z.minch, z.maxch);
+        if (!g.frame) {
+            g.frame = new St.Widget({style_class: 'gbos-dw-resize-frame'});
+            this._container.add_child(g.frame);
+        }
+        g.frame.set_position(g.w.actor.x, g.w.actor.y);
+        g.frame.set_size(Math.round(g.cw * g.cellW), Math.round(g.ch * g.cellH));
+    }
+
+    _resize(w, cw, ch) {
+        const z = this._sizes.get(w.id);
+        if (!z || !this._widgets.has(w.id))
+            return;
+        cw = Math.min(z.maxcw, Math.max(z.mincw, cw));
+        ch = Math.min(z.maxch, Math.max(z.minch, ch));
+        if (cw === z.cw && ch === z.ch)
+            return;
+        z.cw = cw;                          // the phone's "dwlist" confirms it
+        z.ch = ch;
+        this._send({op: 'resize', id: w.id, cw, ch}, ok => {
+            if (!ok)
+                Main.notify('Phone not linked', 'The widget can be resized once your phone is linked again.');
+        });
     }
 
     _openMenu(w, x, y) {
         const menu = this._menu;
         menu.removeAll();
-        const larger = menu.addAction('Larger', () => this._zoom(w, ZOOM_STEP));
-        const smaller = menu.addAction('Smaller', () => this._zoom(w, 1 / ZOOM_STEP));
+        const z = this._sizes.get(w.id);
+        if (z) {
+            // on the phone: the widget gets more (or less) room and lays itself out for it
+            const step = (label, dcw, dch, ok) =>
+                menu.addAction(label, () => this._resize(w, z.cw + dcw, z.ch + dch)).setSensitive(ok);
+            step('Wider', 1, 0, z.cw < z.maxcw);
+            step('Narrower', -1, 0, z.cw > z.mincw);
+            step('Taller', 0, 1, z.ch < z.maxch);
+            step('Shorter', 0, -1, z.ch > z.minch);
+            menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        }
+        // on this PC only: the same picture, bigger or smaller
+        const larger = menu.addAction('Zoom in', () => this._zoom(w, ZOOM_STEP));
+        const smaller = menu.addAction('Zoom out', () => this._zoom(w, 1 / ZOOM_STEP));
         larger.setSensitive(w.zoom * ZOOM_STEP <= MAX_ZOOM + 1e-6);
         smaller.setSensitive(w.zoom / ZOOM_STEP >= MIN_ZOOM - 1e-6);
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
