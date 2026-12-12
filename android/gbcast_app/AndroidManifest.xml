@@ -25,12 +25,15 @@
 
     <!-- Package visibility (Android 11+): without this the app cannot see other launcher apps, and
          AppSync would send an empty list. Only the standard launcher intent is declared, which is far
-         narrower than QUERY_ALL_PACKAGES. -->
+         narrower than QUERY_ALL_PACKAGES. Widgets of an app without a launcher icon stay hidden from
+         DeskWidgets (the widget broadcast is protected, so a query for it does not count): the Pixel's
+         Battery widget comes from Settings Services, named here. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <package android:name="com.google.android.settings.intelligence" />
     </queries>
 
     <application android:label="GBOS Cast" android:allowBackup="false"
