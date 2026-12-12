@@ -35,8 +35,8 @@ import java.util.concurrent.TimeUnit;
  *
  * Holds one TLS connection per active PC on TCP 8093. After "GBPHONE1 <token>" / "OK" both sides exchange JSON
  * lines: the phone sends every posted / removed notification plus a snapshot after each connect, and any PC can send
- * "dismiss" (clears here and thus on the other PCs too), "reply", "mediactl", or "callctl" (answer / decline / hang up
- * a call through its own notification's buttons).
+ * "dismiss" (clears here and thus on the other PCs too), "reply", "mediactl", "callctl" (answer / decline / hang up
+ * a call through its own notification's buttons), or "dwctl" (phone widgets on the PC's desktop, see DeskWidgets).
  */
 final class PhoneBridge {
     private static final String TAG = "GBPhoneBridge";
@@ -51,23 +51,30 @@ final class PhoneBridge {
     private volatile boolean running = true;
 
     private final PhoneMedia media;
+    private final DeskWidgets desk;
 
     private PhoneBridge(NotificationListenerService l) {
         listener = l;
         media = new PhoneMedia(l, this::broadcast);
+        desk = new DeskWidgets(l, this::broadcast);
     }
 
     static synchronized void start(NotificationListenerService l) {
         if (instance != null) instance.stop();
         instance = new PhoneBridge(l);
         instance.media.start();
+        instance.desk.start();
+        LinkService.start(l);
         Thread t = new Thread(instance::supervise, "gb-phone-bridge-sup");
         t.setDaemon(true);
         t.start();
     }
 
     static synchronized void shutdown() {
-        if (instance != null) instance.stop();
+        if (instance != null) {
+            LinkService.stop(instance.listener);
+            instance.stop();
+        }
         instance = null;
     }
 
@@ -88,6 +95,7 @@ final class PhoneBridge {
     private void stop() {
         running = false;
         media.stop();
+        desk.stop();
         for (PeerLink p : peers.values()) p.stop();
         peers.clear();
     }
@@ -253,6 +261,8 @@ final class PhoneBridge {
             media.control(m.optString("cmd"));
         } else if ("callctl".equals(t) && !key.isEmpty()) {
             callControl(key, m.optString("action"));
+        } else if ("dwctl".equals(t)) {
+            desk.handle(m);
         }
     }
 
@@ -400,7 +410,7 @@ final class PhoneBridge {
             long backoff = 2000;
             while (running && alive) {
                 try (Socket s = Link.connect(listener, host, PORT, 3000)) {
-                    s.setSoTimeout(10_000);              // the laptop heartbeats every 2 s
+                    s.setSoTimeout(20_000);              // the PCs heartbeat every 5 s (older ones every 2 s)
                     sock = s;
                     OutputStream o = s.getOutputStream();
                     BufferedReader in = new BufferedReader(
@@ -425,7 +435,8 @@ final class PhoneBridge {
                     while (running && alive && !s.isClosed()) {
                         String line = out.poll(500, TimeUnit.MILLISECONDS);
                         long now = System.currentTimeMillis();
-                        if (line == null && now - lastBeat >= 2000) line = "{\"t\":\"hb\"}";
+                        // every 4 s: the PCs drop a phone that is silent for 10 s
+                        if (line == null && now - lastBeat >= 4000) line = "{\"t\":\"hb\"}";
                         if (line == null) continue;
                         if (line.startsWith("{\"t\":\"hb\"")) lastBeat = now;
                         o.write((line + "\n").getBytes(StandardCharsets.UTF_8));
@@ -481,6 +492,7 @@ final class PhoneBridge {
                 }
             }
             p.offer(new JSONObject().put("t", "snapshot").put("keys", keys).toString());
+            for (JSONObject pic : desk.latestPictures()) p.offer(pic.toString());
         } catch (Exception e) {
             Log.w(TAG, "snapshot: " + e);
         }

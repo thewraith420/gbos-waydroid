@@ -15,6 +15,8 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
+import {DeskWidgets} from './deskWidgets.js';
+
 const DEFAULT_BRIDGE_IP = '127.0.0.1';
 // The PIN prompt, offered to the phone-link scripts (the Continue launcher, notification clicks), which cannot show a
 // shell dialog themselves. On the shell's own bus connection: call it at org.gnome.Shell, this path.
@@ -756,10 +758,15 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         this._ringItem = new GbosActionButton('Ring phone', 'audio-volume-high-symbolic',
             () => this._ring(this._ringing ? 'off' : 'on'));
 
+        // Phone widgets on the GNOME desktop (deskWidgets.js): the picker of the phone's home-screen widgets
+        this.onAddWidget = null;
+        this._widgetItem = new GbosActionButton('Add widget', 'view-app-grid-symbolic',
+            closeThen(() => this.onAddWidget?.()));
+
         const actionsItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
         const actions = new St.BoxLayout({style_class: 'gbos-actions', x_expand: true});
         actions.layout_manager.homogeneous = true;
-        [this._desktopItem, this._closeDesktopItem, this._shutdownGbosItem, this._ringItem]
+        [this._desktopItem, this._closeDesktopItem, this._shutdownGbosItem, this._ringItem, this._widgetItem]
             .forEach(b => actions.add_child(b));
         actionsItem.add_child(actions);
         this._menuSection.addMenuItem(actionsItem);
@@ -2172,6 +2179,19 @@ export default class GbosPhoneHubExtension extends Extension {
     enable() {
         this._indicator = new GbosPhoneHubIndicator();
         Main.panel.addToStatusArea(this.uuid, this._indicator);
+        try {
+            const state = _readConfigValue('GB_STATE') || GLib.build_filenamev([GLib.get_user_cache_dir(), 'gbos']);
+            this._deskWidgets = new DeskWidgets({
+                stateDir: state,
+                runDir: GLib.getenv('GB_RUN') || GLib.build_filenamev([GLib.get_user_runtime_dir(), 'gbos']),
+                appLabel: pkg => this._indicator?._apps?.find(a => a.pkg === pkg)?.label ?? null,
+                appIcon: pkg => _appIcon(GLib.build_filenamev([_resolveAppsDir(), 'icons', `${pkg}.png`])),
+            });
+            this._indicator.onAddWidget = () => this._deskWidgets?.openPicker();
+        } catch (e) {
+            logError(e, 'gbos-phonehub: phone widgets on the desktop are unavailable');
+            this._deskWidgets = null;
+        }
         this._dbus = Gio.DBusExportedObject.wrapJSObject(DBUS_IFACE, {
             AskPinAsync: ([what], invocation) => {
                 let answered = false;
@@ -2207,6 +2227,8 @@ export default class GbosPhoneHubExtension extends Extension {
     }
 
     disable() {
+        this._deskWidgets?.destroy();
+        this._deskWidgets = null;
         this._dbus?.unexport();
         this._dbus = null;
         if (this._winCreatedId) {

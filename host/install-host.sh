@@ -238,7 +238,7 @@ do_gnome_extension() {
     mkdir -p "$dst"
     install -D -m 644 "$src/metadata.json" "$dst/metadata.json"
     install -D -m 644 "$src/stylesheet.css" "$dst/stylesheet.css"
-    install -D -m 644 "$src/extension.js" "$dst/extension.js"
+    install -D -m 644 "$src"/*.js -t "$dst"           # extension.js and the modules it imports
     install -D -m 644 "$src"/icons/*.svg -t "$dst/icons"
     say "installed GNOME extension to $dst"
 

@@ -10,7 +10,9 @@ The GBOS Cast app (NotifListener + PhoneBridge.java) dials this on TCP 8093 and 
   {"t":"notif","key":K,"pkg":P,"app":L,"title":T,"text":B,"reply":bool,"silent":bool,"ongoing":bool,
    "call":{"type":"incoming|ongoing|screening|other","caller":S,"answer":bool,"decline":bool,"hangup":bool}}
   {"t":"removed","key":K}                           {"t":"hb"}
-  {"t":"hb"}
+  {"t":"hb"}                                        {"t":"dwctl","op":"providers|list|add|remove|tap",...}
+  {"t":"dwidget","id":N,"w":px,"h":px,"png":base64} (phone widgets for the desktop; see DeskWidgets.java)
+  {"t":"dwproviders|dwlist|dwadded|dwremoved|dwerror",...}
   ("call" is only there for a call notification, i.e. Android's CallStyle.)
 
 Handshake: the phone first sends "GBPHONE1 <token>\\n" (the token the other phone->laptop channels use) and gets "OK\\n".
@@ -54,6 +56,8 @@ BLOCKLIST = os.path.expanduser("~/.config/gbos/notification-blocklist")
 NOTIF_SYNC_OFF = os.path.expanduser("~/.config/gbos/notif-sync-off")
 ACTIVE_IDS_FILE = gbos_env.run_path("gb-phone-bridge-notifs.json")
 ICON_DIR = os.path.join(gbos_env.STATE, "phone-icons")
+DESK_DIR = os.path.join(gbos_env.STATE, "desk-widgets")      # phone widgets for the desktop: <id>.png + state.json
+CONTROL_SOCK = gbos_env.run_path("gb-phone-bridge.sock")     # local senders of "dwctl" (the GNOME extension)
 PHONE_SILENT_S = 10          # no heartbeat for this long = phone gone (its notifications stay until it says otherwise)
 
 NOTIF_BUS, NOTIF_PATH, NOTIF_IFACE = "org.freedesktop.Notifications", "/org/freedesktop/Notifications", \
@@ -420,6 +424,10 @@ class Bridge:
                     self._save_icon(m.get("pkg", ""), m.get("png", ""))
                 elif t == "media":
                     GLib.idle_add(self._main, self.media.update, m)
+                elif t == "dwidget":
+                    self._save_widget(m)
+                elif t in ("dwproviders", "dwlist", "dwadded", "dwremoved", "dwerror"):
+                    self._widget_event(m)
                 elif t == "hello":
                     log(f"phone says hello: {m.get('dev', '?')} v{m.get('v')}")
                     if m.get("dev"):
@@ -452,13 +460,70 @@ class Bridge:
         return False
 
     def _heartbeat(self, conn):
+        # Every 5 s (the phone gives up after 20 s; GBOS Cast 1.26 and older after 10 s). Each one wakes the phone's
+        # radio, so not more often.
         while True:
-            time.sleep(2)
+            time.sleep(5)
             with self.lock:
                 if self.conn is not conn:
                     return
             if not self.send({"t": "hb"}):
                 return
+
+    # ---- phone widgets on the desktop
+    @staticmethod
+    def _save_widget(m):
+        try:
+            wid = int(m.get("id"))
+            data = base64.b64decode(m.get("png", ""), validate=True)
+        except (TypeError, ValueError):
+            return
+        if not data.startswith(b"\x89PNG"):
+            return
+        os.makedirs(DESK_DIR, exist_ok=True)
+        tmp = os.path.join(DESK_DIR, f"{wid}.png.tmp")
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, os.path.join(DESK_DIR, f"{wid}.png"))
+
+    def _widget_event(self, m):
+        """Keep the phone's answers (providers, list, added, removed, errors) in state.json for the desktop side."""
+        t = m.get("t")
+        if t == "dwerror":
+            log(f"phone widget {m.get('op')}: {m.get('why')}")
+        elif t in ("dwadded", "dwremoved"):
+            log(f"phone widget {t[2:]}: {m.get('id')}")
+        os.makedirs(DESK_DIR, exist_ok=True)
+        path = os.path.join(DESK_DIR, "state.json")
+        try:
+            with open(path) as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            st = {}
+        st[t] = {k: v for k, v in m.items() if k != "t"}
+        st[t]["at"] = int(time.time())
+        if t == "dwremoved":
+            try:
+                os.unlink(os.path.join(DESK_DIR, f"{int(m.get('id'))}.png"))
+            except (OSError, TypeError, ValueError):
+                pass
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(st, f)
+        os.replace(tmp, path)
+
+    def control(self, conn):
+        """One local client: JSON lines, only {"t":"dwctl",...} is passed on to the phone. Answers {"ok":bool}."""
+        with conn:
+            f = conn.makefile("rwb")
+            for raw in f:
+                try:
+                    m = json.loads(raw)
+                except ValueError:
+                    m = None
+                ok = isinstance(m, dict) and m.get("t") == "dwctl" and self.send(m)
+                f.write(json.dumps({"ok": bool(ok)}).encode() + b"\n")
+                f.flush()
 
     @staticmethod
     def _save_icon(pkg, b64):
@@ -504,6 +569,22 @@ def main():
             threading.Thread(target=bridge.serve, args=(c, a), daemon=True).start()
 
     threading.Thread(target=accept_loop, daemon=True).start()
+
+    try:
+        os.unlink(CONTROL_SOCK)
+    except OSError:
+        pass
+    ctl = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ctl.bind(CONTROL_SOCK)          # inside the private runtime folder (mode 700): only this user can reach it
+    os.chmod(CONTROL_SOCK, 0o600)
+    ctl.listen(4)
+
+    def control_loop():
+        while True:
+            c, _ = ctl.accept()
+            threading.Thread(target=bridge.control, args=(c,), daemon=True).start()
+
+    threading.Thread(target=control_loop, daemon=True).start()
     loop = GLib.MainLoop()
 
     def _on_stop():

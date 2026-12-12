@@ -8,6 +8,9 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- LinkService: keeps the app out of the freezer while it is linked to a PC (connectedDevice also needs
+         CHANGE_WIFI_MULTICAST_STATE, above). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Playback capture (sending the phone's audio to the Googlebook) requires RECORD_AUDIO. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -113,6 +116,9 @@
         </service>
         <service android:name=".CaptureService" android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+        <!-- Keeps GBOS Cast running while linked to a PC (silent, minimized notification). -->
+        <service android:name=".LinkService" android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
         <!-- Starts the phone helper again after a restart (RearmJob, scheduled by BootReceiver). -->
         <service android:name=".RearmJob" android:exported="false"
             android:permission="android.permission.BIND_JOB_SERVICE" />
