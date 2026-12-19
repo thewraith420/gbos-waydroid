@@ -233,6 +233,16 @@ def remove_link(pid):
     sh(["ip", "link", "del", LINK])
 
 
+def drop_link(pid, data_dir):
+    """Remove eth1 and the files that told the container how to set it up, so the next round starts clean."""
+    remove_link(pid)
+    for f in ("gb-lan.conf", "gb-lan.applied"):
+        try:
+            os.unlink(data_dir + "/" + f)
+        except OSError:
+            pass
+
+
 def plan(conf):
     up = uplink(conf)
     pid = container_pid()
@@ -249,21 +259,22 @@ def plan(conf):
 def run(conf):
     data_dir = find_data_dir(conf)
     lan_only = conf.get("GATEWAY_MODE", "none") != "full"
-    cur = None                                       # {"parent","ip","pid","body"} of the configuration in place
+    cur = None                                       # {"up","ip","pid","body"} of the configuration in place
     while True:
         try:
             up, pid = uplink(conf), container_pid()
-            if cur and (not up or not pid or pid != cur["pid"] or up[0] != cur["parent"] or not has_link(pid)):
+            # The whole uplink is compared, not just the card: the laptop put to sleep at home and woken at work on the
+            # same Wi-Fi card can be on the new network before this loop ever sees it go away. eth1 then kept its home
+            # address on the work network and GBOS could not reach the phone (MEASURED 2026-12-19).
+            if cur and (not up or not pid or pid != cur["pid"] or up != cur["up"] or not has_link(pid)):
                 log.info("uplink/container changed or link gone: tearing down")
-                remove_link(cur["pid"] if pid == cur["pid"] else None)
-                for f in ("gb-lan.conf", "gb-lan.applied"):
-                    try:
-                        os.unlink(data_dir + "/" + f)
-                    except OSError:
-                        pass
+                drop_link(cur["pid"] if pid == cur["pid"] else None, data_dir)
                 cur = None
             if cur is None and up and pid:
                 data_dir = find_data_dir(conf)       # per session: it can belong to another user than last time
+                if has_link(pid):                    # left by an earlier copy of this daemon (restarted under a running
+                    log.info("replacing the %s left from before", CONTAINER_IF)   # container), maybe on an old network
+                    drop_link(pid, data_dir)
                 parent, my_ip, prefix, gw = up
                 st = load_state()
                 ip = choose_ip(parent, my_ip, prefix, gw, st, conf)
@@ -279,7 +290,7 @@ def run(conf):
                     continue
                 create_link(parent, pid)
                 save_state({"parent": parent, "subnet": str(ipaddress.ip_network("%s/%d" % (my_ip, prefix), strict=False)), "ip": ip})
-                cur = {"parent": parent, "ip": ip, "pid": pid, "body": body}
+                cur = {"up": up, "ip": ip, "pid": pid, "body": body}
         except Exception as e:
             log.error("%s", e)
             cur = None
