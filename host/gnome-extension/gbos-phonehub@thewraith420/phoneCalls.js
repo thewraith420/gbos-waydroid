@@ -13,6 +13,8 @@ import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 import * as Dialog from 'resource:///org/gnome/shell/ui/dialog.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
+import {TouchScroller} from './touchScroll.js';
+
 const PAIR_SETTINGS_WM = 'org.gnome.Settings';
 const PAIR_PHONE_WM = 'com.gbos.offstage.app_com_android_settings';
 let _pairPlaceId = 0;
@@ -524,6 +526,8 @@ class CallDialog extends ModalDialog.ModalDialog {
             else
                 scroll.add_child(this._results);
             left.add_child(scroll);
+            this._touchScroll = new TouchScroller();       // the contact list scrolls by finger too
+            this._touchScroll.track(scroll);
             this._note = new St.Label({style_class: 'gbos-call-note', text: 'Loading contacts…'});
             this._note.clutter_text.line_wrap = true;
             this._results.add_child(this._note);
@@ -721,6 +725,7 @@ class CallDialog extends ModalDialog.ModalDialog {
             box.add_child(text);
             const b = new St.Button({style_class: 'gbos-call-result', child: box, x_expand: true, can_focus: true});
             b.connect('clicked', () => this._dial(r.number, r.name));
+            this._touchScroll?.track(b);
             this._results.add_child(b);
         }
         if (!rows.length) {

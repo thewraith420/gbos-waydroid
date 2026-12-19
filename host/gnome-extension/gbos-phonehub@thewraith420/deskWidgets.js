@@ -32,6 +32,8 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
+import {TouchScroller} from './touchScroll.js';
+
 // The phone draws widgets at its own density (about 2.2 px per dp on a Pixel): this shows them at about their dp size.
 const DEFAULT_ZOOM = 0.45;
 const MIN_ZOOM = 0.2;
@@ -914,6 +916,8 @@ class WidgetPicker {
         else
             this._scroll.add_actor(this._rows);
         box.add_child(this._scroll);
+        this._touchScroll = new TouchScroller();           // the widget list scrolls by finger too
+        this._touchScroll.track(this._scroll);
         this._dialog.contentLayout.add_child(box);
         this._dialog.setButtons([{label: 'Cancel', action: () => this.close(), key: Clutter.KEY_Escape}]);
         this._dialog.setInitialKeyFocus(this._entry);
@@ -972,6 +976,7 @@ class WidgetPicker {
     _row(p) {
         const btn = new St.Button({style_class: 'gbos-dw-row', can_focus: true, reactive: true, x_expand: true,
             accessible_name: `${p.label}, ${p.app}`});
+        this._touchScroll?.track(btn);
         const box = new St.BoxLayout({style_class: 'gbos-dw-row-box', x_expand: true});
         const icon = this._appIcon(p.pkg);
         icon.y_align = Clutter.ActorAlign.CENTER;

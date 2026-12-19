@@ -17,6 +17,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {DeskWidgets} from './deskWidgets.js';
 import {CallSection, CallDialog, stopPairWatch} from './phoneCalls.js';
+import {TouchScroller, HOLD_MS} from './touchScroll.js';
 
 const DEFAULT_BRIDGE_IP = '127.0.0.1';
 // The PIN prompt, offered to the phone-link scripts (the Continue launcher, notification clicks), which cannot show a
@@ -372,6 +373,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         this._pinRenderId = 0;
         this._appsDir = _resolveAppsDir();
         this._appsMtime = -1;
+        this._touchScroll = new TouchScroller();   // finger scrolling for the menu and the apps grid
 
         // Top bar indicator: phone icon + live status dot
         const panelBox = new St.BoxLayout({
@@ -408,6 +410,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         else
             this._menuScroll.add_child(this._menuSection.actor);
         this.menu.box.add_child(this._menuScroll);
+        this._touchScroll.track(this._menuScroll);
         // a pinned app dragged out of the Pinned row and dropped anywhere else in the menu is unpinned (the drag shows
         // it faded while it is outside the row); every other drag dropped here just snaps back
         this._menuScroll._delegate = {
@@ -770,6 +773,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         else
             this._appsScroll.add_child(this._appsRows);
         appsSection.add_child(this._appsScroll);
+        this._touchScroll.track(this._appsScroll);
         this._showAppsGrid(false);
 
         appsItem.add_child(appsSection);
@@ -1078,7 +1082,10 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             getDragActor: () => _appIcon(iconPath),
             getDragActorSource: () => icon,
         };
-        const draggable = DND.makeDraggable(btn);
+        // By touch, a finger held still for HOLD_MS before it moves drags the tile (as in GNOME's app grid); a quick swipe
+        // scrolls the grid instead (touchScroll.js). A mouse drags at once, as before.
+        const draggable = DND.makeDraggable(btn, {timeoutThreshold: HOLD_MS});
+        this._touchScroll.track(btn);
         draggable.connect('drag-begin', () => {
             this._setPinDragging(true);
             this._markDragGrab();
