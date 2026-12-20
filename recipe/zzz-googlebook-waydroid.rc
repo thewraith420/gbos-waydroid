@@ -183,25 +183,18 @@ service zygote_secondary /system/bin/gb-zygote-stub
     socket zygote_secondary stream 660 root system
     socket usap_pool_secondary stream 660 root system
 
-# Present the full Android display as one host Wayland window as soon as SurfaceFlinger is up, not at
-# boot_completed. In single-window mode Waydroid only holds a persistent on-screen window while
-# waydroid.active_apps is set; gating it on boot_completed meant nothing stayed on screen during boot
-# (just a flash of the boot animation). Setting it at surfaceflinger-start lets the boot animation and
-# every pre-boot_completed screen (e.g. the setup wizard) actually show.
-on property:init.svc.surfaceflinger=running
+# Present the full Android display as one host Wayland window as soon as SurfaceFlinger is up,
+# whenever Waydroid was started in the foreground (`waydroid show-full-ui` sets
+# waydroid.background_start=false; `waydroid session start` sets true). Even when
+# persist.waydroid.multi_windows=true, starting in full_ui_mode ("Waydroid") lets the boot
+# animation, login/lockscreen, and desktop render seamlessly in one window with no black flash;
+# launching individual apps via `waydroid app launch` still switches waydroid.active_apps to the
+# package name (multi_window_mode).
+on property:init.svc.surfaceflinger=running && property:waydroid.background_start=false
     setprop waydroid.active_apps Waydroid
 
-# In hwcomposer.waydroid.so, "none" selects closed_mode (hides all windows), "Waydroid" selects full_ui_mode,
-# and any other value selects multi_window_mode when persist.waydroid.multi_windows=true so the login screen
-# and launched apps open immediately (closing all windows transitions back to "none" until the next launch).
-on property:init.svc.surfaceflinger=running && property:persist.waydroid.multi_windows=true
-    setprop waydroid.active_apps multi
-
-on property:sys.boot_completed=1
+on property:sys.boot_completed=1 && property:waydroid.background_start=false
     setprop waydroid.active_apps Waydroid
-
-on property:sys.boot_completed=1 && property:persist.waydroid.multi_windows=true
-    setprop waydroid.active_apps multi
 
 # input-bridge: Waydroid's hwcomposer writes host keyboard/mouse/touch as struct input_event streams to
 # /dev/input/wl_*_events, but stock Googlebook EventHub can't read those (not evdev -> ENOTTY -> skipped,

@@ -30,6 +30,13 @@ pm disable com.android.desktop.sar 2>/dev/null || true
 pm disable-user --user 0  com.android.desktop.sar 2>/dev/null || true
 pm disable-user --user 10 com.android.desktop.sar 2>/dev/null || true
 
+# Hardware/OTA services that cannot run in Waydroid (OTA updater, Dynamic System Updates/GSI,
+# and hardware battery/display diagnostics) wake on both user 0 and user 10 every boot.
+for pkg in com.google.android.desktop.lion.updater com.android.dynsystem com.android.devicediagnostics; do
+    pm disable-user --user 0  "$pkg" 2>/dev/null || true
+    pm disable-user --user 10 "$pkg" 2>/dev/null || true
+done
+
 # Google's flag sync (GMS) flipped DeviceConfig profcollect_native_boot/enabled to true. With it on, system_server starts
 # ProfcollectForwardingService, whose onBootPhase(500) calls UsbManager.getCurrentFunctions(); UsbService only has a
 # device manager if /sys/class/android_usb exists, which it doesn't in the container -> IllegalStateException ->
@@ -92,8 +99,10 @@ if [ -f /system/etc/fix-ui.js ] && ! cmp -s /system/etc/fix-ui.js /data/local/tm
     cp /system/etc/fix-ui.js /data/local/tmp/fix-ui.js
     chmod 0666 /data/local/tmp/fix-ui.js
 fi
-touch /data/local/tmp/unlock.log /data/local/tmp/fix-ui.out /data/local/tmp/cmd.sh /data/local/tmp/cmd.out
-chmod 0666 /data/local/tmp/unlock.log /data/local/tmp/fix-ui.out /data/local/tmp/cmd.sh /data/local/tmp/cmd.out 2>/dev/null || true
+for _f in unlock.log fix-ui.out cmd.sh cmd.out; do
+    [ -f "/data/local/tmp/$_f" ] || touch "/data/local/tmp/$_f"
+    chmod 0666 "/data/local/tmp/$_f" 2>/dev/null || true
+done
 settings put global webview_multiprocess 0   # also ask WebView not to use a separate render process
 
 # Select the upstream Chromium WebView (com.android.webview, baked into /system_ext/app by gbos-overlay.sh).
