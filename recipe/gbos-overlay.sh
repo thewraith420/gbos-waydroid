@@ -71,7 +71,7 @@ install -m 644 "$STUB_SRC" "$STUB_DST/ServiceabilityStub.apk"
 # and a reset of Android's data keeps it. Built only by `gbos-install.py prepare --phone-hub`.
 if [ -f "$W/gbhub_widget/build/gbhub_widget.apk" ]; then
     install -D -m 644 "$W/gbhub_widget/build/gbhub_widget.apk" "$OV/system_ext/app/GbHubWidget/GbHubWidget.apk"
-    echo "baked the Phone Hub widget (add it from the desktop's widget picker: 'Phone Hub')"
+    echo "installed the Phone Hub widget (add it from the desktop's widget picker: 'Phone Hub')"
 else
     echo "Phone Hub widget not built (prepare without --phone-hub): skipped"
 fi

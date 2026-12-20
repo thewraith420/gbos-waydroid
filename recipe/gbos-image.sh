@@ -530,7 +530,7 @@ grep -qE '^lxc.cap.keep = .* bpf( |$)' /var/lib/waydroid/lxc/waydroid/config || 
 
 if [ -n "${UPGRADE:-}" ]; then
   # the overlay holds files patched from the base image, so it has to come from the same build as the new image
-  ./gbos-overlay.sh || { echo "baking the overlay failed. Put the previous GBOS back with:  sudo ./gbos-image.sh rollback"; exit 1; }
+  ./gbos-overlay.sh || { echo "applying the system overlay failed. Put the previous GBOS back with:  sudo ./gbos-image.sh rollback"; exit 1; }
   systemctl stop waydroid-container
 fi
 

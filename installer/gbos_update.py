@@ -538,7 +538,7 @@ def build_plan(base, head):
         if bake:
             steps.append({"id": "session_stop", "title": "Stop the GBOS session", "kind": "session_stop",
                           "argv": ["waydroid", "session", "stop"]})
-            steps.append({"id": "bake", "title": "Bake the overlay", "root": True,
+            steps.append({"id": "bake", "title": "Apply system overlay", "root": True,
                           "argv": ["bash", "-c", 'waydroid container stop >/dev/null 2>&1 || true; cd "$1" && ./gbos-overlay.sh',
                                    "bake", W]})
     if image_changed:

@@ -707,20 +707,23 @@ class Window(Adw.ApplicationWindow):
     # ---- the steps -----------------------------------------------------------------------------------------------
 
     def page_mode(self):
-        p = Page(self, "mode", "What to install",
-                 "<b>Full GBOS</b> runs the GBOS desktop (Android) in Waydroid, linked to your phone. It needs a recent "
-                 "CPU, about 8 GB of RAM, kernel support and a 10 GB download.\n\n"
-                 "<b>GNOME Integration</b> is for machines that cannot run full GBOS. It installs only the phone link "
-                 "and the GNOME top-bar extension: phone apps, Mirror and the phone's Desktop in their own windows, "
-                 "phone notifications with reply, the phone's files in Files, its sound on the PC, battery and Do Not "
-                 "Disturb. Android runs only on the phone, so there is no Waydroid, no Googlebook image and no kernel "
-                 "add-on: a 200 MB download builds the phone app and helper. What it leaves out needs GBOS itself: App "
-                 "Cast through Google's Cross-Device services, Continue On and the GBOS desktop. You can switch to Full "
-                 "GBOS later.",
+        p = Page(self, "mode", "Installation mode",
+                 "<b>Full GBOS</b> runs the complete GBOS desktop environment inside Waydroid with integrated "
+                 "Android phone linking — including Google's Cross-Device services (App Cast and Continue On), "
+                 "multi-window app support, and a shared folder. Requires a modern x86_64 CPU, ~8 GB RAM, "
+                 "kernel support, and a ~10 GB download.\n\n"
+                 "<b>GNOME Integration</b> brings your Android phone directly into your GNOME desktop with no "
+                 "Waydroid container, system image, or kernel add-ons (~200 MB download). Open phone apps, "
+                 "Screen Mirror, and Phone Desktop in standalone windows, reply to notifications, browse phone "
+                 "files in Files, route app audio, and manage battery, calls, and Do Not Disturb from the top "
+                 "bar — ideal for lightweight hardware or anyone who just wants native phone integration. "
+                 "You can switch to Full GBOS anytime.",
                  "Continue")
         g = Adw.PreferencesGroup(title="Install type")
-        full = Adw.ActionRow(title="Full GBOS", subtitle="the GBOS desktop, linked to your phone")
-        gnome = Adw.ActionRow(title="GNOME Integration", subtitle="only the phone link, for less powerful machines")
+        full = Adw.ActionRow(title="Full GBOS",
+                             subtitle="Complete GBOS desktop in Waydroid plus Android phone integration")
+        gnome = Adw.ActionRow(title="GNOME Integration",
+                              subtitle="Lightweight native phone integration for GNOME (no Waydroid required)")
         r1 = Gtk.CheckButton(active=not self.gnome)
         r2 = Gtk.CheckButton(group=r1, active=self.gnome)
 
@@ -735,15 +738,15 @@ class Window(Adw.ApplicationWindow):
             radio.connect("toggled", choose, val)
             g.add(row)
         p.options.append(g)
-        g2 = Adw.PreferencesGroup(title="This installer")
-        drawer = Adw.SwitchRow(title="Show in the app drawer",
-                               subtitle="Open GBOS Experience later like any app, for Update and the health check",
+        g2 = Adw.PreferencesGroup(title="Application launcher")
+        drawer = Adw.SwitchRow(title="Show in application launcher",
+                               subtitle="Add GBOS Experience to your app menu for quick access to updates and health checks",
                                active=LAUNCHER.exists())
 
         def toggled(r, _p):
             try:
                 write_launcher() if r.get_active() else remove_launcher()
-                self.toast("Added to the app drawer" if r.get_active() else "Removed from the app drawer")
+                self.toast("Added to application launcher" if r.get_active() else "Removed from application launcher")
             except OSError as e:
                 self.toast("Could not change the launcher: %s" % e)
         drawer.connect("notify::active", toggled)
@@ -811,7 +814,7 @@ class Window(Adw.ApplicationWindow):
             for sec, items in sections.items():
                 bad = [c for c in items if c["status"] in ("fail", "warn")]
                 ex = Adw.ExpanderRow(title=sec.capitalize(),
-                                     subtitle=("%d to look at" % len(bad)) if bad else "%d fine" % len(items),
+                                     subtitle=("%d to review" % len(bad)) if bad else "%d passed" % len(items),
                                      expanded=bool(bad))
                 for c in items:
                     ex.add_row(status_row(c["name"], c.get("detail", ""), c["status"]))
@@ -942,14 +945,14 @@ class Window(Adw.ApplicationWindow):
                  "Android build toolchain. Every file is checked against <tt>sources.lock</tt>; a file that does not match "
                  "is deleted. You can stop and start again: downloads resume.",
                  "Download")
-        g = Adw.PreferencesGroup(title="Small Android programs",
+        g = Adw.PreferencesGroup(title="Android helper binaries",
                                  description="Five small files run inside Android: input-bridge and vpd-stub, "
                                              "libgb-sf-waydroid.so and libgb-hwc-waydroid.so for multi-window mode, "
                                              "and libnative_bridge_vdso.so for ARM apps. "
                                              "Either way it is the same bytes: the NDK build is reproducible and the "
                                              "downloads are checked against prebuilt.sha256.")
-        pre = Adw.ActionRow(title="Download the prebuilt ones from the release", subtitle="small, recommended")
-        ndk = Adw.ActionRow(title="Build them yourself with the Android NDK", subtitle="adds a 660 MB download")
+        pre = Adw.ActionRow(title="Download prebuilt binaries from the release", subtitle="small, recommended")
+        ndk = Adw.ActionRow(title="Build from source with the Android NDK", subtitle="adds a 660 MB download")
         r1 = Gtk.CheckButton(active=self.cfg["source"] == "prebuilt")
         r2 = Gtk.CheckButton(group=r1, active=self.cfg["source"] == "ndk")
         for row, radio, val in ((pre, r1, "prebuilt"), (ndk, r2, "ndk")):
@@ -1084,13 +1087,14 @@ class Window(Adw.ApplicationWindow):
         return p
 
     def page_bake(self):
-        p = Page(self, "bake", "Bake the overlay",
-                 "Writes everything that stays (the WebView, the stub services, the boot scripts, the apps, the patched "
-                 "libraries and the Phone Hub widget) into Waydroid's lower overlay. It never touches your data, and it "
-                 "is also how updates are applied later. Waydroid is stopped for it and started again afterwards.\n\n"
+        p = Page(self, "bake", "Apply system overlay",
+                 "Installs the persistent GBOS system components (upstream WebView, compatibility services, boot "
+                 "scripts, system apps, patched libraries, and the Phone Hub widget) into Waydroid's system overlay. "
+                 "It never touches your data, and it is also how updates are applied later. Waydroid is stopped for it "
+                 "and started again afterwards.\n\n"
                  "<b>The first boot afterwards is slow</b> (it scans a large WebView); give it several minutes. "
                  "Undo with <tt>sudo ./gbos-overlay.sh --remove</tt>.",
-                 "Bake")
+                 "Apply overlay")
 
         def go(_b):
             if not self.need_work(p, "gbos-overlay.sh"):
@@ -1119,7 +1123,7 @@ class Window(Adw.ApplicationWindow):
             try:
                 r = json.loads(out)
             except ValueError:
-                p.log.line("could not work out what to free (exit status %d)" % rc, "bad")
+                p.log.line("could not determine which files can be freed (exit status %d)" % rc, "bad")
                 return
             for x in r["skipped"]:
                 p.log.line("keeps %s: %s" % (x["path"], x["why"]), "note")
@@ -1140,7 +1144,7 @@ class Window(Adw.ApplicationWindow):
                 p, [Cmd(argv=trim(), title="Free up space")], mark=False))
 
         btn.connect("clicked", lambda _b: self.run(p, [Cmd(argv=trim() + ["--dry-run", "--json"], capture=True,
-                                                           on_done=confirm, title="Work out what can go")], mark=False))
+                                                           on_done=confirm, title="Scan removable build files")], mark=False))
 
     def page_host(self):
         p = Page(self, "host", "Host services",
@@ -1224,7 +1228,7 @@ class Window(Adw.ApplicationWindow):
 
     def page_mainuser(self):
         p = Page(self, "mainuser", "Main user",
-                 "Android creates the real user (user 10) on the first boot after baking. Google services expect that "
+                 "Android creates the real user (user 10) on the first boot after applying the overlay. Google services expect that "
                  "user to be the device's <b>main user</b>, and the flag can only be set while Waydroid is stopped. This "
                  "stops Waydroid, sets it (keeping a backup of the file), and starts Waydroid again.\n\n"
                  "Afterwards GBOS shows a <b>user picker with one user, \"Owner\"</b>: click it to log in.",
@@ -1236,7 +1240,7 @@ class Window(Adw.ApplicationWindow):
 
         def refresh(*_a):
             state.set_label(("User 10 exists: ready." if users_xml.exists() else
-                             "User 10 does not exist yet. Let GBOS finish its first boot after the Bake step "
+                             "User 10 does not exist yet. Let GBOS finish its first boot after the Apply system overlay step "
                              "(the desktop appears), then come back.") + "  (%s)" % users_xml)
         refresh()
         p.widget.connect("map", refresh)
@@ -1246,7 +1250,7 @@ class Window(Adw.ApplicationWindow):
             self.run(p, [self.session_stop(),
                          Cmd(root=True, args=[tool, str(users_xml)], script=
                              'waydroid container stop >/dev/null 2>&1 || true\n'
-                             '[ -f "$2" ] || { echo "no $2 yet: let GBOS finish its first boot after baking"; exit 1; }\n'
+                             '[ -f "$2" ] || { echo "no $2 yet: let GBOS finish its first boot after applying the overlay"; exit 1; }\n'
                              'python3 "$1" "$2"\n'
                              'python3 "$1" "$2" --apply\n'
                              '[ -f "$2.bak-before-main" ] && chown --reference="$2" "$2.bak-before-main" || true\n'
@@ -1446,7 +1450,7 @@ class Window(Adw.ApplicationWindow):
                  "standalone Wayland windows alongside your native Linux apps, each with its own titlebar and close "
                  "button. You can still open the full GBOS desktop (for Phone Hub or Android settings) any time with "
                  "<tt>waydroid show-full-ui</tt> and close it when finished.\n\n"
-                 "Switching back and forth never touches your apps or data and needs no re-baking: it sets "
+                 "Switching back and forth never touches your apps or data and does not require re-applying the overlay: it sets "
                  "<tt>persist.waydroid.multi_windows</tt> and restarts Waydroid.",
                  "Apply and restart Waydroid")
         g = Adw.PreferencesGroup(title="Display mode")
@@ -1497,7 +1501,7 @@ class Window(Adw.ApplicationWindow):
                                     "to save the setting, then restart.")
                     return
                 if "failed to access iplatform" in low or "failed to access" in low:
-                    state.set_label("Live status: Waydroid is still booting or the overlay is not baked yet.")
+                    state.set_label("Live status: Waydroid is still booting or the system overlay has not been applied yet.")
                     return
                 lines = [ln.strip() for ln in (out or combined).splitlines() if ln.strip()]
                 val = lines[-1].lower() if lines else ""
@@ -1540,7 +1544,7 @@ class Window(Adw.ApplicationWindow):
             '    sleep 1\n'
             '  done\n'
             '  if [ "$ready" -ne 1 ]; then\n'
-            '    echo "Timed out waiting for Waydroid IPlatform service (is the overlay baked?)."\n'
+            '    echo "Timed out waiting for Waydroid IPlatform service (has the system overlay been applied?)."\n'
             '    exit 1\n'
             '  fi\n'
             'fi\n'
@@ -1549,7 +1553,7 @@ class Window(Adw.ApplicationWindow):
             'got=$(printf \'%s\\n\' "$out" | tail -n 1 | tr -d \'\\r\\n\')\n'
             'if [ "$got" != "$1" ]; then\n'
             '  echo "Could not verify persist.waydroid.multi_windows=$1 (got: $out)."\n'
-            '  echo "Waydroid may still be booting or the Bake step has not been run yet."\n'
+            '  echo "Waydroid may still be booting or the Apply system overlay step has not been run yet."\n'
             '  exit 1\n'
             'fi\n'
             'echo "Saved persist.waydroid.multi_windows=$got. Restarting Waydroid..."\n'
@@ -1650,7 +1654,7 @@ class Window(Adw.ApplicationWindow):
                 for step in plan["steps"]:
                     g3.add(status_row(step["title"], "asks for your password" if step.get("root") else "", "info"))
                 for m in plan["manual"]:
-                    g3.add(status_row("By hand afterwards", m, "warn"))
+                    g3.add(status_row("Manual steps", m, "warn"))
                 p.results.append(g3)
             p.expander.set_expanded(False)
 
@@ -1676,11 +1680,11 @@ class Window(Adw.ApplicationWindow):
             if any(step["id"] == "extension" for step in plan["steps"]):
                 state["relogin"] = True
             cmds.append(self.record_installed())
-            tail = ["To do by hand: " + m for m in plan["manual"]] + ["Note: " + n for n in plan["notes"]]
+            tail = ["Manual step: " + m for m in plan["manual"]] + ["Note: " + n for n in plan["notes"]]
             if not plan["steps"]:
                 tail.insert(0, "Nothing to rebuild or reinstall.")
             if tail:
-                cmds.append(Cmd(script='printf "%s\n" "$@"', args=tail, title="what is left"))
+                cmds.append(Cmd(script='printf "%s\n" "$@"', args=tail, title="Summary"))
             self.queue.extend(cmds)
 
         state = {"relogin": False, "phone": None}     # what to ask once the update finished
@@ -1760,7 +1764,7 @@ class Window(Adw.ApplicationWindow):
             d = Adw.AlertDialog(
                 heading="No record of the installed version",
                 body="This install is from before the updater, so Update would run every step: downloads, Prepare, "
-                     "the root services, baking the overlay (GBOS restarts) and the rest.\n\nIf GBOS itself is "
+                     "the root services, applying the system overlay (GBOS restarts), and the rest.\n\nIf GBOS itself is "
                      "current, mark it as up to date first: the phone services, the extension and the phone builds "
                      "are still checked against this copy, and only what differs is updated.")
             d.add_response("cancel", "Cancel")
@@ -1938,7 +1942,7 @@ class Window(Adw.ApplicationWindow):
                  "Your phone is only touched if you tick the box for it, and Android's data (your signed-in Google "
                  "account, installed apps) is never deleted without you choosing it.",
                  "Uninstall…", destructive=True)
-        stage_g = Adw.PreferencesGroup(title="How far")
+        stage_g = Adw.PreferencesGroup(title="Uninstall scope")
         stages = [(1, "Back to the phone link", "remove the GBOS desktop; keep the phone link and the GNOME extension, "
                                                 "as a GNOME Integration install"),
                   (2, "Remove the phone link too", "nothing of GBOS left on this PC (settings and pairing included)"),
@@ -1998,7 +2002,7 @@ class Window(Adw.ApplicationWindow):
             try:
                 pl = json.loads(out)
             except ValueError:
-                p.log.line("could not work out what to remove (exit status %d)" % rc, "bad")
+                p.log.line("could not determine what to remove (exit status %d)" % rc, "bad")
                 return
             st = pl["status"]
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -2050,7 +2054,7 @@ class Window(Adw.ApplicationWindow):
                 if st["full"]:
                     cmds.append(self.session_stop())
                 cmds.append(Cmd(argv=[sys.executable, str(INSTALLER), "uninstall", "root"] + o, root=True,
-                                title="Remove the system parts"))
+                                title="Remove system components"))
                 def user_done(_out, rc):
                     # the user part deleted the settings: from here on this window must not write them back (it
                     # records the step's state as the run finishes, before after() runs; FOUND 2026-12-07)
@@ -2058,7 +2062,7 @@ class Window(Adw.ApplicationWindow):
                         global SETTINGS_GONE
                         SETTINGS_GONE = True
                 cmds.append(Cmd(argv=[sys.executable, str(INSTALLER), "uninstall", "user"] + o,
-                                title="Remove your own parts", on_done=user_done))
+                                title="Remove user components", on_done=user_done))
                 self.run(p, cmds, then=lambda: after(pl["stage"]), mark=False)
             d.choose(self, None, answered)
 
@@ -2082,13 +2086,13 @@ class Window(Adw.ApplicationWindow):
                 self.toast("This is already a phone-link install: choose stage 2 or 3")
                 return
             self.run(p, [Cmd(argv=[sys.executable, str(INSTALLER), "uninstall", "plan", "--json"] + opts("keep"),
-                             capture=True, on_done=confirm, title="Work out what to remove")], mark=False)
+                             capture=True, on_done=confirm, title="Check items to remove")], mark=False)
         p.run_button.connect("clicked", go)
         return p
 
     def page_doctor(self):
         p = Page(self, "doctor", "Health check",
-                 "A read-only look at the whole install: the host, Waydroid, the baked overlay, the host services and, "
+                 "A read-only look at the whole install: the host, Waydroid, the system overlay, the host services and, "
                  "if it is running, Android itself. Everything it flags comes with the command that fixes it. Run it "
                  "any time something seems off, and after updates.",
                  "Run the health check")
@@ -2109,8 +2113,8 @@ class Window(Adw.ApplicationWindow):
             broken = [i for i in items if i["level"] == "fail"]
             warns = [i for i in items if i["level"] == "warn"]
             g = Adw.PreferencesGroup()
-            g.add(status_row("Nothing broken" if not broken else "%d broken" % len(broken),
-                             "%d warning(s), %d fine" % (len(warns), len(items) - len(broken) - len(warns)),
+            g.add(status_row("All checks passed" if not broken else "%d issue(s) found" % len(broken),
+                             "%d warning(s), %d passed" % (len(warns), len(items) - len(broken) - len(warns)),
                              "fail" if broken else "warn" if warns else "ok"))
             p.results.append(g)
             areas = {}
@@ -2120,7 +2124,7 @@ class Window(Adw.ApplicationWindow):
             for area, its in areas.items():
                 bad = [i for i in its if i["level"] in ("fail", "warn")]
                 ex = Adw.ExpanderRow(title=area.capitalize(),
-                                     subtitle=("%d to look at" % len(bad)) if bad else "%d fine" % len(its),
+                                     subtitle=("%d to review" % len(bad)) if bad else "%d passed" % len(its),
                                      expanded=bool(bad))
                 for i in its:
                     ex.add_row(status_row(i["text"], i.get("hint", ""), level_map.get(i["level"], "info")))
