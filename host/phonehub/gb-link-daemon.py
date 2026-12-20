@@ -109,16 +109,24 @@ def _live_offstage_count():
 def get_status():
     absent = gbos_env.integration_only()
     wd_up = False if absent else _waydroid_running()
+    wd_frozen = wd_up and gbos_env.container_frozen()
+    if not absent:
+        gbos_env.sleep_lock_active()            # clear stale gb-sleep.lock after an external unfreeze
     off_n = _live_offstage_count()
     status = {
-        "cds": "disconnected" if wd_up else "stopped",
+        "cds": "sleeping" if wd_frozen else ("disconnected" if wd_up else "stopped"),
         "phone": "none",
         "appcast": "inactive",
         "cast": "off",
         # "absent": a GNOME Integration install, where there is no GBOS to start (the extension hides its items)
-        "waydroid": "absent" if absent else ("running" if wd_up else "stopped"),
+        "waydroid": "absent" if absent else ("frozen" if wd_frozen else ("running" if wd_up else "stopped")),
+        "sleep_mode": False if absent else gbos_env.sleep_mode_enabled(),
         "offstage": off_n,
     }
+    if wd_up:
+        mem_mb = gbos_env.container_mem_mb()
+        if mem_mb is not None:
+            status["gbos_mem_mb"] = mem_mb
     batt = _phone_battery()
     if batt:
         status["battery"] = batt
@@ -126,7 +134,7 @@ def get_status():
         if devices is not None:
             status["devices"] = devices
 
-    if wd_up:
+    if wd_up and not wd_frozen:
         # Check CDS: the keeper publishes the state it checks every 15 s (gb-cds-state); ask the container only when that
         # is stale. This ran a full `dumpsys notification` every 5 s for the GNOME extension.
         cached = _cached_cds_state()
@@ -185,7 +193,7 @@ def get_status():
         status["appcast"] = "off"
     elif off_n > 0:
         status["appcast"] = "live"
-    elif not wd_up:
+    elif not wd_up or wd_frozen:
         status["appcast"] = "ready"
     else:
         status["appcast"] = "idle"
@@ -282,10 +290,159 @@ def _phone_cast_enabled_uncached(phone_ip):
 
 
 _shutdown_lock = threading.Lock()
+_sleep_lock = threading.Lock()
+
+
+def _freeze_container():
+    try:
+        r = subprocess.run(
+            ["gdbus", "call", "--system", "--dest", "id.waydro.Container",
+             "--object-path", "/ContainerManager", "--method", "id.waydro.ContainerManager.Freeze"],
+            capture_output=True, text=True, timeout=10,
+        )
+        return r.returncode == 0
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
+def _unfreeze_container():
+    try:
+        r = subprocess.run(
+            ["gdbus", "call", "--system", "--dest", "id.waydro.Container",
+             "--object-path", "/ContainerManager", "--method", "id.waydro.ContainerManager.Unfreeze"],
+            capture_output=True, text=True, timeout=10,
+        )
+        return r.returncode == 0
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
+def _set_sleep_mode(on):
+    flag = gbos_env.AUTO_SLEEP_FLAG
+    if on:
+        try:
+            os.makedirs(os.path.dirname(flag), exist_ok=True)
+            with open(flag, "w") as f:
+                f.write("1\n")
+        except OSError:
+            pass
+    else:
+        try:
+            os.unlink(flag)
+        except OSError:
+            pass
+
+
+def _write_sleep_lock(state):
+    try:
+        with open(gbos_env.run_path("gb-sleep.lock"), "w") as f:
+            f.write(state + "\n")
+    except OSError:
+        pass
+
+
+def _clear_sleep_lock():
+    try:
+        os.unlink(gbos_env.run_path("gb-sleep.lock"))
+    except OSError:
+        pass
+
+
+def _gbos_has_open_window():
+    """True when any GBOS window/app or App Cast window is open (or when uncertain, fail-safe)."""
+    try:
+        with open(gbos_env.run_path("gb-appcast-windows")) as f:
+            val = f.read().strip()
+        if val and val != "0":
+            return True
+    except OSError:
+        pass
+    try:
+        c = gbos_env.container()
+        r = subprocess.run(
+            ["adb", "-s", c, "shell",
+             'echo "A=$(getprop waydroid.active_apps) W=$(getprop waydroid.open_windows) U=$(am get-current-user 2>/dev/null)"'],
+            capture_output=True, text=True, timeout=3,
+        )
+        if r.returncode != 0 or not r.stdout:
+            return True
+    except (subprocess.SubprocessError, OSError):
+        return True
+    kv = {}
+    for tok in r.stdout.strip().split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            kv[k] = v.strip()
+    if kv.get("U") != "10":
+        return True
+    a = kv.get("A", "")
+    w = kv.get("W", "")
+    return (a not in ("", "none")) or (w not in ("", "0"))
+
+
+def _sleep_gbos_worker(auto=False):
+    try:
+        _write_sleep_lock("entering")
+        # Stop appcast_session.py cleanly before freezing so Frida detaches and ambient does not SIGSEGV on thaw.
+        if subprocess.run(["pgrep", "-f", "[a]ppcast_session.py"], capture_output=True).returncode == 0:
+            subprocess.run(["pkill", "-INT", "-f", "appcast_session.py"], capture_output=True)
+            for _ in range(16):
+                r = subprocess.run(["pgrep", "-f", "[a]ppcast_session.py"], capture_output=True)
+                if r.returncode != 0:
+                    break
+                time.sleep(0.5)
+        if auto and _gbos_has_open_window():
+            print("[gb-link-daemon] auto-sleep cancelled: a GBOS window opened", flush=True)
+            _clear_sleep_lock()
+            return
+        if not auto:
+            try:
+                _run_container_shell("setprop waydroid.active_apps none; service call SurfaceFlinger 1006 >/dev/null 2>&1")
+            except (subprocess.SubprocessError, OSError):
+                pass
+        if not _freeze_container():
+            print("[gb-link-daemon] GBOS sleep: Freeze() failed", flush=True)
+            _clear_sleep_lock()
+        else:
+            _write_sleep_lock("frozen")
+            print("[gb-link-daemon] GBOS sleeping (frozen)", flush=True)
+        _wd_cache["t"] = 0.0
+    except (subprocess.SubprocessError, OSError) as e:
+        print(f"[gb-link-daemon] GBOS sleep error: {e}", flush=True)
+        _clear_sleep_lock()
+    finally:
+        _sleep_lock.release()
+
+
+def _wake_gbos_worker(open_ui=False, disable_sleep_mode=False):
+    try:
+        if disable_sleep_mode:
+            _set_sleep_mode(False)
+        _unfreeze_container()
+        _clear_sleep_lock()
+        for _ in range(15):
+            if not gbos_env.container_frozen():
+                break
+            time.sleep(0.2)
+        _wd_cache["t"] = 0.0
+        print("[gb-link-daemon] GBOS awake", flush=True)
+        if open_ui:
+            _spawn_window(["/usr/bin/waydroid", "show-full-ui"])
+    except (subprocess.SubprocessError, OSError) as e:
+        print(f"[gb-link-daemon] GBOS wake error: {e}", flush=True)
+    finally:
+        _sleep_lock.release()
 
 
 def _shutdown_gbos_worker():
     try:
+        if gbos_env.container_frozen() or os.path.exists(gbos_env.run_path("gb-sleep.lock")):
+            _unfreeze_container()
+            _clear_sleep_lock()
+            for _ in range(15):
+                if not gbos_env.container_frozen():
+                    break
+                time.sleep(0.2)
         try:
             _run_container_shell("svc power shutdown || setprop sys.powerctl shutdown")
         except (subprocess.SubprocessError, OSError):
@@ -560,6 +717,33 @@ def handle_client(conn, addr):
             else:
                 _run_container_shell("setprop waydroid.active_apps none; service call SurfaceFlinger 1006 >/dev/null 2>&1")
                 conn.sendall(b'{"status":"hidden"}\n')
+        elif verb == "SLEEP_GBOS":
+            _set_sleep_mode(True)
+            if not _waydroid_running(max_age=1.0):
+                conn.sendall(b'{"status":"enabled","sleep_mode":true}\n')
+            elif gbos_env.container_frozen():
+                conn.sendall(b'{"status":"already_sleeping","sleep_mode":true}\n')
+            else:
+                if _sleep_lock.acquire(blocking=False):
+                    threading.Thread(target=_sleep_gbos_worker, args=(False,), daemon=True, name="gb-sleep-gbos").start()
+                conn.sendall(b'{"status":"sleeping","sleep_mode":true}\n')
+        elif verb == "WAKE_GBOS":
+            mode = arg.lower()
+            if mode == "open":
+                if not _waydroid_running(max_age=1.0):
+                    conn.sendall((json.dumps({"status": "stopped", "sleep_mode": gbos_env.sleep_mode_enabled()}) + "\n").encode())
+                else:
+                    if _sleep_lock.acquire(blocking=False):
+                        threading.Thread(target=_wake_gbos_worker, args=(True, False), daemon=True, name="gb-wake-gbos").start()
+                    conn.sendall((json.dumps({"status": "waking", "sleep_mode": gbos_env.sleep_mode_enabled()}) + "\n").encode())
+            else:
+                _set_sleep_mode(False)
+                if not _waydroid_running(max_age=1.0):
+                    conn.sendall(b'{"status":"disabled","sleep_mode":false}\n')
+                else:
+                    if _sleep_lock.acquire(blocking=False):
+                        threading.Thread(target=_wake_gbos_worker, args=(False, True), daemon=True, name="gb-wake-gbos").start()
+                    conn.sendall(b'{"status":"waking","sleep_mode":false}\n')
         elif verb == "SHUTDOWN_GBOS":
             if not _waydroid_running(max_age=2.0):
                 conn.sendall(b'{"status":"already_stopped"}\n')
@@ -767,6 +951,9 @@ def _watch_heads_up_loop():
         if not _waydroid_running():
             time.sleep(10)
             continue
+        if gbos_env.sleep_lock_active():
+            time.sleep(3)
+            continue
         c = gbos_env.container()
         try:
             subprocess.run(["adb", "connect", c], capture_output=True, timeout=5)
@@ -892,6 +1079,33 @@ def _apps_sync_loop():
         time.sleep(60)
 
 
+def _auto_sleep_loop():
+    """While Auto sleep is on, put GBOS back to sleep after 15 s with no open GBOS windows."""
+    idle_since = None
+    while True:
+        time.sleep(5)
+        try:
+            if (not gbos_env.sleep_mode_enabled()
+                    or not _waydroid_running()
+                    or gbos_env.container_frozen()
+                    or gbos_env.sleep_lock_active()):
+                idle_since = None
+                continue
+            if _gbos_has_open_window():
+                idle_since = None
+                continue
+            now = time.monotonic()
+            if idle_since is None:
+                idle_since = now
+            elif now - idle_since >= 15.0:
+                if _sleep_lock.acquire(blocking=False):
+                    print("[gb-link-daemon] auto-sleep: no open GBOS windows for 15s; putting GBOS back to sleep", flush=True)
+                    threading.Thread(target=_sleep_gbos_worker, args=(True,), daemon=True, name="gb-auto-sleep").start()
+                    idle_since = None
+        except Exception as e:
+            print(f"[gb-link-daemon] auto-sleep watch: {e}", flush=True)
+
+
 def main():
     global _continuity
     dock = gb_continue_dock.ContinueDock(
@@ -903,6 +1117,7 @@ def main():
     )
     _continuity.start()
     threading.Thread(target=_watch_heads_up_loop, daemon=True, name="gb-heads-up-watch").start()
+    threading.Thread(target=_auto_sleep_loop, daemon=True, name="gb-auto-sleep-watch").start()
     threading.Thread(target=_serve_bridge, daemon=True, name="gb-link-daemon-bridge").start()
     threading.Thread(target=_rearm_server_loop, daemon=True, name="gb-rearm-watch").start()
     threading.Thread(target=_apps_sync_loop, daemon=True, name="gb-apps-sync-watch").start()

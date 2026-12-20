@@ -73,12 +73,21 @@ for l in subprocess.run(['ip','-4','-o','addr'],capture_output=True,text=True).s
 }
 
 wait_container() {
-  until { [ -n "$ADB_FIXED" ] || ADB_ADDR=$(gb_container); }; adb connect "$ADB_ADDR" 2>&1 | grep -q -E "connected to|already connected" \
+  until ! gb_sleep_active \
+        && { [ -n "$ADB_FIXED" ] || ADB_ADDR=$(gb_container); } \
+        && adb connect "$ADB_ADDR" 2>&1 | grep -q -E "connected to|already connected" \
         && [ "$(A shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] \
         && [ "$(A shell am get-current-user 2>/dev/null | tr -d '\r')" = 10 ] \
         && [ -n "$(A shell pidof com.google.android.gms 2>/dev/null | tr -d '\r')" ]; do
+    if gb_sleep_active; then
+      [ "${SLEEP_LOGGED:-0}" = 1 ] || log "GBOS is sleeping (frozen) — standing down"
+      SLEEP_LOGGED=1
+    else
+      SLEEP_LOGGED=0
+    fi
     sleep 5
   done
+  SLEEP_LOGGED=0
 
   # Wait for fake Wi-Fi to settle
   local w
@@ -556,6 +565,13 @@ check_cds_version() {   # once per keeper start, after the container is reachabl
 }
 
 while true; do
+  if gb_sleep_active; then
+    [ "${SLEEP_LOGGED:-0}" = 1 ] || log "GBOS is sleeping (frozen) — standing down"
+    SLEEP_LOGGED=1
+    sleep 5
+    continue
+  fi
+  SLEEP_LOGGED=0
   wait_container
   reset_backoff_on_new_boot
   check_cds_version

@@ -445,8 +445,15 @@ on_signal() {
 }
 
 supervise() {
-    local phone fails=0 delay=5 watch="" fresh=0 outcome nmfails=0
+    local phone fails=0 delay=5 watch="" fresh=0 outcome nmfails=0 sleep_logged=0
     while :; do
+        if gb_sleep_active; then
+            [ "$sleep_logged" = 1 ] || log "GBOS is sleeping (frozen) — standing down"
+            sleep_logged=1
+            sleep 3
+            continue
+        fi
+        sleep_logged=0
         if ! wait_boot; then sleep 30; continue; fi
         ensure_frida
         # Order matters, and a restart after a container reboot is where it bites: CDS has to be given
@@ -475,6 +482,13 @@ supervise() {
         # failure) — the process is fine, the picture is simply never fed.
         while :; do
             sleep 5
+            if gb_sleep_active; then
+                log "GBOS entering sleep — stopping session cleanly"
+                stop_session
+                release_lock
+                outcome=sleeping
+                break
+            fi
             if [ "$FRAMES_OK" = 0 ] && frames_since_start; then
                 FRAMES_OK=1
                 log "stream is live (frames fed)"
@@ -531,6 +545,12 @@ supervise() {
             local gone=0
             while :; do
                 sleep 10
+                if gb_sleep_active; then
+                    log "GBOS entering sleep while idle — stopping session cleanly"
+                    stop_session
+                    release_lock
+                    break
+                fi
                 if [ -n "$SESS_PID" ] && ! kill -0 "$SESS_PID" 2>/dev/null; then
                     log "session exited while idle"
                     break
@@ -558,6 +578,13 @@ supervise() {
                     break
                 fi
             done
+            release_lock
+            fresh=0
+            continue
+        fi
+
+        if [ "$outcome" = sleeping ]; then
+            [ -n "$watch" ] && { kill "$watch" 2>/dev/null; watch=""; }
             release_lock
             fresh=0
             continue

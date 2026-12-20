@@ -256,13 +256,64 @@ def plan(conf):
     print("ipvlan module:", "loaded" if os.path.isdir("/sys/module/ipvlan") else "not loaded (will be modprobe'd)")
 
 
+WAYDROID_CGROUP = "/sys/fs/cgroup/lxc.payload.waydroid"
+
+
+def _container_frozen():
+    try:
+        with open(WAYDROID_CGROUP + "/cgroup.freeze") as f:
+            return f.read().strip() == "1"
+    except OSError:
+        return False
+
+
+def _cgroup_mem_bytes():
+    try:
+        with open(WAYDROID_CGROUP + "/memory.current") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _reclaim_frozen():
+    """Proactively reclaim cold pages from the frozen Waydroid cgroup into zram/swap."""
+    start = _cgroup_mem_bytes()
+    if start is None:
+        return
+    cur = start
+    for _ in range(4):
+        if not _container_frozen() or cur < 350 * 1048576:
+            break
+        try:
+            with open(WAYDROID_CGROUP + "/memory.reclaim", "w") as f:
+                f.write("512M")
+        except OSError:
+            pass
+        after = _cgroup_mem_bytes()
+        if after is None:
+            break
+        freed_mb = (cur - after) // 1048576
+        cur = after
+        if freed_mb < 32:
+            break
+    log.info("container frozen: reclaimed %d MB (%d -> %d MB)", (start - cur) // 1048576, start // 1048576, cur // 1048576)
+
+
 def run(conf):
     data_dir = find_data_dir(conf)
     lan_only = conf.get("GATEWAY_MODE", "none") != "full"
     cur = None                                       # {"up","ip","pid","body"} of the configuration in place
+    reclaimed = False
     while True:
         try:
             up, pid = uplink(conf), container_pid()
+            if pid and _container_frozen():
+                if not reclaimed:
+                    _reclaim_frozen()
+                    reclaimed = True
+                time.sleep(2)
+                continue
+            reclaimed = False
             # The whole uplink is compared, not just the card: the laptop put to sleep at home and woken at work on the
             # same Wi-Fi card can be on the new network before this loop ever sees it go away. eth1 then kept its home
             # address on the work network and GBOS could not reach the phone (MEASURED 2026-12-19).
