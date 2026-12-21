@@ -30,6 +30,13 @@ pm disable com.android.desktop.sar 2>/dev/null || true
 pm disable-user --user 0  com.android.desktop.sar 2>/dev/null || true
 pm disable-user --user 10 com.android.desktop.sar 2>/dev/null || true
 
+# Hardware/OTA services that cannot run in Waydroid (OTA updater, Dynamic System Updates/GSI,
+# and hardware battery/display diagnostics) wake on both user 0 and user 10 every boot.
+for pkg in com.google.android.desktop.lion.updater com.android.dynsystem com.android.devicediagnostics; do
+    pm disable-user --user 0  "$pkg" 2>/dev/null || true
+    pm disable-user --user 10 "$pkg" 2>/dev/null || true
+done
+
 # Google's flag sync (GMS) flipped DeviceConfig profcollect_native_boot/enabled to true. With it on, system_server starts
 # ProfcollectForwardingService, whose onBootPhase(500) calls UsbManager.getCurrentFunctions(); UsbService only has a
 # device manager if /sys/class/android_usb exists, which it doesn't in the container -> IllegalStateException ->
@@ -53,6 +60,9 @@ settings put secure  attentive_timeout -1
 settings put global  stay_on_while_plugged_in 7
 dumpsys deviceidle disable
 input keyevent 224   # KEYCODE_WAKEUP in case it is already asleep at boot_completed
+# The Android 17 compositor also presses KEY_SLEEP once the GBOS window has been unfocused for 10 s (default), which
+# locks GBOS every time you switch to another window. 0 turns that off. Only set when unset, so it can be changed.
+[ -n "$(getprop persist.waydroid.unfocused_doze_ms)" ] || setprop persist.waydroid.unfocused_doze_ms 0
 
 # lmkd was panicking under memory pressure: swap_free_low_percentage defaults to 10%, and with a ~47GB
 # swap (zram+disk+build) that demanded ~4.7GB FREE swap at all times. The moment the heavy Google sign-in
@@ -65,6 +75,14 @@ device_config put lmkd_native thrashing_limit 100
 device_config put lmkd_native thrashing_limit_critical 100
 device_config put lmkd_native swap_util_max 100
 setprop lmkd.reinit 1
+
+# Android keeps up to 1024 apps cached in the background by default. Every app that wakes at boot to refresh a widget
+# or reschedule work stays resident: about 100 processes and 1.5 GB, plus the kernel memory for their stacks and
+# page tables. Android only starts trimming 10 minutes after boot. Measured on an 8 GB machine: 97 processes / 4.9 GB
+# a few minutes after boot, 26 / 3.8 GB once trimmed. (Android sets the limit for empty processes to half of this.)
+# Needs the flag sync freeze above, or Google's flag sync could put the default back. Undo: device_config delete
+# activity_manager max_cached_processes
+device_config put activity_manager max_cached_processes 50
 
 # WebView flags (read from this file because build.prop sets ro.debuggable=1). Multi-process WebView 158 with
 # --no-sandbox + NetworkServiceInProcess: Google sign-in reaches the password page AND the Claude Android app runs.
@@ -81,8 +99,10 @@ if [ -f /system/etc/fix-ui.js ] && ! cmp -s /system/etc/fix-ui.js /data/local/tm
     cp /system/etc/fix-ui.js /data/local/tmp/fix-ui.js
     chmod 0666 /data/local/tmp/fix-ui.js
 fi
-touch /data/local/tmp/unlock.log /data/local/tmp/fix-ui.out /data/local/tmp/cmd.sh /data/local/tmp/cmd.out
-chmod 0666 /data/local/tmp/unlock.log /data/local/tmp/fix-ui.out /data/local/tmp/cmd.sh /data/local/tmp/cmd.out 2>/dev/null || true
+for _f in unlock.log fix-ui.out cmd.sh cmd.out; do
+    [ -f "/data/local/tmp/$_f" ] || touch "/data/local/tmp/$_f"
+    chmod 0666 "/data/local/tmp/$_f" 2>/dev/null || true
+done
 settings put global webview_multiprocess 0   # also ask WebView not to use a separate render process
 
 # Select the upstream Chromium WebView (com.android.webview, baked into /system_ext/app by gbos-overlay.sh).

@@ -18,7 +18,7 @@ the page's **Output** pane first, so nothing happens out of sight. Steps that ne
 normal system dialog. Close it whenever you like: it remembers where you were. Leave **Show in the app drawer** on
 (first page) to open it later as **GBOS Experience**, for Update and the health check.
 
-## What to install
+## Installation mode
 
 The first page asks for the install type:
 
@@ -85,7 +85,7 @@ Android for the first time (a few minutes). It asks you to type **reset** before
   <img alt="The Reset Waydroid confirmation, with reset typed into the box" src="../assets/screenshots/05-build-confirm-light.png" width="760">
 </picture>
 
-## 6. Bake the overlay
+## 6. Apply system overlay
 
 Installs everything that makes GBOS work on top of the image: the WebView, services, boot scripts, apps and the Phone
 Hub widget. It never touches your data, and it is also how updates are applied later. **The first boot afterwards is
@@ -96,13 +96,15 @@ the built system image once Waydroid holds its copy. It lists everything, with s
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/06-bake-dark.png">
-  <img alt="The bake page with the overlay written and Waydroid starting" src="../assets/screenshots/06-bake-light.png" width="760">
+  <img alt="The Apply system overlay page with the overlay written and Waydroid starting" src="../assets/screenshots/06-bake-light.png" width="760">
 </picture>
 
 ## 7. Host services
 
 Gives Android Wi-Fi and a presence on your network (Phone Hub needs both) and, with Phone Hub on, installs its services
-on your PC. Switch on **Share the Bluetooth adapter** if you want Android to use your PC's Bluetooth. On GNOME, leave
+on your PC. Switch on **Share the Bluetooth adapter** if you want Android to use your PC's Bluetooth. **Shared folder**
+(on by default) adds a "GBOS Shared" folder to your home folder that GBOS's Files app and file picker show too: the same
+files on both sides, nothing copied. Inside GBOS only the file picker reaches it, not other apps directly. On GNOME, leave
 **Phone Hub in the GNOME top bar** on to install the extension (on Wayland it appears after you log out and back in).
 Leave **Open the phone link only on networks you trust** on too: it adds a firewall rule for the phone-link ports. The
 network you are on at that moment is trusted, so run this step at home. When you later join a new network a
@@ -218,4 +220,4 @@ You see everything a stage removes before confirming. The phone is only touched 
 data is only deleted if you choose it.
 
 The screenshots are the real installer, showing output from a real install on the developer's machine (home folders
-renamed). They are from an earlier version; the What to install, Update and Uninstall pages are not pictured.
+renamed). They are from an earlier version; the Installation mode, Update and Uninstall pages are not pictured.

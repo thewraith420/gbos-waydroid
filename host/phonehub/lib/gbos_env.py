@@ -87,6 +87,58 @@ def container_running():
     return False
 
 
+WAYDROID_CGROUP = "/sys/fs/cgroup/lxc.payload.waydroid"
+
+
+def container_frozen():
+    """True while GBOS's container is running and frozen via cgroup v2 freeze."""
+    if not container_running():
+        return False
+    try:
+        with open(WAYDROID_CGROUP + "/cgroup.freeze") as f:
+            return f.read().strip() == "1"
+    except OSError:
+        return False
+
+
+def container_mem_mb():
+    """Current cgroup memory usage of the Waydroid container in MB, or None if unavailable."""
+    try:
+        with open(WAYDROID_CGROUP + "/memory.current") as f:
+            return int(f.read().strip()) // 1048576
+    except (OSError, ValueError):
+        return None
+
+
+AUTO_SLEEP_FLAG = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "gbos", "auto-sleep")
+
+
+def sleep_mode_enabled():
+    """True when the user has enabled sticky Auto sleep mode."""
+    return os.path.exists(AUTO_SLEEP_FLAG)
+
+
+def sleep_lock_active(stale_after=15.0):
+    """True while GBOS is frozen or entering sleep. Clears gb-sleep.lock immediately after external thaw."""
+    if container_frozen():
+        return True
+    p = run_path("gb-sleep.lock")
+    try:
+        with open(p) as f:
+            state = f.read().strip()
+        age = time.time() - os.path.getmtime(p)
+    except OSError:
+        return False
+    if state.startswith("frozen") or age > stale_after:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+        return False
+    return True
+
+
 LEASE_FILES = ("/var/lib/misc/dnsmasq.waydroid0.leases", "/var/lib/dnsmasq/dnsmasq.waydroid0.leases")
 
 

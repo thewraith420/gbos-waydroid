@@ -43,6 +43,17 @@ service trusty_security_protected_vm_launcher /system/bin/true
 on early-init
     setprop ro.bpf.kver_override 6.12.0
 
+# lmkd treats swap as zram and so counts no more free swap than there is free RAM. On a PC with a swap partition that
+# reads as "out of swap" with tens of GB free, and it kills apps all through startup. 0 = use the real free swap.
+on early-init
+    setprop ro.lmk.swap_compression_ratio 0
+
+# Android's init mounts the kernel's list of FUSE connections, and vold aborts every connection on it when the framework
+# starts. The list is the whole machine's, so each GBOS boot also cut off the PC's own FUSE mounts: the GNOME network folder
+# (gvfs), the Flatpak file portal, AppImages. Take the list away again before vold runs; with an empty folder it aborts nothing.
+on init
+    umount /sys/fs/fuse/connections
+
 # netd's one-shot setup: same as /system/etc/init/netd.rc but without reboot_on_failure,
 # so a failure doesn't take the container down while we debug it.
 service netd1shot /system/bin/netd oneshot
@@ -92,11 +103,12 @@ on early-init
 # Single-window vs multi-window mode: unset defaults to false (handled by gb-surfaceflinger.sh and
 # hwcomposer), so `waydroid prop set persist.waydroid.multi_windows true` persists across reboots.
 
-# Touchpad two-finger scroll: hwcomposer only emits wheel events when scroll_sensitivity is set (it is
-# empty/off by default), so without this the host's two-finger scroll never reaches Android. Set a
-# sane default here so it survives a fresh /data. reverse_scrolling=false = content follows fingers.
+# Touchpad two-finger scroll: hwcomposer turns it into a one-finger swipe on the touchscreen device, moving
+# scroll_sensitivity x display scale pixels per scroll step (read as a whole number). 10 is the speed the input
+# bridge used to make out of 1 by multiplying every touch position, which also made real fingers on a touchscreen
+# move 10 times too far. Set at every boot (not stored in /data). reverse_scrolling=false = content follows fingers.
 on early-init
-    setprop persist.waydroid.scroll_sensitivity 1.0
+    setprop persist.waydroid.scroll_sensitivity 10
     setprop persist.waydroid.reverse_scrolling false
 
 # Force GPU (CLIENT) composition instead of hwcomposer overlays in single-window mode.
@@ -105,12 +117,20 @@ on early-init
 on early-init
     setprop debug.sf.disable_hwc_overlays 1
 
+# Rounded window corners: on the newer Googlebook image an app inside a rounded desktop window is drawn by SurfaceFlinger
+# (the composer cannot round corners), into the one full-screen picture that only the full GBOS window shows. In
+# multi-window mode each app gets its own PC window from its own layers, so its content was missing: only the title bar
+# came through. Square corners keep the layers the composer's. SystemUI reads this when it starts. The window shadow
+# stays on: the shadowed task layer is what tells libgb-sf-waydroid.so which task a window belongs to (without it a new
+# window's first frames got a made-up task id and left a second, frozen window behind).
 on property:persist.waydroid.multi_windows=true
     setprop debug.sf.disable_hwc_overlays 0
     setprop waydroid.blacklist_apps com.google.android.apps.nexuslauncher:com.android.launcher3
+    setprop persist.wm.debug.desktop_use_rounded_corners false
 
 on property:persist.waydroid.multi_windows=false
     setprop debug.sf.disable_hwc_overlays 1
+    setprop persist.wm.debug.desktop_use_rounded_corners true
 
 # Wrap surfaceflinger so libgb-sf-waydroid.so is LD_PRELOADed only when multi_windows or sf_layer_names is enabled.
 service surfaceflinger /system/bin/sh /system/bin/gb-surfaceflinger.sh
@@ -153,39 +173,28 @@ on early-init
 
 # We run ro.zygote=zygote64 (64-bit only; the Googlebook system has no 32-bit libs/linker). But the
 # framework always has a secondary-zygote socket address, and ActivityManagerService.finishBooting ->
-# ZygoteProcess.bootCompleted() connects to /dev/socket/zygote_secondary to notify it; with no secondary
-# zygote that connect throws -> FATAL on the android.display thread -> system_server crashes right as it
-# finishes booting (the "almost reaches desktop then restarts" loop). Provide a secondary zygote that is
-# just a second 64-bit app_process64 (no --start-system-server): it's never used for forking (abilist32
-# is empty, so no 32-bit app is ever routed to it), it only needs to exist so bootCompleted succeeds.
-service zygote_secondary /system/bin/app_process64 -Xzygote /system/bin --zygote --socket-name=zygote_secondary --enable-lazy-preload
+# ZygoteProcess.bootCompleted() / USAP / denylist hooks connect to /dev/socket/zygote_secondary; with no secondary
+# zygote that connect throws. Serve the tiny wire protocol in native C (~12 KB RSS instead of a second 32.5 MB ART VM),
+# returning "none" for --query-abi-list and 0 for control commands so all apps still fork from primary zygote64.
+service zygote_secondary /system/bin/gb-zygote-stub
     class main
-    priority -20
     user root
-    group root readproc reserved_disk
+    group root system
     socket zygote_secondary stream 660 root system
     socket usap_pool_secondary stream 660 root system
-    task_profiles ProcessCapacityHigh MaxPerformance
 
-# Present the full Android display as one host Wayland window as soon as SurfaceFlinger is up, not at
-# boot_completed. In single-window mode Waydroid only holds a persistent on-screen window while
-# waydroid.active_apps is set; gating it on boot_completed meant nothing stayed on screen during boot
-# (just a flash of the boot animation). Setting it at surfaceflinger-start lets the boot animation and
-# every pre-boot_completed screen (e.g. the setup wizard) actually show.
-on property:init.svc.surfaceflinger=running
+# Present the full Android display as one host Wayland window as soon as SurfaceFlinger is up,
+# whenever Waydroid was started in the foreground (`waydroid show-full-ui` sets
+# waydroid.background_start=false; `waydroid session start` sets true). Even when
+# persist.waydroid.multi_windows=true, starting in full_ui_mode ("Waydroid") lets the boot
+# animation, login/lockscreen, and desktop render seamlessly in one window with no black flash;
+# launching individual apps via `waydroid app launch` still switches waydroid.active_apps to the
+# package name (multi_window_mode).
+on property:init.svc.surfaceflinger=running && property:waydroid.background_start=false
     setprop waydroid.active_apps Waydroid
 
-# In hwcomposer.waydroid.so, "none" selects closed_mode (hides all windows), "Waydroid" selects full_ui_mode,
-# and any other value selects multi_window_mode when persist.waydroid.multi_windows=true so the login screen
-# and launched apps open immediately (closing all windows transitions back to "none" until the next launch).
-on property:init.svc.surfaceflinger=running && property:persist.waydroid.multi_windows=true
-    setprop waydroid.active_apps multi
-
-on property:sys.boot_completed=1
+on property:sys.boot_completed=1 && property:waydroid.background_start=false
     setprop waydroid.active_apps Waydroid
-
-on property:sys.boot_completed=1 && property:persist.waydroid.multi_windows=true
-    setprop waydroid.active_apps multi
 
 # input-bridge: Waydroid's hwcomposer writes host keyboard/mouse/touch as struct input_event streams to
 # /dev/input/wl_*_events, but stock Googlebook EventHub can't read those (not evdev -> ENOTTY -> skipped,
@@ -315,7 +324,7 @@ on zygote-start
 # before AudioFlinger ever initializes -> media.audio_flinger never registers -> AudioService.<init>
 # hangs 65s in muteMicrophone() -> Watchdog kills system_server. Run it as root with no capability/
 # rtprio lines (root already holds the caps the container grants); it then reaches onFirstRef and
-# brings up AudioFlinger via the passthrough audio HAL (see gbos-image.sh manifest rewrite).
+# brings up AudioFlinger. The audio HAL itself comes from the vendor image (an APEX) and talks to the host's PulseAudio.
 service audioserver /system/bin/audioserver
     override
     class core
@@ -323,10 +332,6 @@ service audioserver /system/bin/audioserver
     group audio camera drmrpc media mediadrm net_bt net_bt_admin net_bw_acct wakelock
     ioprio rt 4
     task_profiles ProcessCapacityHigh HighPerformance
-    # The audio HAL (audio.primary.waydroid) opens the ALSA "pulse" PCM through libasound, whose compiled-in plugin
-    # directory is the 32-bit path /vendor/lib/hw/ (there only a 32-bit plugin exists, which a 64-bit process cannot
-    # load -> snd_pcm_open fails with ENOENT). The 64-bit plugins are in /vendor/lib64/hw.
-    setenv ALSA_PLUGIN_DIR /vendor/lib64/hw
 
 # installd (class main) races /data preparation at boot and crashes on first start; system_server
 # then blocks on it (StorageStats/PackageManager time out) and the Watchdog kills system_server.
@@ -379,6 +384,16 @@ service vendor.bluetooth-1-1 /system/bin/sh /system/bin/gb-bthal.sh
     class hal
     user root
     group root bluetooth
+
+# desktop-sar-service is persistent="true", so pm disable in gb-firstboot.sh cannot prevent ActivityManager
+# from launching it (~26 MB RSS, retrying missing IDesktopWifiExt every 5 s). Hide its folder before zygote starts.
+on post-fs-data
+    mkdir /dev/gb-empty 0555 root root
+    mount none /dev/gb-empty /system_ext/priv-app/desktop-sar-service bind
+
+# The Android 17 vendor image's sensors HAL invents sensors: run without any. See /system/bin/gb-nosensors.sh.
+on post-fs-data
+    exec - root root -- /system/bin/sh /system/bin/gb-nosensors.sh
 
 # Fake Wi-Fi (HAL stub + wificond stub), see /system/bin/gb-wifi.sh. Registers IWifi/default (declared in
 # /vendor/etc/vintf/manifest/android.hardware.wifi.xml) and wifinl80211 so Android's Wi-Fi service can reach "enabled".

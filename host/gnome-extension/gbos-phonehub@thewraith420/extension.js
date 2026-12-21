@@ -17,6 +17,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {DeskWidgets} from './deskWidgets.js';
 import {CallSection, CallDialog, stopPairWatch} from './phoneCalls.js';
+import {TouchScroller, HOLD_MS} from './touchScroll.js';
 
 const DEFAULT_BRIDGE_IP = '127.0.0.1';
 // The PIN prompt, offered to the phone-link scripts (the Continue launcher, notification clicks), which cannot show a
@@ -372,6 +373,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         this._pinRenderId = 0;
         this._appsDir = _resolveAppsDir();
         this._appsMtime = -1;
+        this._touchScroll = new TouchScroller();   // finger scrolling for the menu and the apps grid
 
         // Top bar indicator: phone icon + live status dot
         const panelBox = new St.BoxLayout({
@@ -408,6 +410,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         else
             this._menuScroll.add_child(this._menuSection.actor);
         this.menu.box.add_child(this._menuScroll);
+        this._touchScroll.track(this._menuScroll);
         // a pinned app dragged out of the Pinned row and dropped anywhere else in the menu is unpinned (the drag shows
         // it faded while it is outside the row); every other drag dropped here just snaps back
         this._menuScroll._delegate = {
@@ -770,6 +773,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         else
             this._appsScroll.add_child(this._appsRows);
         appsSection.add_child(this._appsScroll);
+        this._touchScroll.track(this._appsScroll);
         this._showAppsGrid(false);
 
         appsItem.add_child(appsSection);
@@ -782,11 +786,16 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             this.menu.close();
             fn();
         };
+        this._gbosFrozen = false;
+        this._gbosRunning = false;
+        this._sleepMode = false;
         this._desktopItem = new GbosActionButton('Open GBOS', 'computer-symbolic',
             closeThen(() => this._openFullDesktop()));
         this._closeDesktopItem = new GbosActionButton('Close UI', 'window-close-symbolic',
             closeThen(() => this._closeDesktopUi()));
-        this._shutdownGbosItem = new GbosActionButton('Shut down GBOS', 'system-shutdown-symbolic',
+        this._sleepGbosItem = new GbosActionButton('Auto sleep', 'weather-clear-night-symbolic',
+            closeThen(() => this._toggleSleepGbos()));
+        this._shutdownGbosItem = new GbosActionButton('Shut down', 'system-shutdown-symbolic',
             closeThen(() => this._shutdownGbos()));
 
         // Ring my phone: alarm sound at full volume, even on silent, for up to 30 s (click again to stop).
@@ -802,7 +811,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         const actionsItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
         const actions = new St.BoxLayout({style_class: 'gbos-actions', x_expand: true});
         actions.layout_manager.homogeneous = true;
-        [this._desktopItem, this._closeDesktopItem, this._shutdownGbosItem, this._ringItem, this._widgetItem]
+        [this._desktopItem, this._closeDesktopItem, this._sleepGbosItem, this._shutdownGbosItem, this._ringItem, this._widgetItem]
             .forEach(b => actions.add_child(b));
         actionsItem.add_child(actions);
         this._menuSection.addMenuItem(actionsItem);
@@ -1078,7 +1087,10 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             getDragActor: () => _appIcon(iconPath),
             getDragActorSource: () => icon,
         };
-        const draggable = DND.makeDraggable(btn);
+        // By touch, a finger held still for HOLD_MS before it moves drags the tile (as in GNOME's app grid); a quick swipe
+        // scrolls the grid instead (touchScroll.js). A mouse drags at once, as before.
+        const draggable = DND.makeDraggable(btn, {timeoutThreshold: HOLD_MS});
+        this._touchScroll.track(btn);
         draggable.connect('drag-begin', () => {
             this._setPinDragging(true);
             this._markDragGrab();
@@ -1591,18 +1603,31 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             const phoneSuffix = rawPhone && rawPhone !== 'none' ? ` (${rawPhone})` : '';
             // 'absent': a GNOME Integration install (phone link only, no GBOS): its GBOS items are hidden.
             const gbosAbsent = waydroid === 'absent';
+            const gbosFrozen = waydroid === 'frozen';
             const gbosRunning = waydroid === 'running';
-            if (this._desktopItem)
+            const sleepMode = Boolean(data.sleep_mode);
+            this._gbosFrozen = gbosFrozen;
+            this._gbosRunning = gbosRunning;
+            this._sleepMode = sleepMode;
+            if (this._desktopItem) {
                 this._desktopItem.visible = !gbosAbsent;
+                this._desktopItem.titleLabel.text = gbosFrozen ? 'Wake GBOS' : 'Open GBOS';
+            }
             this._closeDesktopItem?.setSensitive(gbosRunning);
-            this._shutdownGbosItem?.setSensitive(gbosRunning);
+            if (this._sleepGbosItem) {
+                this._sleepGbosItem.visible = !gbosAbsent;
+                this._sleepGbosItem.setSensitive(!gbosAbsent);
+                this._sleepGbosItem.setActive(sleepMode || gbosFrozen);
+                this._sleepGbosItem.titleLabel.text = 'Auto sleep';
+            }
+            this._shutdownGbosItem?.setSensitive(gbosRunning || gbosFrozen);
             if (this._closeDesktopItem)
                 this._closeDesktopItem.visible = !gbosAbsent;
             if (this._shutdownGbosItem)
                 this._shutdownGbosItem.visible = !gbosAbsent;
-            const gbosOff = gbosAbsent ? '' : ' \u2022 GBOS Off';
+            const gbosOff = gbosAbsent ? '' : (gbosFrozen ? ' \u2022 GBOS Sleeping' : ' \u2022 GBOS Off');
 
-            if (waydroid === 'stopped' || gbosAbsent) {
+            if (waydroid === 'stopped' || gbosFrozen || gbosAbsent) {
                 if (cast === 'on' && offstage > 0) {
                     this._setDotClass('gbos-dot-live');
                     this._titleLabel.text = 'Phone \u2022 Direct Live';
@@ -2095,6 +2120,14 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
 
     _openFullDesktop() {
         this.menu.close();
+        if (this._gbosFrozen) {
+            this._subLabel.text = 'Waking GBOS\u2026';
+            this._sendDaemonCommand('WAKE_GBOS open', () => {
+                if (!this._destroyed)
+                    this._schedulePostOpenRefresh();
+            });
+            return;
+        }
         try {
             const launcher = new Gio.SubprocessLauncher({
                 flags: Gio.SubprocessFlags.NONE,
@@ -2102,6 +2135,22 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             launcher.spawnv(['waydroid', 'show-full-ui']);
         } catch (e) {
             logError(e, 'gbos-phonehub: failed to launch waydroid show-full-ui');
+        }
+    }
+
+    _toggleSleepGbos() {
+        if (this._sleepMode || this._gbosFrozen) {
+            this._subLabel.text = 'Auto sleep off';
+            this._sendDaemonCommand('WAKE_GBOS off', () => {
+                if (!this._destroyed)
+                    this._schedulePostOpenRefresh();
+            });
+        } else {
+            this._subLabel.text = this._gbosRunning ? 'Putting GBOS to sleep\u2026' : 'Auto sleep on';
+            this._sendDaemonCommand('SLEEP_GBOS', () => {
+                if (!this._destroyed)
+                    this._schedulePostOpenRefresh();
+            });
         }
     }
 

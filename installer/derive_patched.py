@@ -50,8 +50,6 @@ OUTPUTS = {
                                 [("srcdst", "patch-vold-subdirs.py")],
                                 "465d8b17939b8069328614e47d6569a0448c421db2750a0cb681d282b115c547"),
     # Unpatched stock inputs that gbos-overlay.sh patches itself (in-line); no steps, only extraction + pin.
-    "libaudiohal-7.1.orig.so": (("erofs", "/system/lib64/libaudiohal@7.1.so"), [],
-                                "0e87e32567a9df8e7a047804160e7058b19bcf15861c90be5f2aa74f181b4fa5"),
     "libinputflinger.orig.so": (("erofs", "/system/lib64/libinputflinger.so"), [],
                                 "155021cdecf3288e7454d721d47a6d3bd2ff6d58830602bf9399f08b367fda39"),
     "bpfloader-gb": (("erofs", "/system/bin/bpfloader"),
@@ -60,7 +58,7 @@ OUTPUTS = {
     # Needs java + smali/baksmali 2.5.2 in --tools (rewrites classes.dex; reproducible single-threaded).
     "services-gb.jar": (("erofs", "/system/framework/services.jar"),
                         [("srcdst", "patch-services-cdm-race.py")],
-                        "f77e335989574a19eb4a295354e3514561fcd882b638234399d5eee1a08a14db"),
+                        "e1e3a66fc351c343c7d1c68ec41fb789e27f8c85a1ca47a023cc5b043a4636e8"),
 }
 
 

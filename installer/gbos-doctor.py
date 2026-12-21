@@ -212,9 +212,9 @@ def check_waydroid(a):
 
 BAKED = [
     "product/app/WebViewGoogle/WebViewGoogle.apk", "system_ext/app/ServiceabilityStub/ServiceabilityStub.apk",
-    "vendor/etc/vintf/manifest.xml", "system_ext/etc/init/zzz-googlebook-waydroid.rc", "system/bin/gb-firstboot.sh",
+    "system_ext/etc/init/zzz-googlebook-waydroid.rc", "system/bin/gb-firstboot.sh",
     "system/bin/unlock-signin", "system/bin/input-bridge", "system/lib64/libselinux.so",
-    "system/lib64/libaudiohal@7.1.so", "system/lib64/libinputflinger.so", "system/etc/audioctl.apk",
+    "system/lib64/libinputflinger.so", "system/etc/audioctl.apk",
     "system/bin/gb-wifi.sh", "system/etc/fakewifi.apk", "system/etc/bthal.apk", "product/overlay/GbLanWifiOverlay.apk",
 ]
 # Baked by gbos-overlay.sh only when Prepare built them (v0.2.0 and later); reported on their own, so an older work folder
@@ -223,6 +223,8 @@ BAKED_V02 = {
     "system/bin/gb-surfaceflinger.sh": "multi-window mode", "system/lib64/libgb-sf-waydroid.so": "multi-window mode",
     "system/bin/gb-hwcomposer.sh": "multi-window mode", "vendor/lib64/libgb-hwc-waydroid.so": "multi-window mode",
     "system/bin/gb-helpers.sh": "multi-window mode and Continue On", "system/etc/gb-helpers.jar": "multi-window mode and Continue On",
+    "system/lib64/berberis/arm64/libnative_bridge_vdso.so": "the ARM app fix",
+    "system_ext/app/GbShared/GbShared.apk": "the shared folder",
 }
 
 
@@ -243,26 +245,26 @@ def check_overlay(a):
     lower = P(WAYDROID + "/overlay")
     upper = P(WAYDROID + "/overlay_rw/system")
     if not os.path.isdir(lower):
-        warn("overlay", "nothing has been baked yet (%s/overlay missing)" % WAYDROID, "stop Waydroid, then sudo ./gbos-overlay.sh")
+        warn("overlay", "system overlay has not been applied yet (%s/overlay missing)" % WAYDROID, "stop Waydroid, then sudo ./gbos-overlay.sh")
         return
     missing = [f for f in BAKED if not os.path.isfile(os.path.join(lower, f))]
     if missing:
-        warn("overlay", "%d baked file(s) missing, e.g. %s" % (len(missing), missing[0]), "stop Waydroid, then sudo ./gbos-overlay.sh")
+        warn("overlay", "%d overlay file(s) missing, e.g. %s" % (len(missing), missing[0]), "stop Waydroid, then sudo ./gbos-overlay.sh")
     else:
-        ok("overlay", "all %d baked files are present" % len(BAKED))
+        ok("overlay", "all %d overlay files are present" % len(BAKED))
     miss2 = [f for f in BAKED_V02 if not os.path.isfile(os.path.join(lower, f))]
     if miss2:
         feats = sorted({BAKED_V02[f] for f in miss2})
-        warn("overlay", "%s not baked (missing %s)" % (" and ".join(feats), ", ".join(os.path.basename(f) for f in miss2)),
+        warn("overlay", "%s not installed in the overlay (missing %s)" % (" and ".join(feats), ", ".join(os.path.basename(f) for f in miss2)),
              "re-run Prepare, then stop GBOS and sudo ./gbos-overlay.sh")
     else:
-        ok("overlay", "multi-window and Continue On files are baked")
+        ok("overlay", "multi-window, Continue On, and ARM app files are installed in the overlay")
     # v0.3.0: services.jar with the companion-device race fixed (a Cross-Device reconnect used to crash system_server).
     if not os.path.isfile(os.path.join(lower, "system/framework/services.jar")):
-        warn("overlay", "the Cross-Device reconnect crash fix is not baked (system/framework/services.jar)",
+        warn("overlay", "the Cross-Device reconnect crash fix is not installed in the overlay (system/framework/services.jar)",
              "re-run Prepare, then stop GBOS and sudo ./gbos-overlay.sh")
     else:
-        ok("overlay", "the Cross-Device reconnect crash fix is baked")
+        ok("overlay", "the Cross-Device reconnect crash fix is installed in the overlay")
     # A copy of a baked file in the writable layer WINS over the baked one: a "fix" that does nothing.
     shadows = []
     for dp, _, fs in os.walk(lower):
@@ -277,14 +279,14 @@ def check_overlay(a):
                 if not same:
                     shadows.append(os.path.relpath(lp, lower))
     if shadows:
-        warn("overlay", "%d baked file(s) are shadowed by a different copy in the writable layer: %s%s" % (
+        warn("overlay", "%d overlay file(s) are shadowed by a different copy in the writable layer: %s%s" % (
             len(shadows), ", ".join(shadows[:3]), " ..." if len(shadows) > 3 else ""),
             "stop Waydroid; sudo ./gbos-overlay.sh deletes the stale copies")
     else:
-        ok("overlay", "nothing in the writable layer shadows a baked file")
+        ok("overlay", "nothing in the writable layer shadows an overlay file")
 
 
-SYSTEM_UNITS = ["gb-lan", "gb-wifi-host", "gb-bt-bridge", "gb-firewall"]
+SYSTEM_UNITS = ["gb-lan", "gb-wifi-host", "gb-bt-bridge", "gb-share", "gb-firewall"]
 USER_UNITS = ["gb-hub-link", "gb-appcast", "gb-audio", "gb-discover", "gb-link-daemon", "gb-autostop", "gb-android-apps", "gb-phone-bridge",
               "gb-phone-files", "gb-network-trust", "gbos-venus"]
 

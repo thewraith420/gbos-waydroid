@@ -233,6 +233,16 @@ def remove_link(pid):
     sh(["ip", "link", "del", LINK])
 
 
+def drop_link(pid, data_dir):
+    """Remove eth1 and the files that told the container how to set it up, so the next round starts clean."""
+    remove_link(pid)
+    for f in ("gb-lan.conf", "gb-lan.applied"):
+        try:
+            os.unlink(data_dir + "/" + f)
+        except OSError:
+            pass
+
+
 def plan(conf):
     up = uplink(conf)
     pid = container_pid()
@@ -246,24 +256,76 @@ def plan(conf):
     print("ipvlan module:", "loaded" if os.path.isdir("/sys/module/ipvlan") else "not loaded (will be modprobe'd)")
 
 
+WAYDROID_CGROUP = "/sys/fs/cgroup/lxc.payload.waydroid"
+
+
+def _container_frozen():
+    try:
+        with open(WAYDROID_CGROUP + "/cgroup.freeze") as f:
+            return f.read().strip() == "1"
+    except OSError:
+        return False
+
+
+def _cgroup_mem_bytes():
+    try:
+        with open(WAYDROID_CGROUP + "/memory.current") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _reclaim_frozen():
+    """Proactively reclaim cold pages from the frozen Waydroid cgroup into zram/swap."""
+    start = _cgroup_mem_bytes()
+    if start is None:
+        return
+    cur = start
+    for _ in range(4):
+        if not _container_frozen() or cur < 350 * 1048576:
+            break
+        try:
+            with open(WAYDROID_CGROUP + "/memory.reclaim", "w") as f:
+                f.write("512M")
+        except OSError:
+            pass
+        after = _cgroup_mem_bytes()
+        if after is None:
+            break
+        freed_mb = (cur - after) // 1048576
+        cur = after
+        if freed_mb < 32:
+            break
+    log.info("container frozen: reclaimed %d MB (%d -> %d MB)", (start - cur) // 1048576, start // 1048576, cur // 1048576)
+
+
 def run(conf):
     data_dir = find_data_dir(conf)
     lan_only = conf.get("GATEWAY_MODE", "none") != "full"
-    cur = None                                       # {"parent","ip","pid","body"} of the configuration in place
+    cur = None                                       # {"up","ip","pid","body"} of the configuration in place
+    reclaimed = False
     while True:
         try:
             up, pid = uplink(conf), container_pid()
-            if cur and (not up or not pid or pid != cur["pid"] or up[0] != cur["parent"] or not has_link(pid)):
+            if pid and _container_frozen():
+                if not reclaimed:
+                    _reclaim_frozen()
+                    reclaimed = True
+                time.sleep(2)
+                continue
+            reclaimed = False
+            # The whole uplink is compared, not just the card: the laptop put to sleep at home and woken at work on the
+            # same Wi-Fi card can be on the new network before this loop ever sees it go away. eth1 then kept its home
+            # address on the work network and GBOS could not reach the phone (MEASURED 2026-12-19).
+            if cur and (not up or not pid or pid != cur["pid"] or up != cur["up"] or not has_link(pid)):
                 log.info("uplink/container changed or link gone: tearing down")
-                remove_link(cur["pid"] if pid == cur["pid"] else None)
-                for f in ("gb-lan.conf", "gb-lan.applied"):
-                    try:
-                        os.unlink(data_dir + "/" + f)
-                    except OSError:
-                        pass
+                drop_link(cur["pid"] if pid == cur["pid"] else None, data_dir)
                 cur = None
             if cur is None and up and pid:
                 data_dir = find_data_dir(conf)       # per session: it can belong to another user than last time
+                if has_link(pid):                    # left by an earlier copy of this daemon (restarted under a running
+                    log.info("replacing the %s left from before", CONTAINER_IF)   # container), maybe on an old network
+                    drop_link(pid, data_dir)
                 parent, my_ip, prefix, gw = up
                 st = load_state()
                 ip = choose_ip(parent, my_ip, prefix, gw, st, conf)
@@ -279,7 +341,7 @@ def run(conf):
                     continue
                 create_link(parent, pid)
                 save_state({"parent": parent, "subnet": str(ipaddress.ip_network("%s/%d" % (my_ip, prefix), strict=False)), "ip": ip})
-                cur = {"parent": parent, "ip": ip, "pid": pid, "body": body}
+                cur = {"up": up, "ip": ip, "pid": pid, "body": body}
         except Exception as e:
             log.error("%s", e)
             cur = None

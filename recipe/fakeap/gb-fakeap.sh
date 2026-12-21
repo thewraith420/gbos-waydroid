@@ -14,7 +14,7 @@ UPLINK=eth0
 CONF=/data/misc/wifi/gb-ap.conf
 DHCPD=${DHCPD:-/system/bin/gb-dhcpd}
 LOG=/data/local/tmp/gb-fakeap.log
-exec >>$LOG 2>&1
+exec >$LOG 2>&1
 echo "== $(date) gb-fakeap start"
 
 # wait for the AP radio
@@ -71,12 +71,59 @@ join() {
     echo "join requested: $new"
 }
 
-cur=""; HPID=""; tries=0
+# Wi-Fi power saving stays off. With it on, the access point holds frames for Android (DHCP replies, ARP) until its next
+# beacon. On 7.3 kernels before 7.3.7 (6.18 was fine) a mac80211_hwsim access point stops beaconing once the host has
+# slept: its beacon timer runs on a clock that stops during a suspend but is aimed with one that does not. After a sleep
+# those frames were held for good: Android stayed "connected" to a gateway it could not reach, then every re-join failed
+# DHCP (found 2026-12-19). Android's forced low-latency mode keeps power saving off on every connection. It lives in
+# system_server, so it is asked for again on every check.
+powersave_off() { cmd wifi force-low-latency-mode enabled >/dev/null 2>&1; }
+powersave_off
+
+# Restarting hostapd empties whatever the access point is holding. At most once every 5 minutes, backing off (10, 20 ...
+# 60 min) while restarts do not bring frames back.
+restart_ap() {
+  apnow=$(date +%s)
+  [ $((apnow - ${LASTAPRESTART:-0})) -ge ${AP_GAP:-300} ] || return 1
+  LASTAPRESTART=$apnow; DANCE_GAP=300
+  AP_GAP=$(( ${AP_GAP:-300} * 2 )); [ $AP_GAP -gt 3600 ] && AP_GAP=3600
+  echo "$1: restarting hostapd"
+  [ -n "$HPID" ] && kill $HPID 2>/dev/null
+  sleep 1
+}
+
+# Android checks now and then that wlan0 can reach the access point (its gateway). When the kernel has marked the access
+# point unreachable on two passes in a row while wlan0 is associated, the access point is holding Android's frames (see
+# powersave_off). Plain traffic counters cannot tell this: the access point echoes Android's own broadcasts back, and
+# wlan0 drops those on purpose.
+deaf_check() {
+  gw=""; [ "$(cat /sys/class/net/wlan0/carrier 2>/dev/null)" = 1 ] && gw=$(ip neigh show dev wlan0 $AP_IP 2>/dev/null)
+  case "$gw" in
+    *FAILED*) DEAF=$(( ${DEAF:-0} + 1 )) ;;
+    *REACHABLE*) DEAF=0; AP_GAP=300 ;;           # the link is fine
+    *) DEAF=0 ;;
+  esac
+  [ $DEAF -ge 2 ] && restart_ap "wlan0 cannot reach the access point" && DEAF=0
+}
+
+# A hostapd left by an earlier run of this script (the service restarted) would keep wlan1, and ours could never start.
+for p in $(pidof hostapd); do tr '\0' ' ' </proc/$p/cmdline 2>/dev/null | grep -q "$CONF" && kill $p; done
+
+cur=""; HPID=""; tries=0; notconn=0
 while true; do
   netrules
+  deaf_check
   want=$(cat $SSID_FILE 2>/dev/null)
   [ -n "$want" ] || want=$FALLBACK_SSID
   alive=0; [ -n "$HPID" ] && kill -0 $HPID 2>/dev/null && alive=1
+  # hostapd can outlive its access point: on 7.3.10 a host suspend made the kernel stop the AP (and drop wlan0), and
+  # hostapd never started it again (2026-12-20). wlan1 has carrier exactly while the AP runs.
+  if [ $alive = 1 ] && [ "$(cat /sys/class/net/$AP_IF/carrier 2>/dev/null)" != 1 ]; then
+    APDOWN=$(( ${APDOWN:-0} + 1 ))
+    [ $APDOWN -ge 2 ] && restart_ap "the access point stopped although hostapd still runs" && { alive=0; APDOWN=0; }
+  else
+    APDOWN=0
+  fi
   if [ "$want" != "$cur" ] || [ $alive = 0 ]; then
     [ $alive = 1 ] && { kill $HPID; sleep 1; }
     hex=$(printf '%s' "$want" | od -An -tx1 | tr -d ' \n')
@@ -90,6 +137,7 @@ ieee80211n=1
 wmm_enabled=1
 auth_algs=1
 beacon_int=100
+ap_max_inactivity=86400
 EOC
     # hostapd drops to the wifi user before it reads its config. This script runs as root, so on a fresh /data the file is
     # created root 0600 and hostapd exits at once ("Could not open configuration file", logcat only) in an endless restart
@@ -98,6 +146,7 @@ EOC
     /vendor/bin/hw/hostapd $CONF >/data/local/tmp/hostapd.out 2>&1 &
     HPID=$!
     echo "hostapd started (pid $HPID) as '$want'"
+    [ "$want" != "$cur" ] && DANCE_GAP=300     # a new network: no back-off carried over from the old one
     old="$cur"; cur="$want"
     ( sleep 8; join "$want" "$old" ) &
     tries=0
@@ -109,7 +158,11 @@ EOC
       if cmd wifi status 2>/dev/null | grep -q 'Wifi is disabled' && [ "$(settings get global wifi_on 2>/dev/null)" = 1 ]; then
         cmd wifi set-wifi-enabled enabled >/dev/null 2>&1; echo "wifi was disabled: re-enabled"
       fi
-      if ! cmd wifi status 2>/dev/null | grep -q 'Wifi is connected to'; then
+      powersave_off
+      if cmd wifi status 2>/dev/null | grep -q 'Wifi is connected to'; then
+        notconn=0
+      else
+        notconn=$((notconn+1))
         # eth1 (the LAN presence) is labelled Wi-Fi by the lan-wifi overlay. If it comes up BEFORE wlan0 has joined, it already satisfies Android's
         # Wi-Fi network request and the Wi-Fi stack never joins ("CMD_START_CONNECT but no requests and not connected, bailing"; found 2026-10-25).
         # So: drop eth1 for the join (at most once per 5 minutes), then bring it back (gb-lan re-applies its address).
@@ -125,8 +178,10 @@ EOC
         visible=0; cmd wifi list-scan-results 2>/dev/null | grep -F -q "$want" && visible=1
         if [ $visible = 0 ]; then
           [ "$NOTVIS_LOGGED" = 1 ] || echo "wifi not connected and '$want' not in wlan0's scan results even after a scan: leaving eth1 alone"
-          NOTVIS_LOGGED=1
+          NOTVIS_LOGGED=1; notconn=0               # only failed joins of a visible access point count
           join "$want" ""
+        elif [ $notconn -ge 2 ] && restart_ap "wifi sees the access point but has not joined for $notconn checks"; then
+          NOTVIS_LOGGED=0                          # the restarted access point is joined 8 s after it starts
         elif [ $((now - ${LASTDANCE:-0})) -ge ${DANCE_GAP:-300} ] && [ -d /sys/class/net/eth1 ]; then
           NOTVIS_LOGGED=0
           LASTDANCE=$now

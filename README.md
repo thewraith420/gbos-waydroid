@@ -107,8 +107,8 @@ GBOS is two things that work together:
 
 * The Googlebook desktop in one window, or **multi-window mode** where GBOS apps sit in your Linux app drawer and open
   in their own windows.
-* **ARM apps run on x86.** The Googlebook image brings Google's own ARM translation layer, and the install sets Waydroid
-  up to use it, so there is no separate libhoudini or libndk script to add. 64-bit ARM (arm64) only: 32-bit-only apps
+* **ARM apps run on x86.** The Googlebook image brings Google's own ARM translation layer. The install switches it on and
+  adds a piece the image is missing, so there is no separate libhoudini or libndk script to add. 64-bit ARM (arm64) only: 32-bit-only apps
   won't run.
 * Google account sign-in, Play Store, sound, real Bluetooth (your PC's adapter, Quick Share works), virtual Wi-Fi and a
   place on your LAN, and the Linux Terminal VM.
@@ -174,7 +174,7 @@ Work down the sidebar. Each page has one button, and every command is printed be
 |---|---|
 | 1-3 | Check your machine, download about 10 GB from the original publishers (checksummed), build in a work folder |
 | 4-6 | Optional backup, reset Waydroid onto GBOS, install everything on top |
-| 7 | Host services: Wi-Fi, LAN, Phone Hub, the GNOME menu and the network firewall |
+| 7 | Host services: Wi-Fi, LAN, the shared folder, Phone Hub, the GNOME menu and the network firewall |
 | 8-9 | Set the main user, sign in with the Google account your phone uses |
 | 10-11 | Set up and pair your phone |
 | 12-13 | Pick single- or multi-window mode, run the health check |

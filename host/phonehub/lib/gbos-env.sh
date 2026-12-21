@@ -70,3 +70,28 @@ gb_lan_iface() {
 gb_lan_ip() {
     ip -4 route get 8.8.8.8 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}'
 }
+
+# True when GBOS's container is frozen via cgroup v2 freeze.
+gb_container_frozen() {
+    [ "$(cat /sys/fs/cgroup/lxc.payload.waydroid/cgroup.freeze 2>/dev/null)" = "1" ]
+}
+
+# True when GBOS is frozen or entering sleep; clears gb-sleep.lock immediately after external thaw or if older than 15 s.
+gb_sleep_active() {
+    gb_container_frozen && return 0
+    local lock="$GB_RUN/gb-sleep.lock"
+    [ -e "$lock" ] || return 1
+    local state mtime now
+    state=$(head -n1 "$lock" 2>/dev/null || true)
+    if [ "$state" = "frozen" ]; then
+        rm -f "$lock"
+        return 1
+    fi
+    mtime=$(stat -c %Y "$lock" 2>/dev/null) || return 1
+    now=$(date +%s)
+    if [ $((now - mtime)) -gt 15 ]; then
+        rm -f "$lock"
+        return 1
+    fi
+    return 0
+}

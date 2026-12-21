@@ -1,5 +1,5 @@
 # Native pieces of GBOS. Two toolchains:
-#   * Android NDK clang  -> runs inside the container (bionic):  input-bridge, vpd-stub
+#   * Android NDK clang  -> runs inside the container (bionic):  input-bridge, vpd-stub, the shims, the ARM vdso
 #   * host gcc, static   -> runs inside the container (no libc dependency): unlock-signin, eval-js
 # Prebuilt copies are published as release assets, so most users never need to run this.
 #
@@ -9,8 +9,8 @@ TOOLBIN := $(NDK)/toolchains/llvm/prebuilt/linux-x86_64/bin
 CC_AND  := $(TOOLBIN)/x86_64-linux-android34-clang
 OUT     ?= out
 
-HOST_BINS := $(OUT)/unlock-signin $(OUT)/eval-js $(OUT)/gb-dhcpd $(OUT)/gb-portrelay
-NDK_BINS  := $(OUT)/input-bridge $(OUT)/vpd-stub $(OUT)/libgb-sf-waydroid.so $(OUT)/libgb-hwc-waydroid.so
+HOST_BINS := $(OUT)/unlock-signin $(OUT)/eval-js $(OUT)/gb-dhcpd $(OUT)/gb-portrelay $(OUT)/gb-zygote-stub
+NDK_BINS  := $(OUT)/input-bridge $(OUT)/vpd-stub $(OUT)/libgb-sf-waydroid.so $(OUT)/libgb-hwc-waydroid.so $(OUT)/libnative_bridge_vdso.so
 
 all: $(NDK_BINS) $(HOST_BINS)
 host: $(HOST_BINS)   # no NDK needed
@@ -34,6 +34,11 @@ $(OUT)/libgb-sf-waydroid.so: sf-waydroid-shim.c | $(OUT)
 $(OUT)/libgb-hwc-waydroid.so: hwc-waydroid-shim.c | $(OUT)
 	$(CC_AND) -shared -fPIC -O2 -Wall -Wextra -Wl,-soname,libgb-hwc-waydroid.so -o $@ $< -ldl -llog
 
+# ARM64, not x86: the ARM side of Google's translator. Linked like AOSP's own Android.bp does it (vdso/Android.bp).
+$(OUT)/libnative_bridge_vdso.so: vdso-arm64.S | $(OUT)
+	$(TOOLBIN)/clang --target=aarch64-linux-android35 -shared -nostdlib -Wl,--exclude-libs,ALL -Wl,-soname,linux-vdso.so.1 \
+		-Wl,-z,separate-code -Wl,--image-base=0x4000 -Wl,--hash-style=both -Wl,-z,max-page-size=16384 -o $@ $<
+
 $(OUT)/unlock-signin: unlock-signin.c | $(OUT)
 	gcc -O2 -static -o $@ $<
 
@@ -45,6 +50,9 @@ $(OUT)/gb-dhcpd: ../recipe/fakeap/gb-dhcpd.c | $(OUT)
 	gcc -O2 -static -o $@ $<
 
 $(OUT)/gb-portrelay: ../recipe/portrelay/gb-portrelay.c | $(OUT)
+	gcc -O2 -static -o $@ $<
+
+$(OUT)/gb-zygote-stub: gb-zygote-stub.c | $(OUT)
 	gcc -O2 -static -o $@ $<
 
 # Optional hybrid-GPU module (gpu/): the Vulkan routing shim that is mounted into the container as vulkan.virtio.so.

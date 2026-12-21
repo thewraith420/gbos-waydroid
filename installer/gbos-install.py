@@ -1201,9 +1201,11 @@ def copy_tree(src, dst):
 
 
 NATIVE_NDK = ["input-bridge", "vpd-stub"]
-NATIVE_NDK_OPT = ["libgb-sf-waydroid.so", "libgb-hwc-waydroid.so"]
+NATIVE_NDK_OPT = {"libgb-sf-waydroid.so": "multi-window shim unavailable", "libgb-hwc-waydroid.so": "multi-window shim unavailable",
+                  "libnative_bridge_vdso.so": "ARM apps will crash"}      # name: what is lost without it
 NATIVE_HOST = {"unlock-signin": "unlock-signin", "eval-js": "eval-js",
-               "gb-dhcpd": "fakeap/gb-dhcpd", "gb-portrelay": "portrelay/gb-portrelay"}
+               "gb-dhcpd": "fakeap/gb-dhcpd", "gb-portrelay": "portrelay/gb-portrelay",
+               "gb-zygote-stub": "gb-zygote-stub"}
 
 
 PREBUILT_LOCK = os.path.join(ROOT, "prebuilt.sha256")
@@ -1283,13 +1285,13 @@ def stage_native(a, W):
                 check_prebuilt(p, n, pre, strict=True)
                 staged_ndk.append(n)
             else:
-                say("note   %-18s not in prebuilt dir: skipped (multi-window shim unavailable)" % n)
+                say("note   %-18s not in prebuilt dir: skipped (%s)" % (n, NATIVE_NDK_OPT[n]))
         run(["make", "-C", os.path.join(ROOT, "native"), "OUT=" + out, "host"])
         ndk_src = a.prebuilt
     elif a.ndk:
         run(["make", "-C", os.path.join(ROOT, "native"), "OUT=" + out, "NDK=" + a.ndk, "all"])
         ndk_src = out
-        staged_ndk = NATIVE_NDK + NATIVE_NDK_OPT
+        staged_ndk = NATIVE_NDK + list(NATIVE_NDK_OPT)
         for n in staged_ndk:
             check_prebuilt(os.path.join(out, n), n, pre, strict=False)
     else:
@@ -1307,13 +1309,14 @@ def stage_native(a, W):
 
 
 # App build order matters: svc_stub_apk creates the signing key that the others sign with.
-APPS = ["svc_stub_apk", "audioctl_app", "bthal_app", "ethcfg_app", "fakewifi_app", "lan_wifi_overlay",
+APPS = ["svc_stub_apk", "audioctl_app", "bthal_app", "ethcfg_app", "fakewifi_app", "lan_wifi_overlay", "gbshared_app",
         "dbexec_app", "userrestrict_app", "wallset_app", "waydroid_platform", "continuity_bridge", "gb_helpers"]
 APPS_PHONE_HUB = ["gbcast_app", "gbhub_widget", "touch_injector"]
 # GNOME Integration: svc_stub_apk first, only for the signing key and signer it makes (its own APK is not used)
 GNOME_APPS = ["svc_stub_apk", "gbcast_app", "touch_injector"]
 APK_OUT = {"svc_stub_apk": "serviceability-stub.apk", "audioctl_app": "audioctl.apk", "bthal_app": "bthal.apk",
            "ethcfg_app": "ethcfg.apk", "fakewifi_app": "fakewifi.apk", "lan_wifi_overlay": "lan-wifi-overlay.apk",
+           "gbshared_app": "gbshared.apk",
            "dbexec_app": "dbexec.apk", "userrestrict_app": "userrestrict.apk", "wallset_app": "wallset.apk",
            "waydroid_platform": "waydroid-platform.jar", "continuity_bridge": "gb-continuity.jar",
            "gb_helpers": "gb-helpers.jar"}
@@ -1437,8 +1440,9 @@ def cmd_prepare(a):
         need_file(rec, lock["googlebook_recovery"], D)
         run([sys.executable, os.path.join(HERE, "extract_recovery.py"), rec, "--extract"] + parts + ["--out", W])
         st.mark("recovery", key)
-    with open(os.path.join(W, "gbos-base.id"), "w") as f:      # which build this folder's patched files belong to
-        f.write(key + "\n")
+    import gbos_update
+    with open(os.path.join(W, "gbos-base.id"), "w") as f:      # which images this folder builds, and its patches fit
+        f.write(gbos_update.base_id(key, lock["waydroid_atv_vendor"]["sha"]) + "\n")
 
     # 2) the Android 16 donor, Lineage vendor image and the upstream WebView
     atv16 = os.path.join(W, "atv16", "system.img")

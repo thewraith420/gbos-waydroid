@@ -12,7 +12,8 @@ and when the container disconnects (Android Bluetooth turned off, or Waydroid st
 power the adapter back on, so host Bluetooth works again.  While the container holds the adapter, host Bluetooth is unavailable.
 
 A held adapter wakes a sleeping laptop again within seconds, all night, so it is handed back around every suspend: Android
-Bluetooth is turned off before the machine sleeps and on again after it wakes with the lid open (see SleepGuard).
+Bluetooth is turned off before the machine sleeps and on again after it wakes with the lid open (see SleepGuard). If a sleep
+went by without that hand-back, Android Bluetooth is restarted after the wake instead (the controller loses its setup).
 
   sudo ./gb-bt-bridge.py                  run the bridge (normally started by the systemd unit gb-bt-bridge.service)
   sudo ./gb-bt-bridge.py --selftest       take the adapter, send HCI_Reset + Read_Local_Version, release it, print results
@@ -201,8 +202,26 @@ def _send_frame(conn, payload):
     conn.sendall(struct.pack(">H", len(payload)) + payload)
 
 
+WAYDROID_CGROUP = "/sys/fs/cgroup/lxc.payload.waydroid"
+
+
+def _container_frozen():
+    try:
+        with open(WAYDROID_CGROUP + "/cgroup.freeze") as f:
+            return f.read().strip() == "1"
+    except OSError:
+        return False
+
+
 def android_shell(args, timeout):
-    """Run a command in the container (`waydroid shell` thaws a frozen one). Returns its output, "" if it could not run."""
+    """Run a command in the container. Returns its output, "" if it could not run.
+
+    Nothing runs while the container is frozen (GBOS Auto sleep). `waydroid shell` would thaw it for the command and freeze
+    it again within a second: long enough for Android to hand apps input, too short for them to answer it, so the real wake
+    reports them as not responding (2026-12-20: SystemUI restarted after a lid close)."""
+    if _container_frozen():
+        log.debug("container is frozen: skipping waydroid shell %s", " ".join(args))
+        return ""
     exe = shutil.which("waydroid") or "/usr/bin/waydroid"
     try:
         r = subprocess.run([exe, "shell", "--"] + args, capture_output=True, text=True, timeout=timeout,
@@ -213,15 +232,24 @@ def android_shell(args, timeout):
         return ""
 
 
+def time_asleep():
+    """Seconds this machine has been suspended since boot: CLOCK_BOOTTIME keeps counting during a suspend, CLOCK_MONOTONIC stops."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
 class SleepGuard:
     """Hands the adapter back to the host for as long as the machine is asleep, or woken with the lid still shut.
 
     Before a suspend: refuse new takeovers, turn Android Bluetooth off and wait for the adapter to be released (drop the
     connection if Android does not let go in time). After it: once the lid is open (or the machine is docked), turn Android
-    Bluetooth on again. A lid that stays shut leaves it off, because logind goes back to sleep 30 s after a wake."""
+    Bluetooth on again. A lid that stays shut leaves it off, because logind goes back to sleep 30 s after a wake.
 
-    def __init__(self, shell=android_shell, lid_shut=lambda: False, flag=RESTORE_FLAG):
-        self.shell, self.lid_shut, self.flag = shell, lid_shut, flag
+    Every tick also checks the clocks for a sleep. A sleep that came without logind's notice (seen 2026-12-19 on the laptop:
+    two suspends, no notice, Android kept the adapter) leaves the controller reset under Android: commands still complete
+    but scans find nothing, so the phone is never seen again. Then Android Bluetooth is turned off and on once the lid is open."""
+
+    def __init__(self, shell=android_shell, lid_shut=lambda: False, flag=RESTORE_FLAG, asleep=time_asleep):
+        self.shell, self.lid_shut, self.flag, self.asleep = shell, lid_shut, flag, asleep
         self.sleeping = False
         self.holding_off = False          # takeovers are refused
         self.lock = threading.Lock()
@@ -229,6 +257,9 @@ class SleepGuard:
         self.released = threading.Event()
         self.released.set()
         self.next_try = 0.0
+        self.asleep_seen = asleep()       # suspended seconds at the last tick
+        self.announced = False            # before_sleep ran for the sleep that is (or was just) under way
+        self.stale = False                # the adapter stayed with Android through a sleep: restart Android Bluetooth
 
     def claim(self, conn):
         """A container asks for the adapter. False: not now."""
@@ -246,17 +277,32 @@ class SleepGuard:
 
     def before_sleep(self):
         with self.lock:
-            self.sleeping = self.holding_off = True
+            self.sleeping = self.holding_off = self.announced = True
             conn = self.conn
         if conn is None:
+            log.info("going to sleep (Android is not using the adapter)")
             return
         log.info("going to sleep: turning Android Bluetooth off to hand the adapter back")
+        self._turn_off(conn)
+
+    def _turn_off(self, conn):
+        """Turn Android Bluetooth off (noting that we did, so tick() turns it on again) and wait until it lets go."""
         deadline = time.monotonic() + RELEASE_WAIT_S
         try:
             os.makedirs(os.path.dirname(self.flag), exist_ok=True)
             open(self.flag, "w").close()
         except OSError as e:
             log.warning("cannot write %s: %s", self.flag, e)
+        if _container_frozen():
+            # Android cannot be asked, so its Bluetooth stays on with the adapter gone. tick() turns it off and on after
+            # the thaw, and it takes the adapter again as it comes on.
+            log.info("container is frozen: releasing adapter socket without thawing")
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.released.wait(1.0)
+            return
         self.shell(["cmd", "bluetooth_manager", "disable"], RELEASE_WAIT_S - 0.5)
         if not self.released.wait(max(0.2, deadline - time.monotonic())):
             log.warning("Android did not let go of the adapter: dropping its connection")
@@ -270,16 +316,48 @@ class SleepGuard:
         self.sleeping = False
         self.next_try = 0.0
         self.tick()
+        self.announced = False            # also after a suspend that was called off (no time asleep)
+
+    def _check_woke(self):
+        now = self.asleep()
+        slept, self.asleep_seen = now - self.asleep_seen, now
+        if slept < 5:
+            return
+        self.sleeping = False             # clearly awake, even if logind's wake notice never comes
+        if self.announced:
+            self.announced = False
+            log.info("awake after %d s asleep", slept)
+            return
+        with self.lock:
+            held = self.conn is not None
+        log.warning("awake after %d s asleep, but logind never said the machine was going to sleep%s", slept,
+                    ": Android kept the adapter, so its Bluetooth will be restarted" if held else "")
+        self.stale = self.stale or held
 
     def tick(self):
         """Every couple of seconds: end the hold-off, and put Android Bluetooth back if we turned it off."""
+        self._check_woke()
+        if _container_frozen():
+            return
         if self.sleeping or self.lid_shut():
             return
         with self.lock:
             self.holding_off = False
+            conn = self.conn
+        if self.stale:
+            self.stale = False
+            if conn is not None:
+                log.info("restarting Android Bluetooth so the adapter is set up again")
+                self._turn_off(conn)
+                self.next_try = 0.0
         if not os.path.exists(self.flag) or time.monotonic() < self.next_try:
             return
         self.next_try = time.monotonic() + 10     # the container may be stopped; ask again later
+        if self.shell(["settings", "get", "global", "bluetooth_on"], 8) in ("1", "2"):
+            # Still on, so the adapter was taken from under it (frozen, or it would not let go): "enable" alone does nothing.
+            log.info("Android Bluetooth lost the adapter while still on: turning it off first")
+            self.shell(["cmd", "bluetooth_manager", "disable"], 8)
+            self.shell(["cmd", "bluetooth_manager", "wait-for-state:STATE_OFF"], 6)
         self.shell(["cmd", "bluetooth_manager", "enable"], 8)
         if self.shell(["settings", "get", "global", "bluetooth_on"], 8) in ("1", "2"):   # anything else: not running
             log.info("awake: Android Bluetooth is on again")
@@ -337,6 +415,7 @@ def watch_sleep():
     bus.signal_subscribe(login1[0], login1[0] + ".Manager", "PrepareForSleep", login1[1], None,
                          Gio.DBusSignalFlags.NONE, on_sleep)
     inhibit()
+    log.info("watching logind for sleep (and the clocks, in case a sleep comes without notice)")
     GLib.timeout_add_seconds(2, on_tick)
     threading.Thread(target=GLib.MainLoop().run, daemon=True).start()
     return guard

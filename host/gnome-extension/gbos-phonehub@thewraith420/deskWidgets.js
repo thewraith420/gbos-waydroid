@@ -13,7 +13,9 @@
  * Requests go to the phone through the bridge's local socket as {"t":"dwctl","op":...} lines.
  *
  * Where each widget sits and its zoom: ~/.config/gbos/desk-widgets.json (one entry per widget id; every PC keeps its
- * own, while the set of widgets and their sizes in cells live on the phone and show on each linked PC).
+ * own, while the set of widgets and their sizes in cells live on the phone and show on each linked PC). A widget keeps
+ * a place per screen layout ("places", keyed by the screen's size), so turning a tablet to portrait and back puts it
+ * where it was in landscape instead of where it was squeezed to.
  */
 
 import Clutter from 'gi://Clutter';
@@ -29,6 +31,8 @@ import * as BoxPointer from 'resource:///org/gnome/shell/ui/boxpointer.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+
+import {TouchScroller} from './touchScroll.js';
 
 // The phone draws widgets at its own density (about 2.2 px per dp on a Pixel): this shows them at about their dp size.
 const DEFAULT_ZOOM = 0.45;
@@ -118,12 +122,13 @@ export class DeskWidgets {
         this._conf = _readJson(this._confPath) ?? {};
         if (typeof this._conf.widgets !== 'object' || this._conf.widgets === null)
             this._conf.widgets = {};
+        this._givePlaces();
 
         this._container = new Clutter.Actor({name: 'gbos-desk-widgets', reactive: false});
         global.window_group.add_child(this._container);
         this._restack();
         this._restackId = global.display.connect('restacked', () => this._restack());
-        this._monitorsId = Main.layoutManager.connect('monitors-changed', () => this._keepAllOnScreen());
+        this._monitorsId = Main.layoutManager.connect('monitors-changed', () => this._placeAll());
 
         this._menu = new PopupMenu.PopupMenu(Main.layoutManager.dummyCursor, 0, St.Side.TOP);
         Main.layoutManager.uiGroup.add_child(this._menu.actor);
@@ -300,8 +305,8 @@ export class DeskWidgets {
         if (resized)
             this._keepOnScreen(w);          // it grows from its top-left corner, like on a home screen
         if (fresh) {
-            const saved = this._conf.widgets[id];
-            if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y))
+            const saved = this._savedPlace(id);
+            if (saved)
                 w.actor.set_position(saved.x, saved.y);
             else
                 this._placeNew(w);
@@ -343,9 +348,51 @@ export class DeskWidgets {
             w.actor.set_position(Math.round(x), Math.round(y));
     }
 
-    _keepAllOnScreen() {
+    /* The screen layout a place belongs to: the size of the whole screen area (it swaps when a tablet turns). */
+    _layout() {
+        return `${global.stage.width}x${global.stage.height}`;
+    }
+
+    /* Entries saved before places existed have one x,y. File it under every orientation it fits, so a first drag in one
+     * orientation can't replace the only copy of the other. One that can't be on the screen as it is now is from the
+     * turned-around layout (x 1485 is a landscape place on a 1080-wide portrait screen). */
+    _givePlaces() {
+        const sw = global.stage.width, sh = global.stage.height;
+        for (const e of Object.values(this._conf.widgets)) {
+            if (!e || typeof e !== 'object' || (typeof e.places === 'object' && e.places !== null))
+                continue;
+            e.places = {};
+            if (!Number.isFinite(e.x) || !Number.isFinite(e.y))
+                continue;
+            const here = e.x < sw && e.y < sh, turned = e.x < sh && e.y < sw;
+            if (here || !turned)
+                e.places[`${sw}x${sh}`] = {x: e.x, y: e.y};
+            if (turned)
+                e.places[`${sh}x${sw}`] = {x: e.x, y: e.y};
+        }
+    }
+
+    /* Where a widget goes on the screen as it is now: its place for this layout, else its last place anywhere. */
+    _savedPlace(id) {
+        const e = this._conf.widgets[id];
+        if (!e)
+            return null;
+        const p = e.places?.[this._layout()];
+        if (p && Number.isFinite(p.x) && Number.isFinite(p.y))
+            return p;
+        return Number.isFinite(e.x) && Number.isFinite(e.y) ? {x: e.x, y: e.y} : null;
+    }
+
+    /* The screens changed (a tablet turned, a monitor came or went): each widget goes to its place for the new layout,
+     * kept on screen. Squeezing it onto a smaller screen is not saved, so its place for the old layout stays. */
+    _placeAll() {
         for (const w of this._widgets.values()) {
             this._applySize(w);
+            if (this._gesture?.w !== w) {
+                const p = this._savedPlace(w.id);
+                if (p)
+                    w.actor.set_position(p.x, p.y);
+            }
             this._keepOnScreen(w);
         }
     }
@@ -365,9 +412,11 @@ export class DeskWidgets {
     }
 
     _remember(w) {
-        this._conf.widgets[w.id] = {
-            x: Math.round(w.actor.x), y: Math.round(w.actor.y), zoom: Number(w.zoom.toFixed(3)),
-        };
+        const x = Math.round(w.actor.x), y = Math.round(w.actor.y);
+        const old = this._conf.widgets[w.id];
+        const places = typeof old?.places === 'object' && old.places !== null ? old.places : {};
+        places[this._layout()] = {x, y};
+        this._conf.widgets[w.id] = {x, y, zoom: Number(w.zoom.toFixed(3)), places};
         this._saveConf();
     }
 
@@ -561,7 +610,7 @@ export class DeskWidgets {
         case T.TOUCH_BEGIN:
             if (g)
                 return Clutter.EVENT_STOP;
-            this._startGesture(w, ev, ev.get_event_sequence(), 1.5);    // a finger needs a bigger corner
+            this._startGesture(w, ev, ev.get_event_sequence()?.get_slot() ?? -1, 1.5);  // a finger needs a bigger corner
             return Clutter.EVENT_STOP;
         case T.MOTION:
         case T.TOUCH_UPDATE:
@@ -623,24 +672,26 @@ export class DeskWidgets {
         });
     }
 
+    /* A finger is known by its touch slot: each get_event_sequence() call gives a new JS wrapper, so comparing those
+     * never matched and a finger's moves and lift were ignored (GNOME's own keyboard compares slots too). */
     _sameSource(g, ev) {
-        if (g.sequence === null)
+        if (g.slot === null)
             return ev.type() === Clutter.EventType.MOTION || ev.type() === Clutter.EventType.BUTTON_RELEASE;
-        return ev.get_event_sequence() === g.sequence;
+        return ev.get_event_sequence()?.get_slot() === g.slot;
     }
 
-    _startGesture(w, ev, sequence, gripScale = 1) {
+    _startGesture(w, ev, slot, gripScale = 1) {
         const [x, y] = ev.get_coords();
         const [, lx, ly] = w.actor.transform_stage_point(x, y);
         const grip = GRIP_PX * gripScale * this._scale();
         const resizing = this._resizable(w.id) && lx >= w.actor.width - grip && ly >= w.actor.height - grip;
-        this._gesture = {w, sequence, x0: x, y0: y, ax: w.actor.x, ay: w.actor.y, dragging: false, resizing,
+        this._gesture = {w, slot, x0: x, y0: y, ax: w.actor.x, ay: w.actor.y, dragging: false, resizing,
             grab: global.stage.grab(w.actor), longId: 0, frame: null};
         if (resizing) {
             const z = this._sizes.get(w.id);
             Object.assign(this._gesture, {cw: z.cw, ch: z.ch, z,
                 cellW: w.actor.width / z.cw, cellH: w.actor.height / z.ch});
-        } else if (sequence !== null) {
+        } else if (slot !== null) {
             this._gesture.longId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, LONG_PRESS_MS, () => {
                 const g = this._gesture;
                 if (g?.w === w && !g.dragging) {
@@ -865,6 +916,8 @@ class WidgetPicker {
         else
             this._scroll.add_actor(this._rows);
         box.add_child(this._scroll);
+        this._touchScroll = new TouchScroller();           // the widget list scrolls by finger too
+        this._touchScroll.track(this._scroll);
         this._dialog.contentLayout.add_child(box);
         this._dialog.setButtons([{label: 'Cancel', action: () => this.close(), key: Clutter.KEY_Escape}]);
         this._dialog.setInitialKeyFocus(this._entry);
@@ -923,6 +976,7 @@ class WidgetPicker {
     _row(p) {
         const btn = new St.Button({style_class: 'gbos-dw-row', can_focus: true, reactive: true, x_expand: true,
             accessible_name: `${p.label}, ${p.app}`});
+        this._touchScroll?.track(btn);
         const box = new St.BoxLayout({style_class: 'gbos-dw-row-box', x_expand: true});
         const icon = this._appIcon(p.pkg);
         icon.y_align = Clutter.ActorAlign.CENTER;

@@ -6,7 +6,7 @@ the fix lives in this repository, and how far it has been checked.
 
 **Status words.** *Verified*: seen working on the developer's machine, including across a reboot unless noted.
 *Written, not verified*: the fix exists in the recipe but nobody has recorded it working. *Workaround*: it avoids the
-problem without removing the cause. The sections *Found on a second machine* and *Found during v0.6.0-pre* say where their entries came
+problem without removing the cause. The sections *Found on a second machine*, *Found during v0.6.0-pre* and *Found on the Android 17 vendor image* say where their entries came
 from; the rest were found on the developer's machine. Android internals are
 quoted from the Android 17 Googlebook build `17.CL3B.260622.271.R1`; class and method names in Google's apps are
 obfuscated and change between versions.
@@ -41,10 +41,19 @@ obfuscated and change between versions.
 | Play services shows "System update: Couldn't update" by itself | [33](#33-system-update-couldnt-update) |
 | Fresh install: the phone link stays at "Waiting for connections"; logcat: `Main Tidepool status toggle not enabled` | [34](#34-fresh-install-the-phone-link-waits-for-connections-forever) |
 | GBOS will not stop or restart; `waydroid.log`: "Too many open files" | [35](#35-too-many-open-files-in-waydroids-container-service) |
-| Boot stops early; kernel log: `vold: Waited for hwservicemanager.ready` every second | [36](#36-boot-stops-early-vold-waits-for-hwservicemanagerready) |
-| Black screen; `system_server` dies with `Failed to import secret key` or `Failed to initialize Keystore super keys`; keystore2: `getcon failed` | [37](#37-black-screen-on-a-kernel-with-no-active-lsm-keystore2) |
-| Boot loop near the end; `Failed to inform zygote of boot_completed ... Unsupported zygote ABI: x86` | [38](#38-boot-loop-at-boot_completed-unsupported-zygote-abi-x86) |
-| `prepare` stops: `services-gb.jar: result ... does not match the pinned ...` on an Arch-based host | [39](#39-services-gbjar-does-not-match-its-pin-on-arch) |
+| Hundreds of apps killed in the first minutes after a start or wake, with swap nearly empty | [36](#36-android-kills-apps-all-through-startup-while-swap-is-nearly-empty) |
+| Memory use grows to ~100 background processes after boot | [37](#37-background-apps-pile-up-after-boot) |
+| `system_server` crashes after a wake: `ArrayIndexOutOfBoundsException` in `DevicePresenceProcessor` | [38](#38-system-crash-when-the-phone-reconnects-after-sleep) |
+| A closed app's window stays on the PC, frozen; `waydroid.open_windows` is 1 with no app open | [39](#39-a-closed-apps-window-stays-on-the-pc-frozen) |
+| Phone link drops every 45 s ("Looking for your nearby devices") while Wi-Fi socket stays up | [41](#41-phone-link-drops-every-45-seconds-looking-for-your-nearby-devices) |
+| Starting GBOS breaks the PC's network folders, Flatpak file access or AppImages ("Transport endpoint is not connected") | [42](#42-starting-gbos-cuts-off-the-pcs-own-fuse-mounts) |
+| GBOS has no LAN (no `eth1`) after an update; `gb-lan` logs `No such file or directory: '/root/.local/share/waydroid/...'` | [43](#43-after-an-update-the-pc-keeps-running-the-old-network-services) |
+| On a touchscreen, a small finger movement flings or drags far; taps register as drags | [44](#44-touchscreen-fingers-move-ten-times-too-far) |
+| Multi-window mode: an app opened from the PC's app menu shows only its title bar, the rest see-through | [45](#45-multi-window-apps-show-only-their-title-bar) |
+| Boot stops early; kernel log: `vold: Waited for hwservicemanager.ready` every second | [46](#46-boot-stops-early-vold-waits-for-hwservicemanagerready) |
+| Black screen; `system_server` dies with `Failed to import secret key` or `Failed to initialize Keystore super keys`; keystore2: `getcon failed` | [47](#47-black-screen-on-a-kernel-with-no-active-lsm-keystore2) |
+| Boot loop near the end; `Failed to inform zygote of boot_completed ... Unsupported zygote ABI: x86` | [48](#48-boot-loop-at-boot_completed-unsupported-zygote-abi-x86) |
+| `prepare` stops: `services-gb.jar: result ... does not match the pinned ...` on an Arch-based host | [49](#49-services-gbjar-does-not-match-its-pin-on-arch) |
 
 ---
 
@@ -113,7 +122,7 @@ Settings, Storage crashed.
    Android reports "unmounted, system locked" until `StorageManagerService` unlocks users, and that thread was blocked forever inside
    `MediaCodecList -> IOmxStore::getService`: the vendor VINTF manifest *declares* the OMX codec-store HAL, whose binary is 32-bit only and cannot
    run on this 64-bit image, so the HIDL lookup waits indefinitely. *Fix:* the manifest without that one `<hal>` block.
-*Where:* `recipe/fix-storage-persist.sh`, `recipe/vintf-manifest.no-omx.xml`, `recipe/gb-storagemount.sh`. *Status:* verified.
+*Where:* `recipe/fix-storage-persist.sh`, `recipe/gb-storagemount.sh`. *Status:* verified. The OMX part was a replacement vendor manifest (`vintf-manifest.no-omx.xml`) while the vendor image was Android 16; the Android 17 vendor image does not declare OMX, so it is gone.
 *Dead ends:* FUSE `ENOTCONN` and project-quota/`allocateBytes` theories were tested and rejected.
 
 ### 6. Task Manager and Diagnostics crash
@@ -144,6 +153,7 @@ service-specific error text. *Where:* `recipe/gbos-overlay.sh` (patch 4, in-line
 
 ### 8. No sound
 *Symptom:* nothing reaches the host's PipeWire although Android believes audio works; a 3 s tone is consumed in 0.7 s.
+*Applies to the Android 16 vendor image only. The Android 17 one has an AIDL audio HAL with its own PulseAudio support, and neither fix below is used with it.*
 *Cause, part 1:* the audio HAL runs **in-process** in `audioserver` (the 32-bit standalone service cannot run here, so the manifest declares it passthrough). Android 17's
 `libaudiohal` asks a HAL 7.x stream for its process id through `IBase::getDebugInfo()` after `prepareForWriting()` and returns `NAME_NOT_FOUND` when the answer
 is `NO_PID (-1)`, which is always the answer for an in-process object. The failure is silent; every later write then fails with `prepareForWriting twice (-61)`.
@@ -185,6 +195,12 @@ source now uses 1080.
    to "Reached maximum retry to restart Bluetooth".
 5. **A laptop would not stay asleep while Android Bluetooth was on**: with the adapter held, every suspend woke again within seconds, lid closed, until the battery ran down. The host helper now
    delays sleep (logind inhibitor), turns Android Bluetooth off so the adapter goes back to the host, and turns it on again after a wake with the lid open.
+6. **Bluetooth sat at `TURNING_ON` forever on the Android 17 vendor image**: its audio APEX declares `IBluetoothAudioProviderFactory/default` but nothing serves it, and the stack waits indefinitely for a
+   declared HAL (`Waited one second for android.hardware.bluetooth.audio...` once a second in logcat). `gb-bthal.sh` bind-mounts an empty manifest over that one declaration before the stack starts.
+7. **GBOS locked itself whenever another window was used** (Android 17 vendor image; not Bluetooth, noted here with its sibling): the new hwcomposer sends `KEY_SLEEP` after the window has been unfocused for
+   `persist.waydroid.unfocused_doze_ms` (default 10000). `gb-firstboot.sh` sets it to `0`, which disables the feature.
+8. **Invented sensors** (same image; also noted here): its sensors HAL is AOSP's example implementation, with an accelerometer, proximity, hinge angle and more that do not exist. `gb-nosensors.sh` covers the
+   declaration and stops the service before the framework starts, so GBOS has no sensors, as before.
 *Where:* `host/system/gb-bt-bridge.py`, `android/bthal_app`, `recipe/gb-bthal.sh`, `recipe/zzz-googlebook-waydroid.rc`. *Status:* verified (a real adapter works, Quick Share confirmed). A cold boot can still lose the race
 described in 4; restarting `vendor.bluetooth-1-1` after boot picks the real adapter.
 
@@ -475,11 +491,135 @@ link keeper every 5 s while Android was booting or on the login screen: an hour 
 service: [TROUBLESHOOTING](TROUBLESHOOTING.md#sound-memory-shutdown).
 *Where:* `host/phonehub/lib/gbos_env.py`, `host/phonehub/lib/gbos-env.sh`. *Status:* verified on the developer's machine.
 
+## Found on the Android 17 vendor image
+
+### 36. Android kills apps all through startup while swap is nearly empty
+*Symptom:* for the first minutes after a start (and after a laptop wakes) Android kills hundreds of apps (220 in the first
+six minutes, 254 in one minute after a wake), the login screen is started over and over, and the system is
+unresponsive. The kill reason is "watermark breached ... swap is low" with tens of GB of swap free.
+*Cause:* `lmkd` treats swap as compressed RAM (`ro.lmk.swap_compression_ratio`, default 1), so it counts no more free swap than
+there is free RAM. On a PC with a swap partition and swap file that reads as "out of swap" whenever RAM is tight. The
+`swap_free_low_percentage` override in `gb-firstboot.sh` was an earlier workaround for the same misreading.
+*Fix:* `ro.lmk.swap_compression_ratio 0` at `early-init`, which makes it use the real free swap.
+*Where:* `recipe/zzz-googlebook-waydroid.rc`. *Status:* verified on one machine (8 GB RAM, zram + partition + file swap): kills in
+the first six minutes 220 -> 0, login screen starts 26 -> 1. Machines with only zram are unchanged.
+
+### 37. Background apps pile up after boot
+*Symptom:* a few minutes after boot about 100 background processes hold 1.5 GB, and the container's kernel memory is
+about 770 MB (4,000+ threads: stacks and page tables).
+*Cause:* Android's cached-process limit is 1024 here, and with the killer fixed (36) nothing else reclaims them. Boot
+broadcasts start apps such as Docs, Sheets, Slides, Fitbit and Photos, and they stay.
+*Fix:* `device_config put activity_manager max_cached_processes 50`. Android applies it 10 minutes after boot
+(`no_kill_cached_processes_post_boot_completed_duration_millis`, 600000). 32 was tried first; 50 felt better.
+*Where:* `recipe/gb-firstboot.sh`. *Status:* verified on one machine: 97 processes / 4.9 GB (RAM + swap, the container's cgroup)
+a few minutes after boot, 26 / 3.8 GB after the trim, no apps reloading in daily use.
+
+### 38. System crash when the phone reconnects after sleep
+*Symptom:* after a laptop woke, `system_server` died with `ArrayIndexOutOfBoundsException` in `HashMap.keysToArray`, called from
+`DevicePresenceProcessor.setOnDevicePresenceEventListener`; the desktop restarted and came back half logged in.
+*Cause:* the patch for the companion-device race ([PATCHES](../recipe/PATCHES.md)) replays presence over a *copy* of the live set,
+and the copy itself can fail when the set changes under it. It only caught `ConcurrentModificationException`.
+*Fix:* the handler catches `RuntimeException`.
+*Where:* `recipe/patch-services-cdm-race.py` (and the pinned result in `installer/derive_patched.py`). *Status:* built and
+installed; a race, so not provoked on purpose. It affects the Android 16 vendor image the same way.
+
+### 39. A closed app's window stays on the PC, frozen
+*Symptom:* an app opened from the PC's app menu (the Play Store, for example) is closed with its X, and its last frame stays
+on screen for good. Android has no window for it any more (`dumpsys activity` shows no standard task) but the
+compositor reports `waydroid.open_windows=1`, and logs `Making inactive window snapshot for <task>` over and over.
+*Cause:* launching an app from the PC sets `waydroid.active_apps` to its package. Stock Waydroid's framework clears that
+when the app's last window closes; Googlebook's does not (both vendor images), so the compositor keeps the window's
+last frame as a snapshot. App Cast windows were never affected because the link daemon resets the property for them.
+*Fix:* the in-container watcher in `gb-link-daemon.py` resets `waydroid.active_apps` to `none` once the named app has had
+a window and no app windows are left (it waits for the first window so it cannot fire between "launch" and "window"). The
+ghost goes about a second after Android removes the window. By hand: `setprop waydroid.active_apps none`.
+*Where:* `host/phonehub/gb-link-daemon.py` (`_HEADS_UP_SCRIPT`). *Status:* verified on one machine (Play Store, twice reproduced, once fixed).
+With another app window still open the leftover may stay until that one closes; not tested.
+
+### 40. ARM apps crash or hang
+*Symptom:* since recovery `17.CL3B.260622.301.R2`, ARM-only apps do not run. With Google's translator selected they abort on opening
+(`jni_trampolines.cc:319: CHECK failed: 0 != 0` in the crash log). With Intel's, a Unity game opens, then hangs with about 11 CPU cores busy.
+*Cause:* this image has two ARM translators. `ro.dalvik.vm.native.bridge` picks one.
+Google's (`libndk_translation.so`) looks up the table `native_bridge_jni_trampolines` in `libnative_bridge_vdso.so`, and the copy of
+that library in the image does not have it, so any app whose ARM library has `JNI_OnLoad` aborts. Intel's Houdini
+(`libhoudini.so`, the image's default) loads the game, but translates the same few code blocks over 100,000 times, fills
+its 132 MB code cache, and deadlocks while clearing it: one thread holds the only translator and waits for all others to pause, and
+others wait for the translator. Why it repeats them is unknown. The Android 16 vendor image selects Google's translator and the
+Android 17 one selects none, so the first should fail the first way (not tried) and the second fails the second way.
+*Fix:* build `libnative_bridge_vdso.so` from AOSP's source with the table added (415 stubs of 8 bytes; the translator hooks each
+address, so their code never runs), and select Google's translator in the vendor `build.prop`. Keep the image's
+`ro.berberis.is_2nd_native_bridge=true`: with it, `init` mounts Google's ARM libraries over Houdini's. With it set to `false`, ARM apps crash at once.
+*Where:* `native/vdso-arm64.S`, `recipe/gbos-overlay.sh`, `build_vendor` in `recipe/gbos-image.sh`. *Status:* verified on one machine (Intel,
+Android 17 vendor): a JNI test fails with the image's library and passes with this one, and Tetris and Digimon Alysion (both Unity) run. Not tested: AMD, and the Android 16 vendor image.
+
+### 41. Phone link drops every 45 seconds ("Looking for your nearby devices")
+*Symptom:* the Cross-device notification flips between "Connected" and "Looking for your nearby devices" every ~45–60 s even though Play services' LAN socket to the phone stays established. `logcat` shows `[nbz] Connection upgrade timed out for device ... Timed out waiting for 45000 ms`, `More callbacks remain for device ... ignoring disconnect request`, and `Buffering the received message; no callbacks registered ... appPackageName=com.google.ambient.streaming`.
+*Cause:* both Play services (`com.google.android.gms`) and the Cross-device app (`com.google.ambient.streaming`) share Play services' `DtdiConnections` connection. When Play services upgrades the link to `WIFI_LAN` (`HIGH`) before `com.google.ambient.streaming` registers its capability listener (at boot, after `refresh_gms`, or when the service is restarted on a live connection), `DtdiConnections` sees bandwidth is requested as `ANY` (`Bandwidth is ANY; registering monitor but not upgrading`) and never emits a new `HIGH` event; `[nbz]` times out after 45 s, tries to disconnect, Play services refuses because its own channel is still open, and `[nbz]` retries in a permanent loop while `dumpsys notification` still reports `Connected` between timeouts.
+*Fix:* `gb-hub-link.sh` skips kicking `ForegroundDiscoveryService` when `phone_transport_up` sees an established Play services LAN socket (`kick_fail_streak + cast_repair_streak == 0`), and when no cast window is open (`maybe_recover_upgrade_loop` / `recover_upgrade_loop`), detects fresh `[nbz]` upgrade timeouts or unrouted `com.google.ambient.streaming` buffers on an active socket and resets both `com.google.ambient.streaming` and `com.google.android.gms` together so `ForegroundDiscoveryService` catches the fresh `LOW -> HIGH` upgrade cleanly (rate-limited to at most once every 300 s).
+*Where:* `host/phonehub/gb-hub-link.sh`. *Status:* verified live on one machine (dual reset re-established `com.google.ambient.streaming` channel and cleared the 45 s timeout loop).
+
+### 42. Starting GBOS cuts off the PC's own FUSE mounts
+*Symptom:* 10 to 20 seconds after GBOS starts, the PC's FUSE file systems die: `/run/user/<uid>/gvfs` answers "Transport endpoint
+is not connected" (network folders opened in GNOME Files), `xdg-document-portal` exits with status 21 (Flatpak apps lose file
+access), and a running AppImage would lose its files too. Seen on every start since at least 2026-12-09, so not tied to an image update.
+*Cause:* Android's `init.rc` mounts the kernel's list of FUSE connections (`mount fusectl none /sys/fs/fuse/connections`), and
+`vold` aborts every connection on that list when the framework starts (`abortFuse`, "Aborting fuse connection entry"). In a
+container that list is the whole machine's, so Android also aborts the PC's connections.
+*Fix:* `umount /sys/fs/fuse/connections` at `on init`, right after `init.rc` mounts it. With the folder empty, vold aborts nothing.
+Android's own storage does not need the list: its connections end by themselves when the process holding them exits.
+*Where:* `recipe/zzz-googlebook-waydroid.rc`. *Status:* verified on one machine (Intel, Android 17 vendor): the document portal and
+GNOME's network folder mount survived two GBOS starts. To bring them back after an older GBOS broke them:
+`systemctl --user restart xdg-document-portal`, and log out and in for the network folder.
+
+### 43. After an update the PC keeps running the old network services
+*Symptom:* the health check's Network test fails: the container has `eth0`, `wlan0` and `wlan1` but no `eth1`, while the phone
+link still works over the other routes. `journalctl -u gb-lan` repeats `No such file or directory:
+'/root/.local/share/waydroid/data/local/tmp/gb-lan.conf.tmp'` every few seconds, from a process started days before the update.
+*Cause:* `host/install-host.sh` does not restart `gb-lan` and `gb-wifi-host` under a running GBOS (it would pull the network
+away), and leaves the new copy for the next boot. A PC that only ever suspends never gets there, so it kept a copy from before the
+fix that reads Waydroid's data folder from `config_session`.
+*Fix:* `gbos-overlay.sh` runs with GBOS stopped (Update's bake and Upgrade GBOS both go through it), so it restarts each of the two
+that started before its installed file changed.
+*Where:* `recipe/gbos-overlay.sh`. *Status:* the restart condition tested with a stand-in `systemctl`; not yet run on a PC.
+By hand: stop GBOS, `sudo systemctl restart gb-lan gb-wifi-host`, start GBOS (or reboot).
+
+### 44. Touchscreen fingers move ten times too far
+*Symptom:* on a PC with a touchscreen, scrolling the app drawer flings hard from a tiny movement, and apps that need precise
+taps can ignore them (the slight jitter of a tap is enough to become a drag). Touchpad two-finger scroll is fine.
+*Cause:* hwcomposer turns touchpad scroll into a one-finger swipe on the touchscreen device, moving
+`persist.waydroid.scroll_sensitivity` x display scale pixels per scroll step. The rc set it to `1.0` (parsed as 1), about one pixel
+per step, too little to scroll, so `input-bridge` multiplied every touch position by 10 from where the gesture started. Real fingers
+arrive on the same device, so they were multiplied too (a second finger even relative to the first finger's start).
+*Fix:* the rc sets `scroll_sensitivity` to 10, the same touchpad speed, made by hwcomposer itself, and `input-bridge` passes
+positions through unchanged. Both vendor images read the property (it is set at every boot, not stored in `/data`).
+*Where:* `recipe/zzz-googlebook-waydroid.rc`, `native/input-bridge.c`. *Status:* touchpad scroll checked on a laptop without a
+touchscreen (same feel as before); the touchscreen itself not yet tested.
+
+### 45. Multi-window apps show only their title bar
+*Symptom:* in multi-window mode, an app opened from the PC's app menu (Calendar, YouTube, Tetris) gets its own PC window
+showing only Android's title bar (and sometimes the app's toolbar); below it the desktop shows through, while the app
+runs and plays sound. Apps without Android's title bar draw. The full GBOS window is fine. `dumpsys SurfaceFlinger` lists
+the app's layers as `CLIENT`, and hwcomposer's layer-set log marks them `[skip]`.
+*Cause:* since Googlebook 17.CL3B.260622.301.R2, a desktop window has rounded corners and a box shadow. The composer cannot
+draw either, so SurfaceFlinger draws those layers itself, into the one full-screen picture. Multi-window mode builds each
+PC window from that app's own layers and never shows the full-screen picture, so the content was missing. SystemUI's
+`persist.wm.debug.desktop_use_rounded_corners` and `..._use_window_shadows` switch the two off. Turning the shadow off as
+well broke something else: the shadowed task layer is how `libgb-sf-waydroid.so` names a layer's task, so a new window's
+first frames got a made-up task id (`900000` + a hash of the package), and the PC kept a second, frozen copy that took no
+input.
+*Fix:* in multi-window mode the rc sets `persist.wm.debug.desktop_use_rounded_corners false` (and `true` again in
+single-window mode); the shadow stays on. The task layer still goes to the full-screen picture, which only costs the
+shadow a PC window doesn't need. Closing such a window also lagged: entry 39's watcher looked every 2 s, and now wakes on
+Android's `wm_task_removed` event, so the window goes about half a second after its X.
+*Where:* `recipe/zzz-googlebook-waydroid.rc`, `host/phonehub/gb-link-daemon.py` (`_HEADS_UP_SCRIPT`). *Status:* drawing and
+input verified on one machine (Photos, Calendar) with the property set by hand; the rc line and the faster close not yet
+through a restart.
+
 ## Found on a CachyOS machine (kernel 7.3.8, Rust binder, no active LSM)
 
 This machine had run stock Waydroid with waydroid_script's houdini, and its images were symlinks into the user's home.
 
-### 36. Boot stops early: `vold` waits for `hwservicemanager.ready`
+### 46. Boot stops early: `vold` waits for `hwservicemanager.ready`
 *Symptom:* the kernel log repeats `vold: Waited for hwservicemanager.ready for a second, waiting another...`; init never logs
 `starting service 'hwservicemanager'`, although `init.rc` runs `start hwservicemanager`.
 *Cause:* the ATV donor's `hwservicemanager.rc` execs `/system/system_ext/bin/hwservicemanager`; in the Googlebook image
@@ -492,7 +632,7 @@ install`, which resets the overlay) removes the stale directory. Leaked devices:
 `for n in $(sudo dmsetup ls | awk '/^com\./{print $1}'); do sudo dmsetup remove "$n"; done`.
 *Where:* `recipe/gbos-image.sh`. *Status:* verified on that machine.
 
-### 37. Black screen on a kernel with no active LSM (keystore2)
+### 47. Black screen on a kernel with no active LSM (keystore2)
 *Symptom:* boot animation, then black; `system_server` dies in a loop with `Failed to import secret key ... remote process
 probably died`, then (once binder works) keystore2 logs `check_keystore_permission: getcon failed ... Invalid argument (os error 22)`
 and `system_server` dies with `Failed to initialize Keystore super keys for user 0`.
@@ -503,7 +643,7 @@ keystore2 reads for its own. `check` used to report "SELinux is active" for any 
 both lookups for Waydroid's processes only. `check` now reports the case. Alternative: enable AppArmor on the kernel command line.
 *Where:* `kernel/secctx/gbos_secctx.c`, `kernel/gbos-secctx.py`, `installer/gbos-install.py`. *Status:* verified on that machine.
 
-### 38. Boot loop at boot_completed: `Unsupported zygote ABI: x86`
+### 48. Boot loop at boot_completed: `Unsupported zygote ABI: x86`
 *Symptom:* GBOS reaches the user's screen for a moment, then restarts; `system_server` dies on `android.display` with
 `Failed to inform zygote of boot_completed`, caused by `ZygoteStartFailedEx: Unsupported zygote ABI: x86`.
 *Cause:* waydroid_script's houdini/ndk_translation install writes the ABI list (with 32-bit x86) and a native bridge into
@@ -512,7 +652,7 @@ both lookups for Waydroid's processes only. `check` now reports the case. Altern
 *Fix:* `gbos-image.sh` removes those properties from `waydroid.cfg` and both prop files on every run (the config is in the
 backup it takes first). The image brings its own ARM translation. *Where:* `recipe/gbos-image.sh`. *Status:* verified on that machine.
 
-### 39. `services-gb.jar` does not match its pin on Arch
+### 49. `services-gb.jar` does not match its pin on Arch
 *Symptom:* `prepare` stops with `services-gb.jar: result ... does not match the pinned ...` although every other derived file matches.
 *Cause:* the jar was repacked with deflate, whose output depends on the zlib implementation; Arch's `zlib-ng-compat` deflates
 differently from classic zlib. *Fix:* entries are stored uncompressed, so the jar is byte-identical on any host; new pin.
@@ -522,6 +662,7 @@ differently from classic zlib. *Fix:* entries are stored uncompressed, so the ja
 
 ## Things that did not work (and why they are worth knowing)
 
+* **Android's app freezer** (`cached_apps_freezer`, which stops cached apps using CPU and pulling pages back out of swap): always off, `Freezer: Unable to read freezer info: Invalid argument`. The kernel's binder driver records a process by its kernel-wide id (`proc->pid = current->tgid`) while Android inside the container asks by its own namespace's id, so the lookup never matches. It needs a kernel change, so no setting fixes it.
 * **Overriding a Google flag with the documented broadcast** (`FLAG_OVERRIDE`): always "Successfully set flag overrides? false", on any package name. The security gate rejects it on a `release-keys` build.
 * **Editing the cross-device app's own flag snapshot** while Play services' shared snapshot exists: no effect (entry 16, step 2).
 * **Hairpin NAT through the virtual Wi-Fi radio:** broken by `mac80211_hwsim` copying conntrack state.

@@ -8,12 +8,7 @@
 #      com.android.webview). After this the factory 149 no longer exists on the system. The folder keeps its old
 #      name only because overlayfs replaces the file at the same path; Android uses the package name, not the path.
 #   2) Stub: vendor.google.desktop.serviceability (lets Task Manager / Diagnostics open) -> /system_ext/app.
-#   3) Vendor VINTF manifest WITHOUT the OMX codec-store HAL declaration (vintf-manifest.no-omx.xml). That HAL's binary is
-#      32-bit-only and cannot run on this 64-bit image, but the manifest still declares it, so system_server's
-#      StorageManagerService thread waits forever for it inside MediaCodecList, never finishes unlocking users, and
-#      Android then reports ALL storage as "unmounted" to apps -> Play Store error 1047. Without the declaration the
-#      lookup fails instantly and boot continues.
-#   4) gb-firstboot.sh and unlock-signin (WebView flags without --single-process) are re-installed;
+#   3) gb-firstboot.sh and unlock-signin (WebView flags without --single-process) are re-installed;
 #      gb-firstboot.sh also selects com.android.webview as the provider every boot, as a safety net.
 #
 # Usage:  1) shut Waydroid down cleanly    2) sudo bash gbos-overlay.sh    3) start Waydroid
@@ -29,13 +24,14 @@ STUB_DST="$OV/system_ext/app/ServiceabilityStub"
 if [ "$(id -u)" != 0 ]; then echo "run with sudo"; exit 1; fi
 
 if [ "${1:-}" = "--remove" ]; then
-    rm -rf "$WV_DIR" "$STUB_DST" "$OV/system_ext/app/GbHubWidget"
+    rm -rf "$WV_DIR" "$STUB_DST" "$OV/system_ext/app/GbHubWidget" "$OV/system_ext/app/GbShared"
     rm -f "$OV/vendor/etc/vintf/manifest.xml" "$OV/vendor/etc/media_codecs_c2.xml"; rmdir "$OV/vendor/etc/vintf" 2>/dev/null || true
     rm -f "$OV/system/lib64/libselinux.so" /var/lib/waydroid/overlay_rw/system/system/lib64/libselinux.so   # host-side rm: no whiteout
     rm -f "$OV/product/overlay/GbLanWifiOverlay.apk"; rmdir "$OV/product/overlay" 2>/dev/null || true
-    rm -f "$OV/system/bin/gb-fakeap.sh" "$OV/system/bin/gb-fridaserver.sh" "$OV/system/bin/gb-dhcpd" "$OV/system/bin/gb-portrelay" "$OV/system/bin/gb-portrelay.sh" "$OV/system/bin/gb-wifi.sh" "$OV/system/bin/gb-storagemount.sh" "$OV/system/etc/fakewifi.apk" "$OV/vendor/etc/vintf/manifest/android.hardware.wifi.xml" "$OV/vendor/etc/init/android.hardware.cas@1.2-service.rc" "$OV/vendor/etc/init/android.hardware.media.omx@1.0-service.rc" "$OV/vendor/etc/init/android.hardware.camera.provider@2.7-external-service.rc" "$OV/vendor/etc/init/android.hardware.wifi.supplicant-service.rc" "$OV/system/etc/init/udsattestation.rc"; rmdir "$OV/vendor/etc/vintf/manifest" 2>/dev/null || true
+    rm -f "$OV/system/bin/gb-fakeap.sh" "$OV/system/bin/gb-fridaserver.sh" "$OV/system/bin/gb-dhcpd" "$OV/system/bin/gb-portrelay" "$OV/system/bin/gb-portrelay.sh" "$OV/system/bin/gb-zygote-stub" "$OV/system/bin/gb-wifi.sh" "$OV/system/bin/gb-storagemount.sh" "$OV/system/etc/fakewifi.apk" "$OV/vendor/etc/vintf/manifest/android.hardware.wifi.xml" "$OV/vendor/etc/init/android.hardware.cas@1.2-service.rc" "$OV/vendor/etc/init/android.hardware.media.omx@1.0-service.rc" "$OV/vendor/etc/init/android.hardware.camera.provider@2.7-external-service.rc" "$OV/vendor/etc/init/android.hardware.wifi.supplicant-service.rc" "$OV/system/etc/init/udsattestation.rc"; rmdir "$OV/vendor/etc/vintf/manifest" 2>/dev/null || true
     rm -f "$OV/system/bin/gb-helpers.sh" "$OV/system/etc/gb-helpers.jar"
-    rm -f "$OV/system/bin/gb-lan.sh" "$OV/system/etc/ethcfg.apk" "$OV/system/bin/gb-bthal.sh" "$OV/system/etc/bthal.apk" "$OV/system/bin/gb-audiofix.sh" "$OV/system/bin/gb-waydroidplatform.sh" "$OV/system/etc/waydroid-platform.jar" "$OV/system/bin/gb-continuity.sh" "$OV/system/etc/gb-continuity.jar" "$OV/system/bin/gb-surfaceflinger.sh" "$OV/system/lib64/libgb-sf-waydroid.so" "/var/lib/waydroid/overlay_rw/system/system/lib64/libgb-sf-waydroid.so" "$OV/system/lib64/vendor.waydroid.display@1.0.so" "/var/lib/waydroid/overlay_rw/system/system/lib64/vendor.waydroid.display@1.0.so" "$OV/system/bin/hw/vendor.waydroid.task@1.0-service" "/var/lib/waydroid/overlay_rw/system/system/bin/hw/vendor.waydroid.task@1.0-service" "$OV/system/bin/gb-hwcomposer.sh" "$OV/vendor/lib64/libgb-hwc-waydroid.so" "/var/lib/waydroid/overlay_rw/vendor/lib64/libgb-hwc-waydroid.so" "$OV/vendor/etc/permissions/android.hardware.bluetooth_le.xml" "$OV/vendor/etc/permissions/android.hardware.usb.host.xml" "$OV/system/etc/audioctl.apk" "$OV/system/lib64/libaudiohal@7.1.so" "/var/lib/waydroid/overlay_rw/system/system/lib64/libaudiohal@7.1.so" "$OV/system/lib64/libinputflinger.so" "/var/lib/waydroid/overlay_rw/system/system/lib64/libinputflinger.so" "$OV/system/bin/input-bridge" "/var/lib/waydroid/overlay_rw/system/system/bin/input-bridge"
+    rm -f "$OV/system/lib64/berberis/arm64/libnative_bridge_vdso.so"; rmdir "$OV/system/lib64/berberis/arm64" "$OV/system/lib64/berberis" 2>/dev/null || true
+    rm -f "$OV/system/bin/gb-lan.sh" "$OV/system/etc/ethcfg.apk" "$OV/system/bin/gb-nosensors.sh" "$OV/system/bin/gb-bthal.sh" "$OV/system/etc/bthal.apk" "$OV/system/bin/gb-audiofix.sh" "$OV/system/bin/gb-waydroidplatform.sh" "$OV/system/etc/waydroid-platform.jar" "$OV/system/bin/gb-continuity.sh" "$OV/system/etc/gb-continuity.jar" "$OV/system/bin/gb-surfaceflinger.sh" "$OV/system/lib64/libgb-sf-waydroid.so" "/var/lib/waydroid/overlay_rw/system/system/lib64/libgb-sf-waydroid.so" "$OV/system/lib64/vendor.waydroid.display@1.0.so" "/var/lib/waydroid/overlay_rw/system/system/lib64/vendor.waydroid.display@1.0.so" "$OV/system/bin/hw/vendor.waydroid.task@1.0-service" "/var/lib/waydroid/overlay_rw/system/system/bin/hw/vendor.waydroid.task@1.0-service" "$OV/system/bin/gb-hwcomposer.sh" "$OV/vendor/lib64/libgb-hwc-waydroid.so" "/var/lib/waydroid/overlay_rw/vendor/lib64/libgb-hwc-waydroid.so" "$OV/vendor/etc/permissions/android.hardware.bluetooth_le.xml" "$OV/vendor/etc/permissions/android.hardware.usb.host.xml" "$OV/system/etc/audioctl.apk" "$OV/system/lib64/libaudiohal@7.1.so" "/var/lib/waydroid/overlay_rw/system/system/lib64/libaudiohal@7.1.so" "$OV/system/lib64/libinputflinger.so" "/var/lib/waydroid/overlay_rw/system/system/lib64/libinputflinger.so" "$OV/system/bin/input-bridge" "/var/lib/waydroid/overlay_rw/system/system/bin/input-bridge"
     rmdir "$OV/product/app" "$OV/product" 2>/dev/null || true
     echo "Removed the GBOS overlay files. It takes effect the next time GBOS starts."
     exit 0
@@ -53,7 +49,7 @@ if [ -f "$W/gbos-base.id" ] && [ -f "$IMG" ]; then
     fi
 fi
 
-for f in "$WV_SRC" "$STUB_SRC" "$W/gb-firstboot.sh" "$W/unlock-signin" "$W/fix-ui.js" "$W/android.software.virtualization_framework.xml" "$W/android.hardware.usb.host.xml" "$W/android.hardware.bluetooth_le.xml" "$W/vintf-manifest.no-omx.xml"; do
+for f in "$WV_SRC" "$STUB_SRC" "$W/gb-firstboot.sh" "$W/unlock-signin" "$W/fix-ui.js" "$W/android.software.virtualization_framework.xml" "$W/android.hardware.usb.host.xml" "$W/android.hardware.bluetooth_le.xml"; do
     [ -f "$f" ] || { echo "missing: $f"; exit 1; }
 done
 # The rootfs is only populated while the container runs, so the factory path can't be checked here; it was verified on
@@ -75,12 +71,18 @@ install -m 644 "$STUB_SRC" "$STUB_DST/ServiceabilityStub.apk"
 # and a reset of Android's data keeps it. Built only by `gbos-install.py prepare --phone-hub`.
 if [ -f "$W/gbhub_widget/build/gbhub_widget.apk" ]; then
     install -D -m 644 "$W/gbhub_widget/build/gbhub_widget.apk" "$OV/system_ext/app/GbHubWidget/GbHubWidget.apk"
-    echo "baked the Phone Hub widget (add it from the desktop's widget picker: 'Phone Hub')"
+    echo "installed the Phone Hub widget (add it from the desktop's widget picker: 'Phone Hub')"
 else
     echo "Phone Hub widget not built (prepare without --phone-hub): skipped"
 fi
+# "GBOS Shared" in the Files app's sidebar: the PC folder that host/system/gb-share.py mounts for it. Without that helper it shows
+# nothing. A system app, so every user has it. Older work folders have not built it: then skipped.
+if [ -f "$W/gbshared_app/build/gbshared.apk" ]; then
+    install -D -m 644 "$W/gbshared_app/build/gbshared.apk" "$OV/system_ext/app/GbShared/GbShared.apk"
+fi
 install -D -m 755 "$W/gb-firstboot.sh" "$OV/system/bin/gb-firstboot.sh"
 install -D -m 755 "$W/gb-audiofix.sh" "$OV/system/bin/gb-audiofix.sh"   # master-mute watcher (sound)
+install -D -m 755 "$W/gb-nosensors.sh" "$OV/system/bin/gb-nosensors.sh"   # no sensors, instead of the vendor's invented ones
 install -D -m 755 "$W/gb-bthal.sh" "$OV/system/bin/gb-bthal.sh"   # Bluetooth HAL launcher (real adapter via host helper, else simulated)
 install -D -m 644 "$W/bthal_app/build/bthal.apk" "$OV/system/etc/bthal.apk"   # Java Bluetooth HCI HAL
 install -D -m 755 "$W/gb-lan.sh" "$OV/system/bin/gb-lan.sh"   # LAN presence, container half (applies the host-chosen static IP)
@@ -90,6 +92,7 @@ install -D -m 755 "$W/gb-wifi.sh" "$OV/system/bin/gb-wifi.sh"
 install -D -m 755 "$W/fakeap/gb-fakeap.sh" "$OV/system/bin/gb-fakeap.sh"   # fake Wi-Fi access point named like the host network (section 3.20)
 install -D -m 755 "$W/portrelay/gb-portrelay.sh" "$OV/system/bin/gb-portrelay.sh"   # 127.0.0.1:2222 -> Terminal VM sshd
 install -D -m 755 "$W/portrelay/gb-portrelay" "$OV/system/bin/gb-portrelay"
+install -D -m 755 "$W/gb-zygote-stub" "$OV/system/bin/gb-zygote-stub"   # required: the rc's zygote_secondary runs it
 install -D -m 755 "$W/fakeap/gb-dhcpd" "$OV/system/bin/gb-dhcpd"        # its tiny DHCP server (static binary)
 install -D -m 755 "$W/wallpaper-sync-daemon.sh" "$OV/system/bin/wallpaper-sync-daemon.sh"   # user 10 -> user 0 wallpaper/Monet sync
 install -D -m 644 "$W/fakewifi_app/build/fakewifi.apk" "$OV/system/etc/fakewifi.apk"
@@ -144,6 +147,11 @@ fi
 if [ -f "$W/libgb-hwc-waydroid.so" ]; then
     install -D -m 644 "$W/libgb-hwc-waydroid.so" "$OV/vendor/lib64/libgb-hwc-waydroid.so"
 fi
+# ARM apps: Google's translator needs a table that its companion library in this image lacks (native/vdso-arm64.S). Android's
+# init mounts this folder over /system/lib64/arm64 when that translator is selected, so one copy is enough.
+if [ -f "$W/libnative_bridge_vdso.so" ]; then
+    install -D -m 644 "$W/libnative_bridge_vdso.so" "$OV/system/lib64/berberis/arm64/libnative_bridge_vdso.so"
+fi
 install -D -m 644 "$W/fix-ui.js" "$OV/system/etc/fix-ui.js"   # sign-in page injection (incl. focused-input paint fix); gb-firstboot copies it to /data if absent
 # Linux Terminal (AVF): the framework only registers VirtualMachineManager when this feature is declared; the stripped vendor image omits it.
 # USB host: without this feature UsbService never creates its UsbHostManager, so Android cannot enumerate or open any USB device
@@ -180,31 +188,6 @@ os.makedirs(os.path.dirname(dst), exist_ok=True)
 open(dst, "wb").write(b); os.chmod(dst, 0o644)
 print("patched libselinux.so")
 PYEOF
-# Audio (sound): Android 17's libaudiohal@7.1 asks a HAL-7.x stream for its process ID via IBase::getDebugInfo() after
-# prepareForWriting() and fails with NAME_NOT_FOUND (-2) when the answer is NO_PID (-1). This image runs the audio HAL
-# IN-PROCESS (passthrough; the standalone 32-bit audio service cannot run on this 64-bit-only system), and an in-process
-# HIDL object always reports pid -1. The failure is silent, the HAL keeps its half of the stream queue, every later write
-# gets "prepareForWriting twice" (-61), and no sound ever leaves audioserver. Patch ONE compare-and-jump in a copy of
-# libaudiohal@7.1.so (83 f8 ff 74 07 -> five NOPs) so the -1 is accepted; the PID is only used for an optional
-# HAL-thread priority request that is off by default. Original kept as libaudiohal-7.1.orig.so; undo with --remove.
-python3 - "$W/libaudiohal-7.1.orig.so" "$OV/system/lib64/libaudiohal@7.1.so" <<'PYEOF'
-import hashlib, os, sys
-src, dst = sys.argv[1], sys.argv[2]
-b = bytearray(open(src, "rb").read())
-assert len(b) == 2337472 and hashlib.md5(b).hexdigest() == "6bce5ac1da7483299bcb9b50cbfd32c3", "unexpected libaudiohal-7.1.orig.so"
-OFF = 0xb6b8d                                   # file offset == vaddr in this R+E segment
-assert bytes(b[OFF-6:OFF]) == bytes.fromhex("8b8530ffffff"), "unexpected code before patch site"
-assert bytes(b[OFF:OFF+5]) == bytes.fromhex("83f8ff7407"), "unexpected patch-site bytes"
-assert bytes(b[OFF+5:OFF+7]) == bytes.fromhex("8903"), "unexpected code after patch site"
-orig = bytes(b)
-b[OFF:OFF+5] = b"\x90" * 5
-diff = [i for i, (x, y) in enumerate(zip(orig, b)) if x != y]
-assert len(orig) == len(b) and diff and all(OFF <= i < OFF + 5 for i in diff), "unexpected bytes changed"
-os.makedirs(os.path.dirname(dst), exist_ok=True)
-open(dst, "wb").write(b); os.chmod(dst, 0o644)
-print("patched libaudiohal@7.1.so")
-PYEOF
-
 # Fullscreen / display-resize crash: Waydroid's input-bridge presents the host pointer as an absolute PEN that is held "in
 # range" forever (BTN_TOOL_PEN is set once and never released), so Android keeps a permanent stylus hover. When the display
 # size changes (e.g. hiding the host's top panel so the window goes fullscreen) the touch mapper is reconfigured and
@@ -241,16 +224,17 @@ install -D -m 755 "$W/input-bridge" "$OV/system/bin/input-bridge"
 # would keep running the old file. Drop stale upper copies so the lower (baked) ones take effect. Paths in overlay_rw:
 # system/system/..., system/system_ext/..., system/product/... and vendor/... (no second "vendor"). MEASURED 2026-12-09:
 # with vendor/vendor/... here, a stale libgb-hwc-waydroid.so from 11-26 kept shadowing every newer bake.
-for f in system/system/bin/unlock-signin system/system/bin/gb-firstboot.sh system/system/bin/gb-audiofix.sh system/system/bin/gb-waydroidplatform.sh system/system/etc/waydroid-platform.jar system/system/bin/gb-continuity.sh system/system/etc/gb-continuity.jar system/system/bin/gb-helpers.sh system/system/etc/gb-helpers.jar system/system/bin/gb-surfaceflinger.sh system/system/lib64/libgb-sf-waydroid.so system/system/lib64/vendor.waydroid.display@1.0.so system/system/bin/hw/vendor.waydroid.task@1.0-service system/system/bin/gb-hwcomposer.sh vendor/lib64/libgb-hwc-waydroid.so system/system/bin/gb-bthal.sh system/system/bin/gb-lan.sh system/system/bin/gb-wifi.sh system/system/bin/gb-fakeap.sh system/system/bin/gb-dhcpd system/system/bin/gb-storagemount.sh system/system/bin/gb-portrelay system/system/bin/gb-portrelay.sh system/system/bin/gb-fridaserver.sh system/system/etc/fakewifi.apk system/system/etc/ethcfg.apk system/system/etc/bthal.apk system/system/etc/fix-ui.js system/system/etc/audioctl.apk system/system/lib64/libselinux.so system/system/lib64/libaudiohal@7.1.so system/system/lib64/libinputflinger.so system/system/bin/input-bridge system/system_ext/etc/init/zzz-googlebook-waydroid.rc system/system/etc/init/udsattestation.rc system/system/etc/init/magisk.rc vendor/etc/init/android.hardware.cas@1.2-service.rc vendor/etc/init/android.hardware.media.omx@1.0-service.rc vendor/etc/init/android.hardware.camera.provider@2.7-external-service.rc vendor/etc/init/android.hardware.wifi.supplicant-service.rc system/product/etc/permissions/android.hardware.biometrics.face.xml; do
+for f in system/system/bin/unlock-signin system/system/bin/gb-firstboot.sh system/system/bin/gb-audiofix.sh system/system/bin/gb-waydroidplatform.sh system/system/etc/waydroid-platform.jar system/system/bin/gb-continuity.sh system/system/etc/gb-continuity.jar system/system/bin/gb-helpers.sh system/system/etc/gb-helpers.jar system/system/bin/gb-surfaceflinger.sh system/system/lib64/libgb-sf-waydroid.so system/system/lib64/vendor.waydroid.display@1.0.so system/system/bin/hw/vendor.waydroid.task@1.0-service system/system/bin/gb-hwcomposer.sh vendor/lib64/libgb-hwc-waydroid.so system/system/lib64/berberis/arm64/libnative_bridge_vdso.so system/system/bin/gb-nosensors.sh system/system/bin/gb-bthal.sh system/system/bin/gb-lan.sh system/system/bin/gb-wifi.sh system/system/bin/gb-fakeap.sh system/system/bin/gb-dhcpd system/system/bin/gb-storagemount.sh system/system/bin/gb-portrelay system/system/bin/gb-portrelay.sh system/system/bin/gb-zygote-stub system/system/bin/gb-fridaserver.sh system/system/etc/fakewifi.apk system/system/etc/ethcfg.apk system/system/etc/bthal.apk system/system/etc/fix-ui.js system/system/etc/audioctl.apk system/system/lib64/libselinux.so system/system/lib64/libinputflinger.so system/system/bin/input-bridge system/system_ext/etc/init/zzz-googlebook-waydroid.rc system/system/etc/init/udsattestation.rc system/system/etc/init/magisk.rc vendor/etc/init/android.hardware.cas@1.2-service.rc vendor/etc/init/android.hardware.media.omx@1.0-service.rc vendor/etc/init/android.hardware.camera.provider@2.7-external-service.rc vendor/etc/init/android.hardware.wifi.supplicant-service.rc system/product/etc/permissions/android.hardware.biometrics.face.xml; do
     rm -f "/var/lib/waydroid/overlay_rw/$f"
 done
 rm -rf "$OV/system/etc/init/magisk" "/var/lib/waydroid/overlay_rw/system/system/etc/init/magisk" "$OV/product/etc/permissions/android.hardware.biometrics.face.xml"
-# Shadow the vendor VINTF manifest (overlay lower layer survives gbos-image.sh/reset). Must stay well-formed XML.
-python3 -c "import xml.dom.minidom,sys; xml.dom.minidom.parse(sys.argv[1])" "$W/vintf-manifest.no-omx.xml"
-install -D -m 644 "$W/vintf-manifest.no-omx.xml" "$OV/vendor/etc/vintf/manifest.xml"
+# Made for the Android 16 vendor image and wrong on this one: a replacement VINTF manifest (it declared the old HIDL
+# audio HAL) and a patched libaudiohal@7.1 (the audio HAL is AIDL now). An upgraded GBOS still has them, so remove both.
+rm -f "$OV/vendor/etc/vintf/manifest.xml" /var/lib/waydroid/overlay_rw/vendor/etc/vintf/manifest.xml \
+      "$OV/system/lib64/libaudiohal@7.1.so" "/var/lib/waydroid/overlay_rw/system/system/lib64/libaudiohal@7.1.so"
 # Codec list. Android builds the list of codecs apps can use (MediaCodecList) from /vendor/etc/media_codecs_c2.xml. This vendor
 # image only ships the software Codec2 list under another name (media_codecs_google_c2.xml, which includes the audio and video
-# lists), and its media_codecs.xml is an empty template; the OMX codecs are gone (above). Without this link the list is EMPTY
+# lists), and its media_codecs.xml is an empty template; there are no usable OMX codecs. Without this link the list is EMPTY
 # ("MediaCodecList generated and serialized (56 bytes)"): no app can find a decoder or encoder, so video and audio playback,
 # recording and calls fail inside apps.
 ln -sfn media_codecs_google_c2.xml "$OV/vendor/etc/media_codecs_c2.xml"
@@ -258,5 +242,17 @@ ln -sfn media_codecs_google_c2.xml "$OV/vendor/etc/media_codecs_c2.xml"
 # Storage fix (fstab + loop device + fstab-suffix rc): also written into the persistent overlay layer, because
 # `waydroid init -f` (run by gbos-image.sh) deletes overlay_rw, where it used to live.
 bash "$W/fix-storage-persist.sh" >/dev/null && echo "storage fix written to the persistent overlay layer"
+
+# The PC's halves of the network (host/install-host.sh lan, wifi) are not restarted under a running GBOS, so an update
+# installs their new copy for "the next boot", and a PC that only ever suspends kept running the old one for good
+# (FOUND 2026-12-17: an x360 ran a 5-day-old gb-lan that looked in the wrong data folder, so GBOS had no LAN). GBOS is
+# stopped here: restart each one that started before its installed file changed.
+for s in gb-lan:gb-lan.py gb-wifi-host:wifi-hwsim.sh; do
+    unit=${s%%:*} file=/usr/local/sbin/${s#*:}
+    started=$(systemctl show -p ActiveEnterTimestamp --value --timestamp=unix "$unit" 2>/dev/null | tr -d @)
+    if [ -f "$file" ] && [ -n "$started" ] && [ "$started" -lt "$(stat -c %Y "$file")" ] && systemctl -q is-active "$unit"; then
+        systemctl restart "$unit" && echo "restarted $unit: it was still running the copy from before the last update"
+    fi
+done
 
 echo "Done. The overlay is in place; it applies the next time GBOS starts."

@@ -185,9 +185,9 @@ This is the step to think about. `gbos-image.sh`:
 
 Do not run it on a Waydroid install you care about without a backup of `~/.local/share/waydroid`.
 
-## 4. Bake the overlay
+## 4. Apply the system overlay
 
-`gbos-overlay.sh` writes everything persistent (the WebView, the stub services, the boot scripts, the apps, the patched
+`gbos-overlay.sh` installs the persistent GBOS system components (the upstream WebView, compatibility services, the boot scripts, the apps, the patched
 libraries) into Waydroid's lower overlay. It never touches your data, and it is also how you apply updates later.
 Waydroid must be fully stopped:
 
@@ -206,14 +206,14 @@ The first boot afterwards is slow (it scans a large WebView). When it is up, run
 and then:
 `adb connect $(waydroid status | awk '/^IP address/{print $NF}'):5555`.
 
-`sudo ./gbos-overlay.sh --remove` undoes the baking.
+`sudo ./gbos-overlay.sh --remove` removes the system overlay.
 
 ## 5. Host services
 
 The Wi-Fi and LAN services are what make Android believe it is on your network; Phone Hub needs both.
 
 ```sh
-sudo host/install-host.sh system lan wifi firewall   # add `bt` to share the host Bluetooth adapter
+sudo host/install-host.sh system lan wifi share firewall   # add `bt` to share the host Bluetooth adapter
 host/install-host.sh phonehub --work $W              # takes the helper apps and the touch jar from the work folder
 host/install-host.sh gnome-extension                 # GNOME only: the top-bar Phone Hub menu
 ```
@@ -221,6 +221,10 @@ host/install-host.sh gnome-extension                 # GNOME only: the top-bar P
 `firewall` keeps the phone-link ports closed except on trusted networks. It needs NetworkManager. The networks connected
 at the moment you install it are trusted, so run this at home. Later, a notification asks about each new network;
 `~/.local/share/gbos/phonehub/gb-network-trust.py list` shows and changes the choices.
+
+`share` adds the folder `~/GBOS Shared`, which GBOS's Files app and file picker show as "GBOS Shared" (your PC's name
+under it). Both sides see the same files. `sudo host/install-host.sh system share --remove` takes it out again; your
+files stay in the folder.
 
 The phone windows, notifications and files need GTK 4, libadwaita, GStreamer (with the GTK 4 sink and H.264 plugins),
 `openssl`, `notify-send`, `zenity` and the gvfs WebDAV backend. `gbos-install.py check` reports each one that is
@@ -327,7 +331,7 @@ installer asks you to turn it on and offers **Try again**; skipping is safe, and
 update phone`, or **Set up your phone**) does it. When the GNOME extension changed, it offers **Log out now** or
 **Later** at the end, since GNOME on Wayland loads an extension only at login; it never logs you out by itself.
 
-**Free up space** (on the Bake and Update pages, or `gbos-install.py trim --downloads D --work W`) deletes what was
+**Free up space** (on the Apply system overlay and Update pages, or `gbos-install.py trim --downloads D --work W`) deletes what was
 only needed to build GBOS: the downloads Prepare has extracted (the Googlebook image, the donor images, the WebView
 archive, about 9 GB) and the built `system.img` once Waydroid has its own copy (about 3.5 GB). It lists everything
 first. Updates keep working, because they use the extracted copies; a small record of each deleted download keeps
