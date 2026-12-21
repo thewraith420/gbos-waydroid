@@ -214,7 +214,11 @@ def _container_frozen():
 
 
 def android_shell(args, timeout):
-    """Run a command in the container (`waydroid shell` thaws a frozen one). Returns its output, "" if it could not run."""
+    """Run a command in the container. Returns its output, "" if it could not run.
+
+    Nothing runs while the container is frozen (GBOS Auto sleep). `waydroid shell` would thaw it for the command and freeze
+    it again within a second: long enough for Android to hand apps input, too short for them to answer it, so the real wake
+    reports them as not responding (2026-12-20: SystemUI restarted after a lid close)."""
     if _container_frozen():
         log.debug("container is frozen: skipping waydroid shell %s", " ".join(args))
         return ""
@@ -290,6 +294,8 @@ class SleepGuard:
         except OSError as e:
             log.warning("cannot write %s: %s", self.flag, e)
         if _container_frozen():
+            # Android cannot be asked, so its Bluetooth stays on with the adapter gone. tick() turns it off and on after
+            # the thaw, and it takes the adapter again as it comes on.
             log.info("container is frozen: releasing adapter socket without thawing")
             try:
                 conn.shutdown(socket.SHUT_RDWR)
@@ -347,6 +353,11 @@ class SleepGuard:
         if not os.path.exists(self.flag) or time.monotonic() < self.next_try:
             return
         self.next_try = time.monotonic() + 10     # the container may be stopped; ask again later
+        if self.shell(["settings", "get", "global", "bluetooth_on"], 8) in ("1", "2"):
+            # Still on, so the adapter was taken from under it (frozen, or it would not let go): "enable" alone does nothing.
+            log.info("Android Bluetooth lost the adapter while still on: turning it off first")
+            self.shell(["cmd", "bluetooth_manager", "disable"], 8)
+            self.shell(["cmd", "bluetooth_manager", "wait-for-state:STATE_OFF"], 6)
         self.shell(["cmd", "bluetooth_manager", "enable"], 8)
         if self.shell(["settings", "get", "global", "bluetooth_on"], 8) in ("1", "2"):   # anything else: not running
             log.info("awake: Android Bluetooth is on again")

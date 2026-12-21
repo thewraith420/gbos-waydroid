@@ -113,11 +113,19 @@ do_system() {
         # the firewall watcher and the shared folder are safe to restart (they just re-apply), so a re-install replaces a
         # running old copy; lan/wifi are not restarted under a running container
         for c in "${COMPONENTS[@]}"; do case "$c" in firewall|share) ctl restart "${SYS_UNIT[$c]}" ;; esac; done
-        # nor bt while GBOS has the adapter (a restart would pull it away); then the new copy starts at the next boot
+        # bt is restarted as well, also while GBOS has the adapter: left for the next boot, a new copy can sit unused for
+        # days (on 2026-12-20 its freeze guard never ran). The restart pulls the adapter away from an Android Bluetooth that
+        # stays on, so the new bridge finds its restore flag and, once GBOS is awake, turns Android Bluetooth off and on;
+        # Android then takes the adapter again. The old copy is stopped first so it cannot act on the flag itself.
         for c in "${COMPONENTS[@]}"; do
             [ "$c" = bt ] && [ -z "$STAGE" ] || continue
             if [ -z "$(ss -Htn state established '( sport = :6611 )' 2>/dev/null)" ]; then ctl try-restart "${SYS_UNIT[$c]}"
-            else say "gb-bt-bridge is in use: restart it after stopping GBOS (sudo systemctl restart gb-bt-bridge), or reboot"; fi
+            else
+                ctl stop "${SYS_UNIT[$c]}"
+                install -d -m 755 /var/lib/gb-bt-bridge && : > /var/lib/gb-bt-bridge/restore
+                ctl start "${SYS_UNIT[$c]}"
+                say "gb-bt-bridge was in use: restarted it; GBOS turns its Bluetooth off and on again by itself once awake"
+            fi
         done
         say ""
         say "The container halves (gb-lan.sh, gb-wifi.sh, the apps) are installed by recipe/gbos-overlay.sh."
