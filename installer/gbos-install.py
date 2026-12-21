@@ -925,7 +925,7 @@ def cmd_check(a):
             say("  binder context     WARNING: neither SELinux nor AppArmor is active, so the kernel cannot name a security context:")
             say("                     keystore2 fails, system_server dies in a loop and the screen stays black. The secctx add-on")
             say("                     (generic mode) fixes it without touching the boot setup: see 'needed here' below.")
-            say("                     See docs/FIX-CATALOG.md entry 23.")
+            say("                     See docs/FIX-CATALOG.md entry 47.")
             rep.add("addons", "binder context", "warn", "no SELinux or AppArmor active: Android's keystore2 cannot work (black screen)",
                     fix="gbos-install.py addons --out ~/gbos/addons --build --install")
     if plan:

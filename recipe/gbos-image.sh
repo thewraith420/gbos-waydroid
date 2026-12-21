@@ -228,8 +228,10 @@ for b in "$STAGE"/bin/*; do
 done
 # system_ext pieces (installed at the real path, never through the absolute /system/... symlink)
 EXTRA_FILES="$EXTRA_FILES $STAGE/sysext-bin/hwservicemanager:system_ext/bin/hwservicemanager:755"
-# The donor rc runs /system/system_ext/bin/hwservicemanager (ATV keeps system_ext inside /system). Here that is a symlink and init
-# ignores a missing executable silently on `start`, so HIDL never came up and vold waited forever: use the real path.
+# The donor rc runs /system/system_ext/bin/hwservicemanager (ATV keeps system_ext inside /system). Here that path goes through
+# a symlink: it resolves on a clean install, but a stale overlay with a real system/system_ext directory (left by
+# waydroid_script's GApps) hides it. init ignores a missing executable silently on `start`, so HIDL never came up and vold
+# waited forever. The real path does not depend on the symlink.
 sed 's#/system/system_ext/bin/hwservicemanager#/system_ext/bin/hwservicemanager#' "$DONOR/hwservicemanager.rc" > "$STAGE/hwservicemanager.rc"
 EXTRA_FILES="$EXTRA_FILES $STAGE/hwservicemanager.rc:system_ext/etc/init/hwservicemanager.rc:644"
 EXTRA_FILES="$EXTRA_FILES $W/netd-gb.o:system/etc/bpf-gb/netd.o:644"

@@ -166,7 +166,10 @@ Some kernels build SELinux and AppArmor in but enable neither (CachyOS: `CONFIG_
 `security_secid_to_secctx()` and `security_getprocattr()` ("current"/"prev" only) and answers with `lxc-waydroid`, **only for
 processes in a pid namespace of their own whose hostname is `waydroid`** (module parameter `uts`), so the host and other
 containers (Docker) see no change. The context is a static string, so nothing is allocated for binder; the attr answer is freed by
-its caller as usual. The installer does all of it:
+its caller as usual. At every load, generic mode first asks the kernel whether a security module names contexts itself
+(`security_secid_to_secctx(0)` must return `-EOPNOTSUPP`) and refuses to load if one does: before 6.14 AppArmor and SELinux
+`kfree()` the context they are handed, and the static string must never reach them. If you enable AppArmor later, remove
+`/etc/modprobe.d/gbos-secctx.conf` and use the normal mode above. The installer does all of it:
 
 ```sh
 installer/gbos-install.py addons --out ~/gbos/addons --build --install    # once, and again after every kernel update

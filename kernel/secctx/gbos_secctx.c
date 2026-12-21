@@ -35,7 +35,8 @@ MODULE_PARM_DESC(context, "security context string reported for callers (default
 static bool generic;
 module_param(generic, bool, 0444);
 MODULE_PARM_DESC(generic, "for a kernel with NO active LSM that can name a context (neither SELinux nor AppArmor): probe the generic "
-		 "security_secid_to_secctx() instead of AppArmor's, and answer with the static string below (nothing to free)");
+		 "security_secid_to_secctx() instead of AppArmor's, and answer with the static string below (nothing to free). "
+		 "Refuses to load while an LSM answers the lookup itself");
 
 static char *uts = "waydroid";
 module_param(uts, charp, 0444);
@@ -46,6 +47,8 @@ static bool in_waydroid(void)
 {
 	struct nsproxy *ns = current->nsproxy;		/* only current changes its own nsproxy; NULL while exiting */
 
+	if (!in_task())				/* in an interrupt, current is whatever task it interrupted */
+		return false;
 	if (task_active_pid_ns(current) == &init_pid_ns || !ns || !ns->uts_ns)
 		return false;
 	return !strcmp(ns->uts_ns->name.nodename, uts);
@@ -218,6 +221,32 @@ static struct kprobe kp_attr = {
 };
 static bool kp_attr_on;
 
+/*
+ * Generic mode is only safe while no LSM names contexts. It hands out a static string, and before 6.14
+ * apparmor_release_secctx() and selinux_release_secctx() kfree() whatever they get (from 6.14, LSM_ID_UNDEF keeps
+ * them away from it). generic=1 stays in modprobe.d for every boot, so ask the kernel at each load rather than trust
+ * how the module was installed: with no LSM implementing the hook, the lookup returns -EOPNOTSUPP.
+ */
+static int secid0_lookup(void)
+{
+	int ret;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
+	struct lsm_context cp = { };
+
+	ret = security_secid_to_secctx(0, &cp);
+	if (ret >= 0)
+		security_release_secctx(&cp);
+#else
+	char *secdata = NULL;
+	u32 seclen = 0;
+
+	ret = security_secid_to_secctx(0, &secdata, &seclen);
+	if (!ret)
+		security_release_secctx(secdata, seclen);
+#endif
+	return ret;
+}
+
 static int __init secctx_init(void)
 {
 	int ret;
@@ -225,6 +254,12 @@ static int __init secctx_init(void)
 	if (!context || !*context || strlen(context) > 200)
 		return -EINVAL;
 	if (generic) {
+		ret = secid0_lookup();		/* before the probes exist: this is the kernel's own answer */
+		if (ret != -EOPNOTSUPP) {
+			pr_err("gbos_secctx: not loading in generic mode: a security module (SELinux or AppArmor) is active and names "
+			       "contexts (secid 0 lookup returned %d). Remove generic=1 from /etc/modprobe.d/gbos-secctx.conf.\n", ret);
+			return -EINVAL;
+		}
 		kp.symbol_name = "security_secid_to_secctx";
 		krp.kp.symbol_name = "security_secid_to_secctx";
 	}
