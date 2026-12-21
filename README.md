@@ -61,7 +61,7 @@ GBOS is two things that work together:
 * **Files.** The phone appears in the GNOME Files sidebar while it's reachable. Browse it, copy both ways, rename and
   delete, over an encrypted connection.
 * **Phone widgets on the desktop.** Choose any of your phone's home-screen widgets with **Add widget** in the top-bar
-  menu and it sits on the GNOME desktop, above the desktop icons and below your windows, updating when it changes on
+  menu, which shows a preview of each one like the phone's own widget picker, and it sits on the GNOME desktop, above the desktop icons and below your windows, updating when it changes on
   the phone. Click it as you would on the phone, scroll its lists with the mouse wheel or touchpad, and drag it
   anywhere. Resize it by dragging its corner handle or with **Wider**, **Narrower**, **Taller** and **Shorter** in the
   right-click menu: like on the phone's home screen, a bigger widget can show more. **Zoom in** and **Zoom out** only

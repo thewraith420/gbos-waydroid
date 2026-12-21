@@ -11,6 +11,9 @@
  * window (gb-phone-bridge, "dwopen"). While the phone is not linked, each widget keeps its last picture, dimmed, with
  * "Phone not linked since" the time the link went down.
  * Requests go to the phone through the bridge's local socket as {"t":"dwctl","op":...} lines.
+ * The "Add widget" picker shows each widget's preview, drawn by the phone (GBOS Cast 1.39 and newer) and kept by the
+ * bridge in <state>/desk-widgets/previews, so they are asked for once and again only after the widget's app or the
+ * phone's look changes; with an older GBOS Cast the cards show the app's icon instead.
  *
  * Where each widget sits and its zoom: ~/.config/gbos/desk-widgets.json (one entry per widget id; every PC keeps its
  * own, while the set of widgets and their sizes in cells live on the phone and show on each linked PC). A widget keeps
@@ -44,6 +47,11 @@ const GAP = 16;                 // between widgets placed automatically
 const DRAG_PX = 8;              // a press that moves less than this is a tap
 const LONG_PRESS_MS = 600;      // touch: hold this long without moving for the menu
 const PROVIDERS_WAIT_S = 8;     // how long the picker waits for the phone's widget list
+// The picker's cards, in CSS px; keep these in step with stylesheet.css
+const CARD_W = 234;             // a card's whole width: .gbos-dw-card's width 212 + padding 2 x 10 + border 2 x 1
+const CARD_GAP = 12;            // .gbos-dw-grid-row's spacing
+const GRID_PAD_R = 10;          // .gbos-dw-grid's padding-right, room for the scroll bar drawn over it
+const PREVIEWS_PER_IDLE = 4;    // previews read from disk per idle pass, so the picker opens at once
 const SCROLL_BATCH_MS = 80;     // wheel and touchpad scrolling go to the phone in batches this far apart
 const GRIP_PX = 28;             // a press this close to the bottom-right corner resizes instead of moving
 const UNLINKED_AFTER_MS = 5000; // a link that is back within this (an app update, a Wi-Fi blip) shows no change
@@ -858,6 +866,8 @@ export class DeskWidgets {
         this._picker = new WidgetPicker({
             appLabel: this._appLabel,
             appIcon: this._appIcon,
+            previewDir: GLib.build_filenamev([this._dir, 'previews']),
+            onWantPreviews: providers => this._send({op: 'previews', providers}),
             onPick: provider => {
                 this._send({op: 'add', provider}, ok => {
                     if (!ok)
@@ -884,43 +894,68 @@ export class DeskWidgets {
     }
 }
 
-/* The list of the phone's widgets to choose from, searchable. */
+/*
+ * The phone's widgets to choose from, as cards with each one's preview, searchable (like Phone Desktop's own picker on
+ * the phone). A card shows the app's icon until its preview is on disk; previews this PC does not have yet are asked
+ * for once the phone's fresh list is in, and show up as the bridge saves them.
+ */
 class WidgetPicker {
-    constructor({appLabel, appIcon, onPick, onClosed}) {
+    constructor({appLabel, appIcon, previewDir, onPick, onWantPreviews, onClosed}) {
         this._appLabel = appLabel;
         this._appIcon = appIcon;
+        this._previewDir = previewDir;
         this._onPick = onPick;
+        this._onWantPreviews = onWantPreviews;
         this._list = [];
+        this._asked = new Set();        // providers whose previews were asked for since the picker opened
+        this._images = new Map();       // preview stem ("<key>@<v>") -> {content, width, height}, or null: none
+        this._cards = new Map();        // preview stem -> the shown card's preview area
+        this._toLoad = [];              // preview stems to read from disk (on idle)
         this._dialog = new ModalDialog.ModalDialog({styleClass: 'gbos-dw-dialog'});
         this._dialog.connect('closed', () => {
-            if (this._waitId) {
-                GLib.Source.remove(this._waitId);
-                this._waitId = 0;
+            for (const id of [this._waitId, this._loadId]) {
+                if (id)
+                    GLib.Source.remove(id);
             }
+            this._waitId = this._loadId = 0;
+            this._monitor?.cancel();
+            this._monitor = null;
             onClosed();
         });
-        const box = new St.BoxLayout({style_class: 'gbos-dw-box', x_expand: true, ...VERTICAL_BOX_PROPS});
-        box.add_child(new St.Label({text: 'Add a phone widget', style_class: 'gbos-dw-title'}));
+        this._box = new St.BoxLayout({style_class: 'gbos-dw-box', x_expand: true, ...VERTICAL_BOX_PROPS});
+        const header = new St.BoxLayout({style_class: 'gbos-dw-header', x_expand: true});
+        header.add_child(new St.Label({text: 'Add a phone widget', style_class: 'gbos-dw-title', x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER}));
+        const closeBtn = new St.Button({style_class: 'gbos-dw-close', can_focus: true, accessible_name: 'Close',
+            child: new St.Icon({icon_name: 'window-close-symbolic', icon_size: 16})});
+        closeBtn.connect('clicked', () => this.close());
+        header.add_child(closeBtn);
+        this._box.add_child(header);
         this._entry = new St.Entry({style_class: 'gbos-dw-search', hint_text: 'Search widgets', can_focus: true,
             x_expand: true});
         this._entry.clutter_text.connect('text-changed', () => this._render());
-        box.add_child(this._entry);
+        this._box.add_child(this._entry);
         this._status = new St.Label({text: 'Asking your phone…', style_class: 'gbos-dw-status'});
         this._status.clutter_text.line_wrap = true;
-        box.add_child(this._status);
-        this._rows = new St.BoxLayout({style_class: 'gbos-dw-rows', x_expand: true, ...VERTICAL_BOX_PROPS});
+        this._box.add_child(this._status);
+        this._grid = new St.BoxLayout({style_class: 'gbos-dw-grid', x_expand: true, ...VERTICAL_BOX_PROPS});
         this._scroll = new St.ScrollView({style_class: 'gbos-dw-scroll', x_expand: true, y_expand: true,
-            hscrollbar_policy: St.PolicyType.NEVER, vscrollbar_policy: St.PolicyType.AUTOMATIC});
+            hscrollbar_policy: St.PolicyType.NEVER, vscrollbar_policy: St.PolicyType.AUTOMATIC,
+            overlay_scrollbars: true});
         if (this._scroll.set_child)
-            this._scroll.set_child(this._rows);
+            this._scroll.set_child(this._grid);
         else
-            this._scroll.add_actor(this._rows);
-        box.add_child(this._scroll);
-        this._touchScroll = new TouchScroller();           // the widget list scrolls by finger too
+            this._scroll.add_actor(this._grid);
+        this._box.add_child(this._scroll);
+        this._touchScroll = new TouchScroller();           // the cards scroll by finger too
         this._touchScroll.track(this._scroll);
-        this._dialog.contentLayout.add_child(box);
+        this._dialog.contentLayout.add_child(this._box);
+        // Escape closes it; the dialog's own button row stays hidden (the header has a close button, as on the phone)
         this._dialog.setButtons([{label: 'Cancel', action: () => this.close(), key: Clutter.KEY_Escape}]);
+        this._dialog.buttonLayout?.hide();
         this._dialog.setInitialKeyFocus(this._entry);
+        this._fitToScreen();
+        this._watchPreviews();
         // the phone answers within a second or two when it is linked
         this._waitId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, PROVIDERS_WAIT_S, () => {
             this._waitId = 0;
@@ -944,6 +979,22 @@ class WidgetPicker {
         this._status.visible = !!text;
     }
 
+    /* Three columns of cards (two on a narrow screen), and the grid as tall as the screen allows. */
+    _fitToScreen() {
+        let cols = 3, height = 560;
+        try {
+            const sf = St.ThemeContext.get_for_stage(global.stage).scale_factor || 1;
+            const wa = Main.layoutManager.getWorkAreaForMonitor(Main.layoutManager.primaryIndex);
+            if (wa.width / sf < 3 * CARD_W + 2 * CARD_GAP + GRID_PAD_R + 160)
+                cols = 2;
+            height = Math.max(240, Math.min(height, Math.round(wa.height / sf - 230)));
+        } catch (_e) {
+        }
+        this._cols = cols;
+        this._box.style = `width: ${cols * CARD_W + (cols - 1) * CARD_GAP + GRID_PAD_R}px;`;
+        this._scroll.style = `height: ${height}px;`;
+    }
+
     /* list: the phone's "dwproviders" entries; cached: from an earlier answer (a fresh one replaces it soon). */
     fill(list, cached) {
         if (!Array.isArray(list))
@@ -953,52 +1004,175 @@ class WidgetPicker {
             .filter(p => p && typeof p.provider === 'string')
             .map(p => {
                 const pkg = p.provider.split('/')[0];
-                return {...p, pkg, app: this._appLabel(pkg) || pkg, label: String(p.label || '')};
+                return {...p, pkg, app: this._appLabel(pkg) || pkg, label: String(p.label || ''),
+                    stem: this._stem(p)};
             })
             .sort((a, b) => a.app.localeCompare(b.app) || a.label.localeCompare(b.label));
         this.setStatus(cached ? 'Asking your phone…' : '');
         this._render();
+        if (!cached)
+            this._askMissing();
+    }
+
+    /*
+     * The file name (without .png / .none) of an entry's preview, as the bridge saves it, or null when the phone sends
+     * no previews (GBOS Cast 1.38 and older send no "v").
+     */
+    _stem(p) {
+        if (typeof p.v !== 'string' || !/^[0-9a-z.]{1,40}$/.test(p.v))
+            return null;
+        return `${GLib.compute_checksum_for_string(GLib.ChecksumType.SHA1, p.provider, -1).slice(0, 16)}@${p.v}`;
+    }
+
+    _onDisk(stem) {
+        const base = GLib.build_filenamev([this._previewDir, stem]);
+        if (GLib.file_test(`${base}.png`, GLib.FileTest.EXISTS))
+            return 'png';
+        return GLib.file_test(`${base}.none`, GLib.FileTest.EXISTS) ? 'none' : null;
+    }
+
+    /* Asks the phone for the previews this PC does not have (each once while the picker is open). */
+    _askMissing() {
+        const want = this._list
+            .filter(p => p.stem && !this._asked.has(p.provider) && !this._onDisk(p.stem))
+            .map(p => p.provider);
+        if (!want.length)
+            return;
+        want.forEach(pr => this._asked.add(pr));
+        this._onWantPreviews(want);
+    }
+
+    /* Previews the bridge saves while the picker is open go straight onto their cards. */
+    _watchPreviews() {
+        try {
+            GLib.mkdir_with_parents(this._previewDir, 0o700);
+            this._monitor = Gio.File.new_for_path(this._previewDir)
+                .monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
+            this._monitor.connect('changed', (_m, file, other, event) => {
+                const E = Gio.FileMonitorEvent;
+                let name = null;
+                if (event === E.RENAMED || event === E.MOVED_IN)
+                    name = (other ?? file)?.get_basename();
+                else if (event === E.CREATED || event === E.CHANGES_DONE_HINT)
+                    name = file?.get_basename();
+                const m = name?.match(/^([0-9a-f]{16}@[0-9a-z.]{1,40})\.(png|none)$/);
+                if (!m || !this._cards.has(m[1]))
+                    return;
+                this._images.delete(m[1]);
+                this._queueLoad(m[1]);
+            });
+        } catch (e) {
+            logError(e, 'gbos-phonehub: cannot watch the widget previews folder');
+        }
     }
 
     _render() {
-        this._rows.destroy_all_children();
+        this._grid.destroy_all_children();
+        this._cards.clear();
+        this._toLoad = [];
         const q = this._entry.text.trim().toLowerCase();
         const shown = this._list.filter(p => !q || p.label.toLowerCase().includes(q) ||
             p.app.toLowerCase().includes(q));
         if (this._list.length && !shown.length) {
-            this._rows.add_child(new St.Label({text: 'No widget matches.', style_class: 'gbos-dw-status'}));
+            this._grid.add_child(new St.Label({text: 'No widget matches.', style_class: 'gbos-dw-status'}));
             return;
         }
-        for (const p of shown)
-            this._rows.add_child(this._row(p));
+        let row = null;
+        shown.forEach((p, i) => {
+            if (i % this._cols === 0) {
+                row = new St.BoxLayout({style_class: 'gbos-dw-grid-row', x_expand: true});
+                this._grid.add_child(row);
+            }
+            row.add_child(this._card(p));
+        });
     }
 
-    _row(p) {
-        const btn = new St.Button({style_class: 'gbos-dw-row', can_focus: true, reactive: true, x_expand: true,
-            accessible_name: `${p.label}, ${p.app}`});
+    /* A card: the app's icon, name and the widget's name with its size in cells on top, its preview below. */
+    _card(p) {
+        const btn = new St.Button({style_class: 'gbos-dw-card', can_focus: true, reactive: true,
+            accessible_name: p.label && p.label !== p.app ? `${p.label}, ${p.app}` : p.app});
         this._touchScroll?.track(btn);
-        const box = new St.BoxLayout({style_class: 'gbos-dw-row-box', x_expand: true});
-        const icon = this._appIcon(p.pkg);
+        const box = new St.BoxLayout({style_class: 'gbos-dw-card-box', x_expand: true, ...VERTICAL_BOX_PROPS});
+        const top = new St.BoxLayout({style_class: 'gbos-dw-card-top', x_expand: true});
+        const icon = this._appIcon(p.pkg, 28);
         icon.y_align = Clutter.ActorAlign.CENTER;
-        box.add_child(icon);
+        top.add_child(icon);
         const text = new St.BoxLayout({y_align: Clutter.ActorAlign.CENTER, x_expand: true, ...VERTICAL_BOX_PROPS});
-        const title = new St.Label({text: p.label || p.app, style_class: 'gbos-dw-row-title'});
-        title.clutter_text.ellipsize = Pango.EllipsizeMode.END;
-        let sub = p.app;
-        if (p.cw > 0 && p.ch > 0)
-            sub += ` · ${p.cw} × ${p.ch}`;
-        if (p.setup)
-            sub += ' · asks for its settings in a phone window';
-        const subLabel = new St.Label({text: sub, style_class: 'gbos-dw-row-sub'});
-        subLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
-        text.add_child(title);
-        text.add_child(subLabel);
-        box.add_child(text);
+        const app = new St.Label({text: p.app, style_class: 'gbos-dw-card-app'});
+        app.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+        text.add_child(app);
+        if (p.label && p.label !== p.app) {
+            const label = new St.Label({text: p.label, style_class: 'gbos-dw-card-label'});
+            label.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+            text.add_child(label);
+        }
+        top.add_child(text);
+        if (p.cw > 0 && p.ch > 0) {
+            top.add_child(new St.Label({text: `${p.cw} × ${p.ch}`, style_class: 'gbos-dw-pill',
+                y_align: Clutter.ActorAlign.CENTER}));
+        }
+        box.add_child(top);
+        const area = new St.Bin({style_class: 'gbos-dw-preview', x_expand: true, y_expand: true});
+        box.add_child(area);
+        if (p.setup) {
+            const note = new St.Label({text: 'Asks for its settings first', style_class: 'gbos-dw-card-note'});
+            note.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+            box.add_child(note);
+        }
         btn.set_child(box);
         btn.connect('clicked', () => {
             this._onPick(p.provider);
             this.close();
         });
+        area.set_child(this._placeholder(p));
+        if (p.stem) {
+            this._cards.set(p.stem, {p, area});
+            this._queueLoad(p.stem);
+        }
         return btn;
+    }
+
+    /* Until (or unless) there is a preview: the app's icon, large and a little faded. */
+    _placeholder(p) {
+        const icon = this._appIcon(p.pkg, 48);
+        icon.x_align = icon.y_align = Clutter.ActorAlign.CENTER;
+        icon.opacity = 170;
+        return icon;
+    }
+
+    _queueLoad(stem) {
+        this._toLoad.push(stem);
+        if (this._loadId)
+            return;
+        this._loadId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            for (let n = 0; n < PREVIEWS_PER_IDLE && this._toLoad.length; n++)
+                this._showPreview(this._toLoad.shift());
+            if (this._toLoad.length)
+                return GLib.SOURCE_CONTINUE;
+            this._loadId = 0;
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    /* Puts the preview on its card if the card is shown and the preview is on disk (read once, then kept). */
+    _showPreview(stem) {
+        const card = this._cards.get(stem);
+        if (!card)
+            return;
+        if (!this._images.has(stem)) {
+            const on = this._onDisk(stem);
+            if (!on)
+                return;             // not here yet: the folder watch brings it
+            this._images.set(stem, on === 'png'
+                ? _loadImage(GLib.build_filenamev([this._previewDir, `${stem}.png`])) : null);
+        }
+        const img = this._images.get(stem);
+        if (!img)
+            return;
+        const pic = new St.Widget({x_expand: true, y_expand: true});
+        pic.set_content(img.content);
+        pic.set_content_gravity(Clutter.ContentGravity.RESIZE_ASPECT);
+        pic.set_content_scaling_filters(Clutter.ScalingFilter.TRILINEAR, Clutter.ScalingFilter.LINEAR);
+        card.area.set_child(pic);
     }
 }

@@ -387,52 +387,132 @@
     text-align: right;
 }
 
-/* "Add widget": the phone's home-screen widgets to put on the desktop (deskWidgets.js) */
+/* "Add widget": the phone's home-screen widgets to put on the desktop, as cards with their previews (deskWidgets.js),
+   in the colours of Phone Desktop's own widget picker on the phone */
+.modal-dialog.gbos-dw-dialog {
+    border-radius: 24px;
+    background-color: rgba(27, 29, 36, 0.97);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    color: #ffffff;
+}
+
 .gbos-dw-box {
-    spacing: 10px;
-    width: 420px;
+    spacing: 12px;
+}
+
+.gbos-dw-header {
+    spacing: 8px;
 }
 
 .gbos-dw-title {
     font-weight: bold;
-    font-size: 1.15em;
-    text-align: center;
+    font-size: 1.25em;
+}
+
+.gbos-dw-close {
+    width: 32px;
+    height: 32px;
+    border-radius: 16px;
+    background-color: #2d313d;
+    color: #ffffff;
+}
+
+.gbos-dw-close:hover,
+.gbos-dw-close:focus {
+    background-color: #3a3f4e;
+}
+
+.gbos-dw-search {
+    border-radius: 12px;
+    padding: 8px 12px;
+    background-color: #282b36;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    box-shadow: none;
+    color: #ffffff;
+}
+
+.gbos-dw-search:focus {
+    border-color: rgba(138, 180, 248, 0.9);
+}
+
+.gbos-dw-search .hint-text {
+    color: #9096a6;
 }
 
 .gbos-dw-status {
     font-size: 0.9em;
-    color: rgba(255, 255, 255, 0.7);
+    color: #aeb4c4;
 }
 
 .gbos-dw-scroll {
-    height: 420px;
+    height: 560px;              /* fitted to the screen in deskWidgets.js */
 }
 
-.gbos-dw-rows {
-    spacing: 2px;
+.gbos-dw-grid {
+    spacing: 12px;
+    padding-right: 10px;        /* GRID_PAD_R in deskWidgets.js */
 }
 
-.gbos-dw-row {
-    border-radius: 10px;
-    padding: 6px 8px;
+.gbos-dw-grid-row {
+    spacing: 12px;              /* CARD_GAP in deskWidgets.js */
 }
 
-.gbos-dw-row:hover,
-.gbos-dw-row:focus {
-    background-color: rgba(128, 128, 128, 0.24);
+.gbos-dw-card {
+    width: 212px;               /* with padding and border: CARD_W in deskWidgets.js */
+    padding: 10px;
+    border-radius: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background-color: #252834;
+    color: #ffffff;
 }
 
-.gbos-dw-row-box {
+.gbos-dw-card:hover,
+.gbos-dw-card:focus {
+    background-color: #2c3040;
+    border-color: rgba(138, 180, 248, 0.85);
+}
+
+.gbos-dw-card:active {
+    background-color: #323748;
+}
+
+.gbos-dw-card-box {
     spacing: 10px;
 }
 
-.gbos-dw-row-title {
-    font-weight: bold;
+.gbos-dw-card-top {
+    spacing: 8px;
 }
 
-.gbos-dw-row-sub {
-    font-size: 0.85em;
-    color: rgba(255, 255, 255, 0.7);
+.gbos-dw-card-app {
+    font-weight: bold;
+    font-size: 0.9em;
+}
+
+.gbos-dw-card-label {
+    font-size: 0.8em;
+    color: #aeb4c4;
+}
+
+.gbos-dw-pill {
+    font-size: 0.72em;
+    font-weight: bold;
+    color: #d5dcf0;
+    background-color: #32384a;
+    border-radius: 6px;
+    padding: 2px 7px;
+}
+
+.gbos-dw-preview {
+    height: 124px;
+    padding: 6px;
+    border-radius: 10px;
+    background-color: rgba(0, 0, 0, 0.2);
+}
+
+.gbos-dw-card-note {
+    font-size: 0.75em;
+    color: #ffb95c;
 }
 
 /* phone widgets on the desktop: the corner handle that resizes one, and the outline while dragging it */

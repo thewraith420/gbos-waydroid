@@ -14,10 +14,13 @@ import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.IntentSender;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.Image;
@@ -34,8 +37,10 @@ import android.util.SizeF;
 import android.view.Display;
 import android.view.InputDevice;
 import android.view.MotionEvent;
+import android.view.View;
 import android.view.Window;
 import android.widget.FrameLayout;
+import android.widget.RemoteViews;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -47,6 +52,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -75,6 +81,12 @@ import java.util.function.Supplier;
  * "x"/"y" and "dy" in mouse-wheel notches (positive: further down the list), "resize" with "id" and "cw"/"ch", the new
  * size in home-screen cells, and "list" (answered with "dwlist" and the latest picture of each of that PC's widgets).
  * For a few seconds after a tap, scroll or resize, pictures are sent up to four times a second.
+ *
+ * For the PC's "Add widget" picker, "previews" with "providers" (a list of "package/class") draws each one's preview,
+ * like a launcher's widget picker shows it, and sends them one at a time:
+ * {"t":"dwpreview","provider":...,"v":...,"w":px,"h":px,"png":base64}, without "png" when it has none to show. "v" is
+ * the provider's "v" in "dwproviders" (GBOS Cast 1.39 and newer), which changes when its app is updated or the phone's
+ * look does (dark mode, wallpaper colours), so a PC can keep the previews it has and ask only for new ones.
  *
  * Resizing works like on a home screen: the widget is told its new size and lays itself out again, so a bigger one can
  * show more (not just the same thing larger). The size is kept within what the widget allows; afterwards the PC gets a
@@ -112,6 +124,10 @@ final class DeskWidgets {
     private static final long WATCH_POLL_MS = 75;
     private static final long WATCH_TOTAL_MS = 1500;
     static final int REQ_SETUP = 1;
+    private static final int PREVIEW_MAX_W = 480, PREVIEW_MAX_H = 400;   // previews are scaled down to fit this
+    private static final long PREVIEW_GAP_MS = 30;     // between two previews, so the phone stays smooth meanwhile
+    private static final int MAX_PREVIEW_JOBS = 400;
+    private static final int PREVIEW_STYLE = 2;        // raise when previews are drawn differently: PCs ask again
 
     /** Launches held for a phone window, by token. Shared with OpenNotifActivity (same process). */
     private static final Map<String, Launch> PENDING = new HashMap<>();
@@ -287,6 +303,8 @@ final class DeskWidgets {
                     add(m.optString("provider"), pc, reply);
                 } else if ("list".equals(op)) {
                     sendList(pc, true);
+                } else if ("previews".equals(op)) {
+                    queuePreviews(m.optJSONArray("providers"), pc);
                 } else if (!ownedBy(id, pc)) {
                     Log.w(TAG, "dwctl " + op + ": widget " + id + " is not that PC's");
                 } else if ("remove".equals(op)) {
@@ -376,16 +394,297 @@ final class DeskWidgets {
 
     private void sendProviders(Consumer<JSONObject> reply) throws Exception {
         JSONArray list = new JSONArray();
+        String look = previewLook();
+        Map<String, String> versions = new HashMap<>();
         for (AppWidgetProviderInfo info : awm.getInstalledProviders()) {
             boolean optional = (info.widgetFeatures & AppWidgetProviderInfo.WIDGET_FEATURE_CONFIGURATION_OPTIONAL) != 0;
+            // "cw"/"ch": the size it is placed at (GBOS Cast 1.38 and older sent 0 x 0 unless the widget names one)
+            Slot size = sized(new Slot(-1, info, ""), 0, 0);
             list.put(new JSONObject()
                     .put("provider", info.provider.flattenToShortString())
                     .put("label", String.valueOf(info.loadLabel(ctx.getPackageManager())))
-                    .put("cw", info.targetCellWidth).put("ch", info.targetCellHeight)
+                    .put("cw", size.cw).put("ch", size.ch)
                     .put("minw", px2dp(info.minWidth)).put("minh", px2dp(info.minHeight))
-                    .put("setup", info.configure != null && !optional));
+                    .put("setup", info.configure != null && !optional)
+                    .put("v", previewVersion(info.provider.getPackageName(), versions, look)));
         }
         reply.accept(new JSONObject().put("t", "dwproviders").put("list", list));
+    }
+
+    // ---- previews for the PC's "Add widget" picker (main thread, unless said otherwise)
+
+    /** A preview to draw, and the PCs that asked for it. */
+    private static final class PreviewJob {
+        final AppWidgetProviderInfo info;
+        final String v;
+        final java.util.Set<String> pcs = new java.util.HashSet<>();
+
+        PreviewJob(AppWidgetProviderInfo info, String v) {
+            this.info = info;
+            this.v = v;
+        }
+    }
+
+    private final Map<String, PreviewJob> previewJobs = new LinkedHashMap<>();
+    private final Runnable nextPreview = this::nextPreview;
+    private boolean previewing;
+    private int previewsDrawn;
+    /** Main thread: what the last drawPreview drew from, and how many of the batch came from each. */
+    private String previewFrom;
+    private final Map<String, Integer> previewsFrom = new java.util.TreeMap<>();
+    private long previewsSince;
+    /** The previews are compressed and sent on this thread (made with the first request). */
+    private HandlerThread previewThread;
+    private Handler previewOut;
+    /** While previews are being drawn: a window on a tiny private display that they are drawn in (previewStage). */
+    private VirtualDisplay stageVd;
+    private ImageReader stageReader;
+    private Presentation stage;
+    private FrameLayout stageRoot;
+
+    /** "v" of a provider's preview: changes with its app's last update and with the phone's look (previewLook). */
+    private String previewVersion(String pkg, Map<String, String> byPkg, String look) {
+        String v = byPkg.get(pkg);
+        if (v == null) {
+            long t = 0;
+            try {
+                t = ctx.getPackageManager().getPackageInfo(pkg, 0).lastUpdateTime;
+            } catch (Exception ignored) {
+            }
+            v = Long.toString(t, 36) + "." + look;
+            byPkg.put(pkg, v);
+        }
+        return v;
+    }
+
+    /** What every preview depends on besides its app: dark mode, the wallpaper's colours, density and grid. */
+    private String previewLook() {
+        int night = ctx.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        int a1 = 0, a2 = 0;
+        try {
+            a1 = ctx.getColor(android.R.color.system_accent1_500);
+            a2 = ctx.getColor(android.R.color.system_accent2_500);
+        } catch (Exception ignored) {
+        }
+        return Integer.toString(java.util.Objects.hash(PREVIEW_STYLE, night, a1, a2, dpi, cellW, cellH) & 0x7fffffff, 36);
+    }
+
+    /** "previews": draws each listed provider's preview, one at a time, for `pc` ("dwpreview"). */
+    private void queuePreviews(JSONArray list, String pc) {
+        if (list == null || list.length() == 0) return;
+        Map<String, AppWidgetProviderInfo> installed = new HashMap<>();
+        for (AppWidgetProviderInfo i : awm.getInstalledProviders()) installed.put(i.provider.flattenToShortString(), i);
+        String look = previewLook();
+        Map<String, String> versions = new HashMap<>();
+        for (int i = 0; i < list.length(); i++) {
+            String provider = list.optString(i, "");
+            AppWidgetProviderInfo info = installed.get(provider);
+            if (info == null) continue;
+            PreviewJob job = previewJobs.get(provider);
+            if (job == null) {
+                if (previewJobs.size() >= MAX_PREVIEW_JOBS) break;
+                job = new PreviewJob(info, previewVersion(info.provider.getPackageName(), versions, look));
+                previewJobs.put(provider, job);
+            }
+            job.pcs.add(pc);
+        }
+        if (previewing || previewJobs.isEmpty()) return;
+        if (previewThread == null) {
+            previewThread = new HandlerThread("gb-deskwidgets-preview");
+            previewThread.start();
+            previewOut = new Handler(previewThread.getLooper());
+        }
+        previewing = true;
+        previewsDrawn = 0;
+        previewsFrom.clear();
+        previewsSince = SystemClock.uptimeMillis();
+        main.post(nextPreview);
+    }
+
+    private void nextPreview() {
+        Iterator<Map.Entry<String, PreviewJob>> it = previewJobs.entrySet().iterator();
+        if (!it.hasNext() || previewOut == null) {
+            if (previewing) {
+                Log.i(TAG, "drew " + previewsDrawn + " widget previews in "
+                        + (SystemClock.uptimeMillis() - previewsSince) + " ms " + previewsFrom);
+            }
+            previewing = false;
+            closeStage();
+            return;
+        }
+        Map.Entry<String, PreviewJob> e = it.next();
+        it.remove();
+        final String provider = e.getKey();
+        final PreviewJob job = e.getValue();
+        Bitmap b = null;
+        previewFrom = "none";
+        try {
+            b = drawPreview(job.info);
+        } catch (Throwable t) {         // the widget app's own layout runs here, and its preview image may be huge
+            Log.w(TAG, "preview of " + provider + ": " + t);
+            previewFrom = "failed";
+        }
+        if (b != null) previewsDrawn++;
+        previewsFrom.merge(previewFrom, 1, Integer::sum);
+        if (Log.isLoggable(TAG, Log.DEBUG)) {
+            Log.d(TAG, "preview of " + provider + ": " + previewFrom + (b != null ? " " + b.getWidth() + "x"
+                    + b.getHeight() : "") + (job.info.previewImage != 0 ? " (has an image)" : ""));
+        }
+        final Bitmap pic = b;
+        previewOut.post(() -> sendPreview(provider, job, pic));
+        main.postDelayed(nextPreview, PREVIEW_GAP_MS);
+    }
+
+    /**
+     * The preview a launcher's widget picker shows, drawn at the widget's default size on this phone: its generated
+     * preview (Android 15 and newer), else its preview layout, else its preview image; null if it has none. Scaled
+     * down to fit PREVIEW_MAX_W x PREVIEW_MAX_H.
+     */
+    private Bitmap drawPreview(AppWidgetProviderInfo info) {
+        Slot size = sized(new Slot(-1, info, ""), 0, 0);
+        RemoteViews rv = null;
+        String from = "generated";
+        if ((info.generatedPreviewCategories & AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN) != 0) {
+            try {
+                rv = awm.getWidgetPreview(info.provider, info.getProfile(),
+                        AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN);
+            } catch (Exception e) {
+                Log.w(TAG, "generated preview of " + info.provider.flattenToShortString() + ": " + e);
+            }
+        }
+        if (rv == null && info.previewLayout != 0) {
+            rv = new RemoteViews(info.provider.getPackageName(), info.previewLayout);
+            from = "layout";
+        }
+        if (rv != null) {
+            Bitmap b = drawRemoteViews(info, rv, size.w, size.h);
+            if (b != null) {
+                previewFrom = from;
+                return b;
+            }
+        }
+        Drawable d = info.loadPreviewImage(ctx, dpi);
+        if (d == null) return null;
+        previewFrom = "image";
+        int w = d.getIntrinsicWidth() > 0 ? d.getIntrinsicWidth() : size.w;
+        int h = d.getIntrinsicHeight() > 0 ? d.getIntrinsicHeight() : size.h;
+        float k = fitScale(w, h);
+        int bw = Math.max(1, Math.round(w * k)), bh = Math.max(1, Math.round(h * k));
+        Bitmap b = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+        d.setBounds(0, 0, bw, bh);
+        d.draw(new Canvas(b));
+        return b;
+    }
+
+    private static float fitScale(int w, int h) {
+        return Math.min(1f, Math.min(PREVIEW_MAX_W / (float) w, PREVIEW_MAX_H / (float) h));
+    }
+
+    /**
+     * Lays the preview out in a widget host view w x h pixels, the way Launcher3's picker does (a host view without a
+     * widget id), and draws it scaled down. Null if the widget's layout could not be shown.
+     *
+     * The view is in a window while it is drawn (previewStage): clocks and timers set their time only once they are
+     * in one, and drawn without one, Clock's widgets came out as empty shapes (2026-12-20). An analog clock face still
+     * comes out wrong (Clock's: a dark bar with one hand, also drawn with the GPU), so a widget with one shows its
+     * preview image instead when it has one (null here).
+     */
+    private Bitmap drawRemoteViews(AppWidgetProviderInfo info, RemoteViews rv, int w, int h) {
+        final boolean[] failed = {false};
+        FrameLayout root = previewStage();
+        AppWidgetHostView v = new AppWidgetHostView(root != null ? root.getContext() : ctx) {
+            @Override
+            protected View getErrorView() {
+                failed[0] = true;
+                return super.getErrorView();
+            }
+        };
+        v.setAppWidget(-1, info);
+        if (root != null) root.addView(v, new FrameLayout.LayoutParams(w, h));
+        try {
+            v.updateAppWidget(rv);
+            // a preview with a layout per size picks one in onLayout, once it knows its size
+            v.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
+            v.layout(0, 0, w, h);
+            if (failed[0] || v.getChildCount() == 0) return null;
+            if (info.previewImage != 0 && contains(v, android.widget.AnalogClock.class)) return null;
+            float k = fitScale(w, h);
+            int bw = Math.max(1, Math.round(w * k)), bh = Math.max(1, Math.round(h * k));
+            Bitmap b = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(b);
+            c.scale(bw / (float) w, bh / (float) h);
+            v.draw(c);
+            return b;
+        } finally {
+            if (root != null) root.removeView(v);
+        }
+    }
+
+    private static boolean contains(View v, Class<?> kind) {
+        if (kind.isInstance(v)) return true;
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) if (contains(g.getChildAt(i), kind)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * The window previews are drawn in: on a private display of its own, 64 px square (the previews are drawn into
+     * bitmaps, not shown, so the display's pictures are dropped), kept while a batch of previews is drawn. Null if it
+     * could not be made: previews are then drawn without a window.
+     */
+    private FrameLayout previewStage() {
+        if (stageRoot != null) return stageRoot;
+        try {
+            stageReader = ImageReader.newInstance(64, 64, PixelFormat.RGBA_8888, 2);
+            stageReader.setOnImageAvailableListener(r -> {
+                try (Image i = r.acquireLatestImage()) {
+                    // dropped
+                } catch (Exception ignored) {
+                }
+            }, previewOut);
+            stageVd = ctx.getSystemService(DisplayManager.class).createVirtualDisplay("gbos-desk-widget-previews",
+                    64, 64, dpi, stageReader.getSurface(), DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY);
+            stage = new Presentation(ctx, stageVd.getDisplay());
+            stageRoot = new FrameLayout(stage.getContext());
+            stage.setContentView(stageRoot);
+            stage.show();
+        } catch (Exception e) {
+            Log.w(TAG, "preview window: " + e);
+            closeStage();
+        }
+        return stageRoot;
+    }
+
+    private void closeStage() {
+        if (stage != null) {
+            try { stage.dismiss(); } catch (Exception ignored) { }
+        }
+        if (stageVd != null) stageVd.release();
+        if (stageReader != null) stageReader.close();
+        stage = null;
+        stageVd = null;
+        stageReader = null;
+        stageRoot = null;
+    }
+
+    /** Preview thread: one "dwpreview" to each PC that asked, without "png" when the widget has no preview. */
+    private void sendPreview(String provider, PreviewJob job, Bitmap b) {
+        try {
+            JSONObject o = new JSONObject().put("t", "dwpreview").put("provider", provider).put("v", job.v);
+            if (b != null) {
+                ByteArrayOutputStream png = new ByteArrayOutputStream();
+                b.compress(Bitmap.CompressFormat.PNG, 100, png);
+                o.put("w", b.getWidth()).put("h", b.getHeight())
+                        .put("png", Base64.encodeToString(png.toByteArray(), Base64.NO_WRAP));
+                b.recycle();
+            }
+            for (String pc : job.pcs) toPc.accept(pc, o);
+        } catch (Exception e) {
+            Log.w(TAG, "send preview of " + provider + ": " + e);
+        }
     }
 
     private void add(String provider, String pc, Consumer<JSONObject> reply) throws Exception {
@@ -767,6 +1066,13 @@ final class DeskWidgets {
         }
         imgThread = null;
         img = null;
+        main.removeCallbacks(nextPreview);
+        previewJobs.clear();
+        previewing = false;
+        closeStage();
+        if (previewThread != null) previewThread.quitSafely();
+        previewThread = null;
+        previewOut = null;
     }
 
     // ---- taps that open an app
