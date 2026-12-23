@@ -78,7 +78,8 @@ GBOS is two things that work together:
   panel, and your phone's apps: a search box, **Recent**, a **Pinned** row you fill by dragging up to four apps onto it,
   and the grid of all apps, each of them folding away. Switches for **Pocket mode** (phone screen dark and ignoring
   touches, but usable from the PC; it turns on by itself when you open something while the phone is locked, and off
-  again when its windows close), audio on the laptop, notifications and Do Not Disturb sync.
+  again when its windows close), audio on the laptop, notifications and Do Not Disturb sync. Its settings (the gear in
+  the menu) choose which buttons, switches and app rows it shows, and can put the phone's battery next to its icon.
 * **More than one PC.** Pair one phone with several PCs. Notifications and media controls reach each of them, and an
   app open in a window on one PC moves over when you open it on another.
 * **Quick Settings tile on the phone.** Tap **GBOS Cast** to start or stop casting without opening anything; stopping

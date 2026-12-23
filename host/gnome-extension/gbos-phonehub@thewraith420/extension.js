@@ -16,6 +16,7 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {DeskWidgets} from './deskWidgets.js';
+import {loadMenuOptions, menuOptionsFile, integrationOnly} from './menuOptions.js';
 import {CallSection, CallDialog, stopPairWatch} from './phoneCalls.js';
 import {TouchScroller, HOLD_MS} from './touchScroll.js';
 
@@ -376,6 +377,12 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         this._appsDir = _resolveAppsDir();
         this._appsMtime = -1;
         this._touchScroll = new TouchScroller();   // finger scrolling for the menu and the apps grid
+        // which parts of the menu show (menuOptions.js); the settings window rewrites the file and the menu follows
+        this._opts = loadMenuOptions();
+        this._optsReloadId = 0;
+        this._lastStatus = {};
+        this._gbosAbsent = integrationOnly();
+        this.onOpenPrefs = null;
 
         // Top bar indicator: phone icon + live status dot
         const panelBox = new St.BoxLayout({
@@ -390,9 +397,16 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             style_class: 'gbos-panel-dot gbos-dot-offline',
             y_align: Clutter.ActorAlign.CENTER,
         });
+        // the phone's charge next to the icon (a menu setting, off unless chosen)
+        this._panelBatt = new St.Label({
+            style_class: 'gbos-panel-batt',
+            y_align: Clutter.ActorAlign.CENTER,
+            visible: false,
+        });
         this._panelIcon = panelIcon;
         panelBox.add_child(panelIcon);
         panelBox.add_child(this._panelDot);
+        panelBox.add_child(this._panelBatt);
         this.add_child(panelBox);
 
         // The whole menu sits in one scrolling section: GNOME caps a panel menu at the screen's height, so on a short
@@ -452,10 +466,26 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         this._titleLabel = new St.Label({
             text: 'Phone \u2022 Checking\u2026',
             style_class: 'gbos-card-title',
+            x_expand: true,
             y_align: Clutter.ActorAlign.CENTER,
+        });
+        // the settings window (also the gear in Extensions): what this menu shows
+        const prefsBtn = new St.Button({
+            style_class: 'gbos-card-settings',
+            can_focus: true,
+            accessible_name: 'Phone Hub settings',
+            y_align: Clutter.ActorAlign.CENTER,
+            // the gear of GNOME's own quick settings (it comes with Settings)
+            child: new St.Icon({icon_name: 'org.gnome.Settings-symbolic', fallback_icon_name: 'preferences-system-symbolic',
+                icon_size: 14}),
+        });
+        prefsBtn.connect('clicked', () => {
+            this.menu.close();
+            this.onOpenPrefs?.();
         });
         header.add_child(this._cardDot);
         header.add_child(this._titleLabel);
+        header.add_child(prefsBtn);
         card.add_child(header);
 
         this._subLabel = new St.Label({
@@ -533,6 +563,8 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         openRow.add_child(this._openBtn);
         openRow.add_child(this._callBtn);
         card.add_child(openRow);
+        this._openRow = openRow;
+        this._cardButtons = [['btn-desktop', this._desktopBtn], ['btn-mirror', this._openBtn], ['btn-call', this._callBtn]];
 
         cardItem.add_child(card);
         this._menuSection.addMenuItem(cardItem);
@@ -595,24 +627,23 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             !_dndSyncOffFile().query_exists(null));
         this._dndSyncItem.connect('toggled', (_item, on) => _setDndSync(on));
 
-        // the four toggles as a 2 x 2 grid of tiles, in one menu row that does not itself react
-        const tilesItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
-        const tiles = new St.BoxLayout({style_class: 'gbos-tiles', x_expand: true, ...VERTICAL_BOX_PROPS});
-        for (const pair of [[this._pocketItem, this._audioRouteItem], [this._notifSyncItem, this._dndSyncItem]]) {
-            const row = new St.BoxLayout({style_class: 'gbos-tiles-row', x_expand: true});
-            row.layout_manager.homogeneous = true;
-            pair.forEach(t => row.add_child(t));
-            tiles.add_child(row);
-        }
-        tilesItem.add_child(tiles);
-        this._menuSection.addMenuItem(tilesItem);
-        this._menuSection.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        // the toggles as a grid of tiles two wide (the ones the settings show; _layoutTiles), in one menu row that does
+        // not itself react
+        this._tilesItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        this._tilesBox = new St.BoxLayout({style_class: 'gbos-tiles', x_expand: true, ...VERTICAL_BOX_PROPS});
+        this._tiles = [['tile-pocket', this._pocketItem], ['tile-audio', this._audioRouteItem],
+            ['tile-notifications', this._notifSyncItem], ['tile-dnd', this._dndSyncItem]];
+        this._tilesItem.add_child(this._tilesBox);
+        this._menuSection.addMenuItem(this._tilesItem);
+        this._appsSep = new PopupMenu.PopupSeparatorMenuItem();
+        this._menuSection.addMenuItem(this._appsSep);
 
         // 2) Phone Apps search + Recent + 4-column scrollable icon grid
         const appsItem = new PopupMenu.PopupBaseMenuItem({
             reactive: false,
             can_focus: false,
         });
+        this._appsItem = appsItem;
         const appsSection = new St.BoxLayout({
             style_class: 'gbos-apps-section',
             x_expand: true,
@@ -757,6 +788,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         this._syncAppsBtn.connect('clicked', () => this._syncPhoneApps());
         appsHeaderRow.add_child(this._syncAppsBtn);
         appsSection.add_child(appsHeaderRow);
+        this._appsHeaderRow = appsHeaderRow;
 
         this._appsScroll = new GbosAppsScrollView({
             style_class: 'gbos-apps-scroll',
@@ -780,7 +812,8 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
 
         appsItem.add_child(appsSection);
         this._menuSection.addMenuItem(appsItem);
-        this._menuSection.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._actionsSep = new PopupMenu.PopupSeparatorMenuItem();
+        this._menuSection.addMenuItem(this._actionsSep);
 
         // 3) Footer: round quick actions. The GBOS ones close the menu (something else opens or closes); Ring keeps it
         // open so the same button can stop it.
@@ -813,10 +846,29 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         const actionsItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
         const actions = new St.BoxLayout({style_class: 'gbos-actions', x_expand: true});
         actions.layout_manager.homogeneous = true;
-        [this._desktopItem, this._closeDesktopItem, this._sleepGbosItem, this._shutdownGbosItem, this._ringItem, this._widgetItem]
-            .forEach(b => actions.add_child(b));
+        // [setting, button, a GBOS item (hidden where there is no GBOS)]
+        this._actionButtons = [['act-open-gbos', this._desktopItem, true], ['act-close-ui', this._closeDesktopItem, true],
+            ['act-auto-sleep', this._sleepGbosItem, true], ['act-shutdown', this._shutdownGbosItem, true],
+            ['act-ring', this._ringItem, false], ['act-add-widget', this._widgetItem, false]];
+        this._actionButtons.forEach(([, b]) => actions.add_child(b));
         actionsItem.add_child(actions);
         this._menuSection.addMenuItem(actionsItem);
+        this._actionsItem = actionsItem;
+        this._applyMenuOptions();
+        // the settings window saves with a rename over the file: re-read on any change, once things settle
+        this._optsMonitor = menuOptionsFile().monitor_file(Gio.FileMonitorFlags.NONE, null);
+        this._optsMonitor.connect('changed', () => {
+            if (this._optsReloadId)
+                GLib.Source.remove(this._optsReloadId);
+            this._optsReloadId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
+                this._optsReloadId = 0;
+                if (!this._destroyed) {
+                    this._opts = loadMenuOptions();
+                    this._applyMenuOptions();
+                }
+                return GLib.SOURCE_REMOVE;
+            });
+        });
 
         this._menuSignalId = this.menu.connect('open-state-changed', (_menu, isOpen) => {
             if (this._destroyed)
@@ -847,6 +899,55 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             this._refreshStatus();
             return GLib.SOURCE_CONTINUE;
         });
+    }
+
+    // ---- menu settings (menuOptions.js)
+
+    // Shows the parts of the menu the settings ask for: at start, and again whenever the settings change.
+    _applyMenuOptions() {
+        const o = this._opts;
+        // the buttons under the status; their row goes when all three do
+        for (const [id, btn] of this._cardButtons)
+            btn.visible = o[id];
+        this._openRow.visible = this._cardButtons.some(([id]) => o[id]);
+        this._layoutTiles();
+        this._updateBatteryPanel(this._lastStatus);
+        this._searchEntry.visible = o['apps-search'];
+        if (!o['apps-search'])
+            this._searchEntry.text = '';
+        this._renderApps();
+        this._showAppsGrid(false);
+        const anyApps = ['apps-search', 'apps-recent', 'apps-pinned', 'apps-all'].some(id => o[id]);
+        this._appsItem.visible = anyApps;
+        this._appsSep.visible = anyApps;
+        this._syncActions();
+    }
+
+    // the switch tiles two to a row, in their usual order; an odd one out keeps its half width
+    _layoutTiles() {
+        const shown = this._tiles.filter(([id]) => this._opts[id]).map(([, tile]) => tile);
+        for (const [, tile] of this._tiles)
+            tile.get_parent()?.remove_child(tile);
+        this._tilesBox.destroy_all_children();
+        for (let i = 0; i < shown.length; i += 2) {
+            const row = new St.BoxLayout({style_class: 'gbos-tiles-row', x_expand: true});
+            row.layout_manager.homogeneous = true;
+            row.add_child(shown[i]);
+            row.add_child(shown[i + 1] ?? new St.Widget({x_expand: true}));
+            this._tilesBox.add_child(row);
+        }
+        this._tilesItem.visible = shown.length > 0;
+    }
+
+    // the round buttons at the bottom: the ones chosen, less the GBOS ones where there is no GBOS
+    _syncActions() {
+        let any = false;
+        for (const [id, btn, gbos] of this._actionButtons) {
+            btn.visible = this._opts[id] && !(gbos && this._gbosAbsent);
+            any ||= btn.visible;
+        }
+        this._actionsItem.visible = any;
+        this._actionsSep.visible = any;
     }
 
     // ---- battery panel
@@ -899,12 +1000,17 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
     // nearby = not connected, but broadcasting near the phone: Fast Pair earbuds with the case open (caseOpen, v60) or,
     // on newer buds, closed (v61)).
     _updateBatteryPanel(data) {
+        this._lastStatus = data;
         const items = [];
         const [lv, st] = String(data.battery ?? '').split(' ');
         const phoneLevel = parseInt(lv, 10);
         if (Number.isFinite(phoneLevel) && phoneLevel >= 0)
             items.push({key: 'phone', kind: 'phone', name: 'Phone', level: phoneLevel, charging: st === 'charging'});
-        const devices = items.length && Array.isArray(data.devices) ? [...data.devices] : [];
+        this._panelBatt.visible = this._opts['panel-battery'] && items.length > 0;
+        if (this._panelBatt.visible)
+            this._panelBatt.text = `${phoneLevel}%`;
+        const devices = items.length && this._opts['battery-devices'] && Array.isArray(data.devices)
+            ? [...data.devices] : [];
         devices.sort((a, b) => String(a?.name ?? '').localeCompare(String(b?.name ?? '')));
         const pctOf = v => Number.isFinite(v) && v >= 0 ? v : null;
         for (const d of devices) {
@@ -970,7 +1076,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                 });
             }
         });
-        this._battItem.visible = items.length > 0;
+        this._battItem.visible = items.length > 0 && this._opts.battery;
     }
 
     _setDotClass(cssClass) {
@@ -1071,10 +1177,10 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         });
         // right-click pins or unpins, for when dragging is awkward
         btn.connect('clicked', (_b, button) => {
-            if (button === 3)
-                this._togglePin(app);
-            else
+            if (button !== 3)
                 this._onOpenPhoneApp(app);
+            else if (this._opts['apps-pinned'])     // (no pinning while the Pinned row is hidden)
+                this._togglePin(app);
         });
 
         // Dash to Panel's auto-hide keeps the top bar (and so this menu) up only while the grab belongs to its panel; it
@@ -1244,7 +1350,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
     _renderPinned() {
         const byPkg = new Map(this._apps.map(a => [a.pkg, a]));
         const pinned = this._visiblePinnedPkgs().map(p => byPkg.get(p));
-        this._pinnedSection.visible = this._apps.length > 0;
+        this._pinnedSection.visible = this._apps.length > 0 && this._opts['apps-pinned'];
         this._pinnedRow.visible = pinned.length > 0;
         this._pinnedHint.visible = pinned.length === 0;
         this._pinSlots.forEach((slot, col) => {
@@ -1293,7 +1399,7 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             }
         }
 
-        if (recentApps.length > 0) {
+        if (recentApps.length > 0 && this._opts['apps-recent']) {
             this._recentSection.visible = true;
             this._populateGridRows(this._recentRows, recentApps);
         } else {
@@ -1419,9 +1525,13 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         if (!this._appsScroll)
             return;
         const searching = (this._searchEntry?.text ?? '').length > 0;
+        // All apps turned off in the settings: the grid (and its header, with Sync) only shows what a search finds
+        const allApps = this._opts['apps-all'];
+        this._appsHeaderRow.visible = allApps || searching;
         this._appsChevron.icon_name = this._appsCollapsed ? 'pan-end-symbolic' : 'pan-down-symbolic';
         this._appsToggle.accessible_name = this._appsCollapsed ? 'Show all phone apps' : 'Hide all phone apps';
-        this._foldBody(this._appsScroll, !this._appsCollapsed || searching, animate, h => this._gridFitHeight(h));
+        this._foldBody(this._appsScroll, (allApps && !this._appsCollapsed) || searching, animate,
+            h => this._gridFitHeight(h));
     }
 
     // GNOME caps a panel menu at the work area's full height, which is right when the top bar reserves its space. Dash
@@ -1611,22 +1721,16 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             this._gbosFrozen = gbosFrozen;
             this._gbosRunning = gbosRunning;
             this._sleepMode = sleepMode;
-            if (this._desktopItem) {
-                this._desktopItem.visible = !gbosAbsent;
-                this._desktopItem.titleLabel.text = gbosFrozen ? 'Wake GBOS' : 'Open GBOS';
+            this._desktopItem.titleLabel.text = gbosFrozen ? 'Wake GBOS' : 'Open GBOS';
+            this._closeDesktopItem.setSensitive(gbosRunning);
+            this._sleepGbosItem.setSensitive(!gbosAbsent);
+            this._sleepGbosItem.setActive(sleepMode || gbosFrozen);
+            this._sleepGbosItem.titleLabel.text = 'Auto sleep';
+            this._shutdownGbosItem.setSensitive(gbosRunning || gbosFrozen);
+            if (gbosAbsent !== this._gbosAbsent) {
+                this._gbosAbsent = gbosAbsent;
+                this._syncActions();
             }
-            this._closeDesktopItem?.setSensitive(gbosRunning);
-            if (this._sleepGbosItem) {
-                this._sleepGbosItem.visible = !gbosAbsent;
-                this._sleepGbosItem.setSensitive(!gbosAbsent);
-                this._sleepGbosItem.setActive(sleepMode || gbosFrozen);
-                this._sleepGbosItem.titleLabel.text = 'Auto sleep';
-            }
-            this._shutdownGbosItem?.setSensitive(gbosRunning || gbosFrozen);
-            if (this._closeDesktopItem)
-                this._closeDesktopItem.visible = !gbosAbsent;
-            if (this._shutdownGbosItem)
-                this._shutdownGbosItem.visible = !gbosAbsent;
             const gbosOff = gbosAbsent ? '' : (gbosFrozen ? ' \u2022 GBOS Sleeping' : ' \u2022 GBOS Off');
 
             if (waydroid === 'stopped' || gbosFrozen || gbosAbsent) {
@@ -2232,6 +2336,17 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             GLib.Source.remove(this._postOpenId);
             this._postOpenId = 0;
         }
+        this._optsMonitor?.cancel();
+        this._optsMonitor = null;
+        if (this._optsReloadId) {
+            GLib.Source.remove(this._optsReloadId);
+            this._optsReloadId = 0;
+        }
+        // switch tiles hidden by the settings are out of the menu, so the menu's own destroy does not reach them
+        for (const [, tile] of this._tiles ?? []) {
+            if (!tile.get_parent())
+                tile.destroy();
+        }
         if (this._pocketKeepId) {
             GLib.Source.remove(this._pocketKeepId);
             this._pocketKeepId = 0;
@@ -2303,6 +2418,7 @@ function _focusGbosDialog(win) {
 export default class GbosPhoneHubExtension extends Extension {
     enable() {
         this._indicator = new GbosPhoneHubIndicator();
+        this._indicator.onOpenPrefs = () => this.openPreferences();
         Main.panel.addToStatusArea(this.uuid, this._indicator);
         try {
             const state = _readConfigValue('GB_STATE') || GLib.build_filenamev([GLib.get_user_cache_dir(), 'gbos']);
