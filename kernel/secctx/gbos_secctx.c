@@ -21,6 +21,9 @@
 #include <linux/slab.h>
 #include <asm/linkage.h>
 #include <linux/version.h>
+#include <linux/pid_namespace.h>
+#include <linux/nsproxy.h>
+#include <linux/utsname.h>
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Answer binder's secid-0 security-context lookups on AppArmor-only kernels");
@@ -28,6 +31,28 @@ MODULE_DESCRIPTION("Answer binder's secid-0 security-context lookups on AppArmor
 static char *context = "lxc-waydroid";
 module_param(context, charp, 0444);
 MODULE_PARM_DESC(context, "security context string reported for callers (default: the Waydroid AppArmor profile name)");
+
+static bool generic;
+module_param(generic, bool, 0444);
+MODULE_PARM_DESC(generic, "for a kernel with NO active LSM that can name a context (neither SELinux nor AppArmor): probe the generic "
+		 "security_secid_to_secctx() instead of AppArmor's, and answer with the static string below (nothing to free). "
+		 "Refuses to load while an LSM answers the lookup itself");
+
+static char *uts = "waydroid";
+module_param(uts, charp, 0444);
+MODULE_PARM_DESC(uts, "generic mode answers only for tasks in a pid namespace of their own whose hostname is this (Waydroid's lxc.uts.name)");
+
+/* generic mode: is current a process of the Waydroid container (not the host, not another container such as Docker)? */
+static bool in_waydroid(void)
+{
+	struct nsproxy *ns = current->nsproxy;		/* only current changes its own nsproxy; NULL while exiting */
+
+	if (!in_task())				/* in an interrupt, current is whatever task it interrupted */
+		return false;
+	if (task_active_pid_ns(current) == &init_pid_ns || !ns || !ns->uts_ns)
+		return false;
+	return !strcmp(ns->uts_ns->name.nodename, uts);
+}
 
 static bool trace;
 module_param(trace, bool, 0644);
@@ -65,20 +90,30 @@ static int pre(struct kprobe *p, struct pt_regs *regs)
 		pr_info("gbos_secctx: lookup secid=%u by %s[%d]\n", secid, current->comm, task_pid_nr(current));
 	if (secid != 0)
 		return 0;			/* a real secid: let the original run */
+	/*
+	 * Generic mode hooks a function every process uses (journald asks for the context of each log socket's peer).
+	 * Only answer for the Android container's processes, so the host sees no change at all.
+	 */
+	if (generic && !in_waydroid())
+		return 0;
 	len = strlen(context);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
 	{
 		struct lsm_context *cp = (struct lsm_context *)regs->si;
 
 		if (cp) {
-			char *s = kstrdup(context, GFP_ATOMIC);
+			char *s = generic ? context : kstrdup(context, GFP_ATOMIC);
 
 			if (!s) {
 				regs->ax = (unsigned long)-ENOMEM;
 			} else {
-				cp->context = s;	/* freed by apparmor_release_secctx() -> kfree() */
+				/*
+				 * AppArmor mode: freed by apparmor_release_secctx() -> kfree(). Generic mode: a static string with
+				 * LSM_ID_UNDEF, which security_release_secctx() matches to no LSM, so nothing is freed.
+				 */
+				cp->context = s;
 				cp->len = len;
-				cp->id = LSM_ID_APPARMOR;
+				cp->id = generic ? LSM_ID_UNDEF : LSM_ID_APPARMOR;
 				regs->ax = len;
 			}
 		} else {
@@ -91,12 +126,12 @@ static int pre(struct kprobe *p, struct pt_regs *regs)
 		u32 *seclen = (u32 *)regs->dx;
 
 		if (secdata) {
-			char *s = kstrdup(context, GFP_ATOMIC);
+			char *s = generic ? context : kstrdup(context, GFP_ATOMIC);
 
 			if (!s) {
 				regs->ax = (unsigned long)-ENOMEM;
 			} else {
-				*secdata = s;		/* freed by apparmor_release_secctx() -> kfree() */
+				*secdata = s;		/* AppArmor mode: freed by apparmor_release_secctx(); generic mode: static, never freed */
 				if (seclen)
 					*seclen = len;
 				regs->ax = 0;		/* old API returns 0 on success */
@@ -140,25 +175,119 @@ static struct kprobe kp = {
 	.post_handler = post,
 };
 
+/*
+ * Generic mode, second probe: /proc/<pid>/attr/current. On an AppArmor or SELinux host it returns the process's label; with
+ * no LSM it fails with -EINVAL, and keystore2's getcon() (its own context, needed for every permission check) fails with
+ * it, so system_server dies on "Failed to initialize Keystore super keys". Answer it for container processes only.
+ *   int security_getprocattr(struct task_struct *p, int lsmid, const char *name, char **value)   rdi, esi, rdx, rcx
+ * The caller (proc_pid_attr_read) kfree()s *value.
+ */
+static atomic64_t served_attr;
+static int served_attr_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "%lld\n", atomic64_read(&served_attr));
+}
+static const struct kernel_param_ops served_attr_ops = { .get = served_attr_get };
+module_param_cb(served_attr, &served_attr_ops, NULL, 0444);
+
+static int pre_attr(struct kprobe *p, struct pt_regs *regs)
+{
+	const char *name = (const char *)regs->dx;
+	char **value = (char **)regs->cx;
+	char *s;
+
+	if (!in_waydroid())
+		return 0;
+	if (!name || !value || (strcmp(name, "current") && strcmp(name, "prev")))
+		return 0;			/* exec, fscreate, ...: keep the original (-EINVAL), as before */
+	s = kstrdup(context, GFP_ATOMIC);
+	if (!s) {
+		regs->ax = (unsigned long)-ENOMEM;
+	} else {
+		*value = s;
+		regs->ax = strlen(s);
+	}
+	if (trace && printk_ratelimit())
+		pr_info("gbos_secctx: attr/%s for %s[%d]\n", name, current->comm, task_pid_nr(current));
+	atomic64_inc(&served_attr);
+	regs->ip = (unsigned long)gbos_secctx_ret;
+	return 1;
+}
+
+static struct kprobe kp_attr = {
+	.symbol_name = "security_getprocattr",
+	.pre_handler = pre_attr,
+	.post_handler = post,
+};
+static bool kp_attr_on;
+
+/*
+ * Generic mode is only safe while no LSM names contexts. It hands out a static string, and before 6.14
+ * apparmor_release_secctx() and selinux_release_secctx() kfree() whatever they get (from 6.14, LSM_ID_UNDEF keeps
+ * them away from it). generic=1 stays in modprobe.d for every boot, so ask the kernel at each load rather than trust
+ * how the module was installed: with no LSM implementing the hook, the lookup returns -EOPNOTSUPP.
+ */
+static int secid0_lookup(void)
+{
+	int ret;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
+	struct lsm_context cp = { };
+
+	ret = security_secid_to_secctx(0, &cp);
+	if (ret >= 0)
+		security_release_secctx(&cp);
+#else
+	char *secdata = NULL;
+	u32 seclen = 0;
+
+	ret = security_secid_to_secctx(0, &secdata, &seclen);
+	if (!ret)
+		security_release_secctx(secdata, seclen);
+#endif
+	return ret;
+}
+
 static int __init secctx_init(void)
 {
 	int ret;
 
 	if (!context || !*context || strlen(context) > 200)
 		return -EINVAL;
+	if (generic) {
+		ret = secid0_lookup();		/* before the probes exist: this is the kernel's own answer */
+		if (ret != -EOPNOTSUPP) {
+			pr_err("gbos_secctx: not loading in generic mode: a security module (SELinux or AppArmor) is active and names "
+			       "contexts (secid 0 lookup returned %d). Remove generic=1 from /etc/modprobe.d/gbos-secctx.conf.\n", ret);
+			return -EINVAL;
+		}
+		kp.symbol_name = "security_secid_to_secctx";
+		krp.kp.symbol_name = "security_secid_to_secctx";
+	}
 	ret = register_kprobe(&kp);
 	if (ret) {
-		pr_err("gbos_secctx: cannot probe apparmor_secid_to_secctx (%d): AppArmor not built in, or the symbol is not unique/inlined\n", ret);
+		pr_err("gbos_secctx: cannot probe %s (%d): not built in, or the symbol is not unique/inlined\n", kp.symbol_name, ret);
 		return ret;
 	}
 	if (register_kretprobe(&krp))
 		pr_warn("gbos_secctx: trace of failures unavailable\n");
-	pr_info("gbos_secctx: loaded; secid-0 lookups answer \"%s\"\n", context);
+	if (generic) {
+		ret = register_kprobe(&kp_attr);
+		if (ret) {
+			pr_err("gbos_secctx: cannot probe security_getprocattr (%d)\n", ret);
+			unregister_kretprobe(&krp);
+			unregister_kprobe(&kp);
+			return ret;
+		}
+		kp_attr_on = true;
+	}
+	pr_info("gbos_secctx: loaded (%s); secid-0 lookups answer \"%s\"\n", generic ? "generic, no LSM" : "AppArmor", context);
 	return 0;
 }
 
 static void __exit secctx_exit(void)
 {
+	if (kp_attr_on)
+		unregister_kprobe(&kp_attr);
 	unregister_kretprobe(&krp);
 	unregister_kprobe(&kp);
 	pr_info("gbos_secctx: unloaded (%lld lookups served)\n", atomic64_read(&served));

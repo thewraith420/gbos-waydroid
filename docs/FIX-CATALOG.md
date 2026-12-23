@@ -50,6 +50,10 @@ obfuscated and change between versions.
 | GBOS has no LAN (no `eth1`) after an update; `gb-lan` logs `No such file or directory: '/root/.local/share/waydroid/...'` | [43](#43-after-an-update-the-pc-keeps-running-the-old-network-services) |
 | On a touchscreen, a small finger movement flings or drags far; taps register as drags | [44](#44-touchscreen-fingers-move-ten-times-too-far) |
 | Multi-window mode: an app opened from the PC's app menu shows only its title bar, the rest see-through | [45](#45-multi-window-apps-show-only-their-title-bar) |
+| Boot stops early; kernel log: `vold: Waited for hwservicemanager.ready` every second | [46](#46-boot-stops-early-vold-waits-for-hwservicemanagerready) |
+| Black screen; `system_server` dies with `Failed to import secret key` or `Failed to initialize Keystore super keys`; keystore2: `getcon failed` | [47](#47-black-screen-on-a-kernel-with-no-active-lsm-keystore2) |
+| Boot loop near the end; `Failed to inform zygote of boot_completed ... Unsupported zygote ABI: x86` | [48](#48-boot-loop-at-boot_completed-unsupported-zygote-abi-x86) |
+| `prepare` stops: `services-gb.jar: result ... does not match the pinned ...` on an Arch-based host | [49](#49-services-gbjar-does-not-match-its-pin-on-arch) |
 
 ---
 
@@ -322,7 +326,8 @@ and the host kernel log says `binder: ... failed to get security context`. Also 
 *Cause:* keystore2 sets `FLAT_BINDER_FLAG_TXN_SECURITY_CTX`, so binder must turn the caller's secid into a context string. With AppArmor as the only LSM
 nothing implements `cred_getsecid`, so the secid is always 0, which AppArmor never allocates, and `apparmor_secid_to_secctx(0)` returns -EINVAL. The development
 laptop's kernel carries a patch for this; the second machine's kernel was built before it existed.
-*Fix:* the kernel patch, or `kernel/gbos-secctx.py` (no rebuild). *Where:* `kernel/gbos-secctx.py`, `kernel/secctx/`, `kernel/patches/`. *Status:* verified on the second machine
+*Fix:* the kernel patch, or `kernel/gbos-secctx.py` (no rebuild). A kernel with no active LSM at all fails the same way and
+more (entry 37). *Where:* `kernel/gbos-secctx.py`, `kernel/secctx/`, `kernel/patches/`. *Status:* verified on the second machine
 (`zygote`, `system_server` and `surfaceflinger` start after loading it).
 
 ### 24. After restarting `gb-inputbridge`, keyboard/mouse/touch all stop working
@@ -609,6 +614,49 @@ Android's `wm_task_removed` event, so the window goes about half a second after 
 *Where:* `recipe/zzz-googlebook-waydroid.rc`, `host/phonehub/gb-link-daemon.py` (`_HEADS_UP_SCRIPT`). *Status:* drawing and
 input verified on one machine (Photos, Calendar) with the property set by hand; the rc line and the faster close not yet
 through a restart.
+
+## Found on a CachyOS machine (kernel 7.3.8, Rust binder, no active LSM)
+
+This machine had run stock Waydroid with waydroid_script's houdini, and its images were symlinks into the user's home.
+
+### 46. Boot stops early: `vold` waits for `hwservicemanager.ready`
+*Symptom:* the kernel log repeats `vold: Waited for hwservicemanager.ready for a second, waiting another...`; init never logs
+`starting service 'hwservicemanager'`, although `init.rc` runs `start hwservicemanager`.
+*Cause:* the ATV donor's `hwservicemanager.rc` execs `/system/system_ext/bin/hwservicemanager`; in the Googlebook image
+`/system/system_ext` is a symlink. When init cannot find the executable, `start` fails with ENOENT, which init ignores
+silently. A stale Waydroid overlay that holds a real `system/system_ext` directory (left by GApps from waydroid_script) hides
+the symlink outright. Separately, device-mapper devices left by earlier container runs (`/sys/block/dm-*` named `com.android.*`)
+make `apexd` fail with `DM_DEV_CREATE failed ... Device or resource busy`, with the same symptom.
+*Fix:* `gbos-image.sh` installs the rc with the real path `/system_ext/bin/hwservicemanager`. A reinstall (`gbos-image.sh
+install`, which resets the overlay) removes the stale directory. Leaked devices: with the container stopped,
+`for n in $(sudo dmsetup ls | awk '/^com\./{print $1}'); do sudo dmsetup remove "$n"; done`.
+*Where:* `recipe/gbos-image.sh`. *Status:* verified on that machine.
+
+### 47. Black screen on a kernel with no active LSM (keystore2)
+*Symptom:* boot animation, then black; `system_server` dies in a loop with `Failed to import secret key ... remote process
+probably died`, then (once binder works) keystore2 logs `check_keystore_permission: getcon failed ... Invalid argument (os error 22)`
+and `system_server` dies with `Failed to initialize Keystore super keys for user 0`.
+*Cause:* SELinux and AppArmor are built in but neither is enabled (`/sys/kernel/security/lsm`). Then the kernel can name
+no security context: binder cannot attach the caller's (entry 23), and `/proc/<pid>/attr/current` returns EINVAL, which
+keystore2 reads for its own. `check` used to report "SELinux is active" for any kernel that was not AppArmor-only.
+*Fix:* `gbos-secctx.py` generic mode (kernel/README.md), installed by `gbos-install.py addons --build --install`; it answers
+both lookups for Waydroid's processes only. `check` now reports the case. Alternative: enable AppArmor on the kernel command line.
+*Where:* `kernel/secctx/gbos_secctx.c`, `kernel/gbos-secctx.py`, `installer/gbos-install.py`. *Status:* verified on that machine.
+
+### 48. Boot loop at boot_completed: `Unsupported zygote ABI: x86`
+*Symptom:* GBOS reaches the user's screen for a moment, then restarts; `system_server` dies on `android.display` with
+`Failed to inform zygote of boot_completed`, caused by `ZygoteStartFailedEx: Unsupported zygote ABI: x86`.
+*Cause:* waydroid_script's houdini/ndk_translation install writes the ABI list (with 32-bit x86) and a native bridge into
+`waydroid.cfg [properties]`. `waydroid init -f` keeps that section and Waydroid copies it into `waydroid_base.prop` and
+`waydroid.prop`, where it overrides the image and the patched vendor (which are 64-bit only).
+*Fix:* `gbos-image.sh` removes those properties from `waydroid.cfg` and both prop files on every run (the config is in the
+backup it takes first). The image brings its own ARM translation. *Where:* `recipe/gbos-image.sh`. *Status:* verified on that machine.
+
+### 49. `services-gb.jar` does not match its pin on Arch
+*Symptom:* `prepare` stops with `services-gb.jar: result ... does not match the pinned ...` although every other derived file matches.
+*Cause:* the jar was repacked with deflate, whose output depends on the zlib implementation; Arch's `zlib-ng-compat` deflates
+differently from classic zlib. *Fix:* entries are stored uncompressed, so the jar is byte-identical on any host; new pin.
+*Where:* `recipe/patch-services-cdm-race.py`, `installer/derive_patched.py`. *Status:* verified (reproducible across runs).
 
 ---
 
