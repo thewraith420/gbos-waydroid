@@ -1,0 +1,13 @@
+[Unit]
+Description=GBOS: receive files with Android's Quick Share (this PC in the phone's Quick Share list)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 @PHONEHUB@/gb-quickshare.py run
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target

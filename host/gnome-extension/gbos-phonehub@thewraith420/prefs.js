@@ -2,6 +2,8 @@
 // is saved as it is flipped and the menu follows at once (it watches the file), with no logout.
 
 import Adw from 'gi://Adw';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk';
 
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
@@ -80,5 +82,43 @@ export default class GbosPhoneHubPreferences extends ExtensionPreferences {
         page.add(resetGroup);
 
         window.add(page);
+        window.add(this._sharingPage(window));
+    }
+
+    // Quick Share (gb-quickshare.service): on unless ~/.config/gbos/quickshare-off exists; the service checks every few
+    // seconds, so the switch needs no restart.
+    _sharingPage(window) {
+        const flag = Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), 'gbos', 'quickshare-off']));
+        const page = new Adw.PreferencesPage({title: 'Sharing', icon_name: 'folder-download-symbolic'});
+        const group = new Adw.PreferencesGroup({
+            title: 'Quick Share',
+            description: 'Android phones and Windows PCs on the same network can send files to this PC with Quick ' +
+                'Share. Each transfer asks you first, with a code to compare; files go to Downloads. With the GBOS ' +
+                'firewall, this PC is visible only on networks you trust.',
+        });
+        const row = new Adw.SwitchRow({
+            title: 'Receive with Quick Share',
+            subtitle: "Show this PC in other devices' Quick Share list",
+            active: !flag.query_exists(null),
+        });
+        row.add_prefix(new Gtk.Image({icon_name: 'folder-download-symbolic'}));
+        row.connect('notify::active', () => {
+            try {
+                if (row.active) {
+                    flag.delete(null);
+                } else {
+                    GLib.mkdir_with_parents(flag.get_parent().get_path(), 0o700);
+                    GLib.file_set_contents(flag.get_path(), 'Quick Share receiving is off (Phone Hub settings).\n');
+                }
+            } catch (e) {
+                if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) {
+                    logError(e, 'gbos-phonehub prefs: Quick Share switch');
+                    window.add_toast(new Adw.Toast({title: 'Could not change the Quick Share setting', timeout: 4}));
+                }
+            }
+        });
+        group.add(row);
+        page.add(group);
+        return page;
     }
 }

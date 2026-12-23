@@ -80,6 +80,9 @@ GBOS is two things that work together:
   touches, but usable from the PC; it turns on by itself when you open something while the phone is locked, and off
   again when its windows close), audio on the laptop, notifications and Do Not Disturb sync. Its settings (the gear in
   the menu) choose which buttons, switches and app rows it shows, and can put the phone's battery next to its icon.
+* **Quick Share, built in.** The PC shows up in Quick Share on Android phones (and Windows PCs) on the same network,
+  as a laptop with the PC's name, with no extra app. Each transfer asks first, with a 4-digit code to compare, and
+  files go to Downloads. Receiving only for now; it can be switched off in the menu's settings (**Sharing**).
 * **More than one PC.** Pair one phone with several PCs. Notifications and media controls reach each of them, and an
   app open in a window on one PC moves over when you open it on another.
 * **Quick Settings tile on the phone.** Tap **GBOS Cast** to start or stop casting without opening anything; stopping

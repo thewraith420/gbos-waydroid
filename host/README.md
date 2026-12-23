@@ -20,6 +20,7 @@ leaves out the parts marked *GBOS only*.
 | `phonehub/gb-android-apps.py` | user service `gb-android-apps` | *GBOS only.* In single-window mode, keeps GBOS's Android app launchers out of the app drawer. |
 | `phonehub/gb_continue_dock.py`, `gb-continue-open` | part of `gb-link-daemon`; a launcher | Continue On in the taskbar: the app open on the phone appears as a "Continue *app*" launcher in the favourites, and clicking it opens that app in a phone window. |
 | `gnome-extension/gbos-phonehub@thewraith420` | GNOME Shell user extension | The top-bar menu: link and cast status, the battery panel, Recent / Pinned / All Apps, Mirror, Phone Desktop, phone files, Do Not Disturb, and the Sync and Notifications switches; and the phone widgets on the desktop with their **Add widget** picker (`deskWidgets.js`; places in `~/.config/gbos/desk-widgets.json`). Its settings window (`prefs.js`, the gear in the menu or in Extensions) chooses which parts the menu shows (`menuOptions.js`; `~/.config/gbos/phonehub-menu.json`, read live) (`install-host.sh gnome-extension`). |
+| `phonehub/gb-quickshare.py` (+ `lib/gb_quickshare.py`) | user service `gb-quickshare` | Receives files from Android's Quick Share (Wi-Fi LAN, port 8102, announced over mDNS through Avahi). Asks with a notification showing the 4-digit code; files go to Downloads. Off while `~/.config/gbos/quickshare-off` exists (the **Sharing** page of the extension's settings). `gb-quickshare.py status` says whether it is visible and why. Needs `python3-cryptography`. |
 | `phonehub/gb-network-trust.py` | user service `gb-network-trust` | Asks with a notification the first time you join a network that isn't on the firewall's list: *Trust this network* or *Not this one*. `gb-network-trust.py list / trust / untrust / forget` to change it later. |
 | `phonehub/gb-autostop.sh` | user service `gb-autostop` | *GBOS only.* Finishes a shutdown: stops the Waydroid session when Android powers itself off. |
 | `phonehub/gb-phone-setup.sh`, `gb-phone-pair.py` | run by the installer | Phone setup: pairs over Wireless debugging (code or QR), builds and installs GBOS Cast, starts the phone helper and exchanges the TLS keys. |
@@ -81,6 +82,7 @@ journalctl --user -u gb-hub-link -u gb-appcast -f     # the services' own logs
 | 8094 | host, LAN, TLS | the phone's app list |
 | a free port per window | host, LAN, TLS | video for a phone window |
 | 8096/udp | host, LAN | discovery (signed replies) |
+| 8102 | host, LAN | Quick Share receiving (`gb-quickshare`; Quick Share's own encryption, see below) |
 | 8099 / 8100 | Waydroid bridge only | video / input relays towards the container |
 | 8140 | phone, TLS | the phone helper's control channel (touch, keys, commands), phone files, PIN unlock |
 | 8110 and the gesture agent (8099+) | phone, loopback only | reached only from the phone itself |
@@ -103,6 +105,11 @@ This is built for a home or office LAN, not for a hostile one.
   token), and the ordinary metadata of who talks to whom, when and how much.
 * With the `firewall` part the fixed phone-link ports are open only on networks you trusted. You are asked once per
   network (`gb-network-trust`); the list is a plain file owned by your user, so no `sudo` is needed to change it.
+* Quick Share (port 8102) is open to any device on the network, as Quick Share is on a phone set to receive from
+  everyone: that is how a phone that has never met this PC can send to it. Its encryption is Quick Share's own (a
+  fresh key per connection; the 4-digit code in the notification shows whether a third party sits in between), not the
+  phone link's pinned certificates. Nothing is saved until you press **Accept**. With the `firewall` part, the PC is
+  visible and port 8102 is open only on trusted networks; without it, on every network while the service is on.
 * The keys and token live in `~/.cache/gbos/` (mode 0600/0700). Anyone who can read your files can use the link.
 * The input relay (the one that can drive your phone) only accepts connections from this PC and the container,
   and the phone agent additionally checks a random per-install token.

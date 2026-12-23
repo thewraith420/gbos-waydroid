@@ -2,7 +2,7 @@
 # gb-firewall.sh: keep GBOS's phone-link ports closed on networks you haven't marked trusted.
 #
 # The phone link listens on the laptop's LAN address (re-arm 8091, notifications 8093, app list 8094, video
-# 8098/8099, input 8100, audio 8101, discovery UDP 8096). On a café or hotel network, anyone there could reach them.
+# 8098/8099, input 8100, audio 8101, Quick Share 8102, discovery UDP 8096). On a café or hotel network, anyone there could reach them.
 # This keeps them open only while the laptop is on a trusted network (home, work, the phone's own hotspot), by NetworkManager
 # connection name, one per line in TRUSTED. Elsewhere the phone features pause, and nothing from that network reaches
 # those ports. Loopback and the container's own bridges are never filtered.
@@ -24,7 +24,7 @@ set -u
 
 TRUSTED=${GB_FIREWALL_TRUSTED:-/etc/gbos/trusted-networks}
 CHAIN=GBOS-GUARD
-TCP_PORTS=8091,8093,8094,8098,8099,8100,8101
+TCP_PORTS=8091,8093,8094,8098,8099,8100,8101,8102
 UDP_PORTS=8096
 IPT="iptables -w"
 

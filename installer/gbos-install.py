@@ -622,6 +622,7 @@ PHONEHUB_LIBS = [
     ("zenity (reply box)", "zenity", "cmd:zenity"),
     ("WebDAV in Files", "gvfs-backends", "file:/usr/share/gvfs/mounts/dav.mount"),
     ("QR code (phone pairing)", "python3-qrcode", "py:qrcode"),
+    ("Quick Share (encryption)", "python3-cryptography", "py:cryptography"),
 ]
 _GI_PROBE = """
 import sys

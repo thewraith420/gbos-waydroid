@@ -134,7 +134,7 @@ do_system() {
 }
 
 # ---------------------------------------------------------------- phonehub (user)
-USER_UNITS=(gb-hub-link gb-appcast gb-audio gb-discover gb-link-daemon gb-autostop gb-android-apps gb-phone-bridge gb-phone-files gb-network-trust)
+USER_UNITS=(gb-hub-link gb-appcast gb-audio gb-discover gb-link-daemon gb-autostop gb-android-apps gb-phone-bridge gb-phone-files gb-network-trust gb-quickshare)
 # GNOME Integration: the same minus the units that only work with GBOS running
 GBOS_ONLY_UNITS=(gb-hub-link gb-appcast gb-autostop gb-android-apps)
 INTEGRATION=0
@@ -188,6 +188,7 @@ do_phonehub() {
     fi
 
     command -v adb >/dev/null || say "warning: adb not found. Install the adb package (docs/TUTORIAL-adb.md); the services need it."
+    python3 -c "import cryptography" 2>/dev/null || say "note: python3-cryptography is missing, so Quick Share receiving stays off until it is installed (no restart needed)."
     [ "$INTEGRATION" = 1 ] || command -v jdb >/dev/null || say "note: jdb not found (optional fallback for older images without native waydroid_lid; install default-jdk-headless if needed)."
     if [ -z "$STAGE" ] && [ "$INTEGRATION" = 0 ]; then
         python3 -c "import venv, ensurepip" 2>/dev/null || die "python3-venv is missing (Debian/Ubuntu: sudo apt install python3-venv)"
