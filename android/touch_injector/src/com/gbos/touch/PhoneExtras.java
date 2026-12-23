@@ -12,7 +12,7 @@ import java.io.InputStreamReader;
 
 /**
  * Small phone features for the laptop's Phone Hub (GNOME extension / link daemon), all from the shell uid:
- * battery level, Do Not Disturb, and "ring my phone".
+ * battery level, Do Not Disturb, "ring my phone", and getting ready to receive a Quick Share from the PC.
  */
 final class PhoneExtras {
     private PhoneExtras() {
@@ -31,6 +31,28 @@ final class PhoneExtras {
         } catch (Throwable t) {
             return "";
         }
+    }
+
+    /**
+     * "Send to my phone" (Quick Share from the PC): open Quick Share's own QR-code link for the PC's one-time key, as
+     * scanning the PC's QR code would. Quick Share then receives for that PC alone: it advertises a token derived from
+     * the key, and takes the files without asking because the PC signs the connection with the key. Nothing else can
+     * be opened this way: the argument must be such a key (base64url of 0 0, then a compressed P-256 point).
+     * "qsopen ok" | "qsopen bad" | "qsopen failed".
+     */
+    static String quickShareOpen(String key) {
+        if (key == null || !key.matches("[A-Za-z0-9_-]{47}")) return "qsopen bad";
+        byte[] raw;
+        try {
+            raw = java.util.Base64.getUrlDecoder().decode(key);
+        } catch (IllegalArgumentException e) {
+            return "qsopen bad";
+        }
+        if (raw.length != 35 || raw[0] != 0 || raw[1] != 0 || (raw[2] != 2 && raw[2] != 3)) return "qsopen bad";
+        // no shell in between: the '#' of the link stays part of it
+        String out = exec("am", "start", "-a", "android.intent.action.VIEW", "-p", "com.google.android.gms",
+                "-d", "https://quickshare.google/qrcode#key=" + key);
+        return out.contains("Error") || out.contains("Exception") ? "qsopen failed" : "qsopen ok";
     }
 
     /** "battery level=82 charging=true plugged=ac|usb|wireless|none" (level=-1 if unknown). */

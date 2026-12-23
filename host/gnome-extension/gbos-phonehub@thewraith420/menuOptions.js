@@ -67,6 +67,8 @@ export const MENU_GROUPS = [
             {id: 'act-auto-sleep', title: 'Auto sleep', icon: 'weather-clear-night-symbolic', default: true, gbos: true},
             {id: 'act-shutdown', title: 'Shut down', icon: 'system-shutdown-symbolic', default: true, gbos: true},
             {id: 'act-ring', title: 'Ring phone', icon: 'audio-volume-high-symbolic', default: true},
+            {id: 'act-send-files', title: 'Send files', subtitle: 'Quick Share to your phone or a device nearby',
+                icon: 'document-send-symbolic', default: true},
             {id: 'act-add-widget', title: 'Add widget', icon: 'view-app-grid-symbolic', default: true},
         ],
     },

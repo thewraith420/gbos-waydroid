@@ -623,6 +623,8 @@ PHONEHUB_LIBS = [
     ("WebDAV in Files", "gvfs-backends", "file:/usr/share/gvfs/mounts/dav.mount"),
     ("QR code (phone pairing)", "python3-qrcode", "py:qrcode"),
     ("Quick Share (encryption)", "python3-cryptography", "py:cryptography"),
+    ("Files: Send with Quick Share", "python3-nautilus",
+     "file:/usr/lib/*/nautilus/extensions-4/libnautilus-python.so|/usr/lib*/nautilus/extensions-4/libnautilus-python.so"),
 ]
 _GI_PROBE = """
 import sys
@@ -662,8 +664,9 @@ def phonehub_libs():
         kind, _, rest = probe.partition(":")
         if kind == "cmd":
             ok = find_tool(rest) is not None
-        elif kind == "file":
-            ok = os.path.exists(rest)
+        elif kind == "file":            # a path, or wildcard patterns separated by |
+            import glob
+            ok = any(glob.glob(pat) for pat in rest.split("|"))
         elif kind == "py":
             r = _out(["/usr/bin/python3", "-c", "import %s; print('yes')" % rest])
             ok = (r or "").strip() == "yes"

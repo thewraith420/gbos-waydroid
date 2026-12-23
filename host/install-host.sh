@@ -183,6 +183,8 @@ do_phonehub() {
             rm -f "$udir/$u.service"
         done
         ctl --user daemon-reload
+        rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/com.gbos.QuickShare.desktop" \
+              "${XDG_DATA_HOME:-$HOME/.local/share}/nautilus-python/extensions/gb-quickshare.py"
         say "services removed. Left in place (delete by hand if you want them gone): $PH, ~/.config/gbos, ~/.cache/gbos"
         return 0
     fi
@@ -237,6 +239,15 @@ do_phonehub() {
         sed "s#@PHONEHUB@#$PH#g" "$HERE/phonehub/units/$u.service" > "$udir/$u.service"
     done
     say "installed ${#USER_UNITS[@]} user units to $udir"
+    # Quick Share sending: an app entry (app grid, Open With) and "Send with Quick Share" in Files' right-click menu
+    local share="${XDG_DATA_HOME:-$HOME/.local/share}"
+    [ -n "$STAGE" ] && share="$STAGE/share"
+    install -d "$share/applications" "$share/nautilus-python/extensions"
+    sed "s#@PHONEHUB@#$PH#g" "$HERE/phonehub/desktop/com.gbos.QuickShare.desktop" > "$share/applications/com.gbos.QuickShare.desktop"
+    sed "s#@PHONEHUB@#$PH#g" "$HERE/phonehub/desktop/gb-quickshare-nautilus.py" > "$share/nautilus-python/extensions/gb-quickshare.py"
+    if [ -z "$STAGE" ] && command -v update-desktop-database >/dev/null; then
+        update-desktop-database -q "$share/applications" 2>/dev/null || true
+    fi
 
     local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/gbos/gbos.env"
     [ -n "$STAGE" ] && cfg="$STAGE/gbos.env"

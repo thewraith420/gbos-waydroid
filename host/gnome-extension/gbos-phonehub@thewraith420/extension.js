@@ -838,6 +838,10 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         this._ringItem = new GbosActionButton('Ring phone', 'audio-volume-high-symbolic',
             () => this._ring(this._ringing ? 'off' : 'on'));
 
+        // Quick Share: the sending window (gb-quickshare-send.py), through its app entry so the path is the installed one
+        this._sendItem = new GbosActionButton('Send files', 'document-send-symbolic',
+            closeThen(() => this._openQuickShare()));
+
         // Phone widgets on the GNOME desktop (deskWidgets.js): the picker of the phone's home-screen widgets
         this.onAddWidget = null;
         this._widgetItem = new GbosActionButton('Add widget', 'view-app-grid-symbolic',
@@ -849,7 +853,8 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
         // [setting, button, a GBOS item (hidden where there is no GBOS)]
         this._actionButtons = [['act-open-gbos', this._desktopItem, true], ['act-close-ui', this._closeDesktopItem, true],
             ['act-auto-sleep', this._sleepGbosItem, true], ['act-shutdown', this._shutdownGbosItem, true],
-            ['act-ring', this._ringItem, false], ['act-add-widget', this._widgetItem, false]];
+            ['act-ring', this._ringItem, false], ['act-send-files', this._sendItem, false],
+            ['act-add-widget', this._widgetItem, false]];
         this._actionButtons.forEach(([, b]) => actions.add_child(b));
         actionsItem.add_child(actions);
         this._menuSection.addMenuItem(actionsItem);
@@ -2222,6 +2227,19 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             this.menu.close();
             this._schedulePostOpenRefresh();
         });
+    }
+
+    _openQuickShare() {
+        const app = Gio.DesktopAppInfo.new('com.gbos.QuickShare.desktop');
+        if (!app) {
+            Main.notify('Quick Share', 'The sending window is not installed: run Update features (or install-host.sh phonehub).');
+            return;
+        }
+        try {
+            app.launch([], global.create_app_launch_context(0, -1));
+        } catch (e) {
+            logError(e, 'gbos-phonehub: could not open Quick Share');
+        }
     }
 
     _openFullDesktop() {

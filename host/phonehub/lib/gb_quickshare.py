@@ -198,6 +198,18 @@ def unb64u(s):
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
 
+def device_name():
+    """The name other devices show for this PC: GB_QS_NAME, else the pretty hostname, else the hostname."""
+    import subprocess
+    name = os.environ.get("GB_QS_NAME", "").strip()
+    if not name:
+        try:
+            name = subprocess.run(["hostnamectl", "--pretty"], capture_output=True, text=True, timeout=5).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            name = ""
+    return name or socket.gethostname() or "Linux PC"
+
+
 def new_endpoint_id():
     alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
     return "".join(secrets.choice(alphabet) for _ in range(4))
@@ -221,16 +233,30 @@ def endpoint_info(name, device_type=DEVICE_LAPTOP):
     return bytes([(device_type & 7) << 1]) + secrets.token_bytes(16) + bytes([len(raw)]) + raw
 
 
+def parse_endpoint_info_full(info):
+    """A peer's endpoint info: {"type", "hidden", "name" (None when hidden), "tlv": {record type: bytes}}.
+    Record type 1 is the QR code data (see QrKey)."""
+    out = {"type": 0, "hidden": True, "name": None, "tlv": {}}
+    if not info or len(info) < 17:
+        return out
+    out["type"] = (info[0] >> 1) & 7
+    out["hidden"] = bool((info[0] >> 4) & 1)
+    i = 17
+    if not out["hidden"] and i < len(info):
+        n = info[i]
+        out["name"] = info[i + 1:i + 1 + n].decode("utf-8", "replace") or None
+        i += 1 + n
+    while i + 2 <= len(info):
+        t, n = info[i], info[i + 1]
+        out["tlv"][t] = info[i + 2:i + 2 + n]
+        i += 2 + n
+    return out
+
+
 def parse_endpoint_info(info):
     """(device type, name or None) of a peer's endpoint info."""
-    if not info:
-        return 0, None
-    dtype = (info[0] >> 1) & 7
-    hidden = (info[0] >> 4) & 1
-    if hidden or len(info) < 18:
-        return dtype, None
-    n = info[17]
-    return dtype, info[18:18 + n].decode("utf-8", "replace") or None
+    ep = parse_endpoint_info_full(info)
+    return ep["type"], ep["name"]
 
 
 def pin_code(auth_string):
@@ -313,6 +339,7 @@ class Keys:
         self.send_hmac = hkdf(mine, sm_salt, b"SIG:1")
         self.decrypt = hkdf(theirs, sm_salt, b"ENC:2")
         self.recv_hmac = hkdf(theirs, sm_salt, b"SIG:1")
+        self.auth = auth
         self.pin = pin_code(auth)
 
 
@@ -552,8 +579,12 @@ class PayloadReader:
         """Feed a PAYLOAD_TRANSFER V1Frame; returns a finished BYTES payload, or None."""
         ptf = v1.msg(4)
         if ptf.int(1) == PT_CONTROL:
-            ctl = ptf.msg(4)
-            raise Closed("the sender cancelled (control event %d)" % ctl.int(1))
+            event = ptf.msg(4).int(1)
+            if event in (1, 2):         # PAYLOAD_ERROR, PAYLOAD_CANCELED; 3 is a (deprecated) received-ack
+                raise Closed("the other side cancelled (control event %d)" % event)
+            return None
+        if ptf.int(1) != PT_DATA:       # PAYLOAD_ACK
+            return None
         hdr, chunk = ptf.msg(2), ptf.msg(3)
         pid, ptype, total = hdr.sint(1), hdr.int(2), hdr.sint(3)
         flags, offset, body = chunk.int(1), chunk.sint(2), chunk.bytes(3)
@@ -570,3 +601,202 @@ class PayloadReader:
         if last:
             return bytes(self._bufs.pop(pid))
         return None
+
+
+# ---------------------------------------------------------------------------------------------------- sending
+
+QR_URL = "https://quickshare.google/qrcode#key="
+
+
+class QrKey:
+    """The key behind a Quick Share QR code. An Android phone that scans the code (or opens its link in any other way)
+    starts receiving and advertises a token derived from the key, so this side can tell it apart from every other
+    device; signing the connection with the key lets that phone skip its Accept prompt, because whoever scanned or
+    opened the link already chose this PC."""
+
+    def __init__(self):
+        from cryptography.hazmat.primitives import serialization
+        ec = _crypto()[0]
+        self._priv = ec.generate_private_key(ec.SECP256R1())
+        point = self._priv.public_key().public_bytes(serialization.Encoding.X962,
+                                                     serialization.PublicFormat.CompressedPoint)
+        self.key = b"\x00\x00" + point            # a 2-byte version 0, then the compressed point (02/03 + X)
+        self.url = QR_URL + b64u(self.key)
+        self.token = hkdf(self.key, b"", b"advertisingContext", 16)
+        self._name_key = hkdf(self.key, b"", b"encryptionKey", 16)
+
+    def match(self, info):
+        """None unless a peer's endpoint info comes from the device that opened this key's link; then its name
+        ("" if it hides it)."""
+        ep = parse_endpoint_info_full(info)
+        rec = ep["tlv"].get(1)
+        if rec is None:
+            return None
+        if hmac.compare_digest(rec, self.token):
+            return ep["name"] or ""
+        if len(rec) < 12 + 16:
+            return None
+        try:                            # a hidden phone: its name, encrypted with the key
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+            return AESGCM(self._name_key).decrypt(rec[:12], rec[12:], self.token).decode("utf-8", "replace")
+        except Exception:
+            return None
+
+    def sign(self, auth):
+        """ECDSA-SHA256 of the connection's UKEY2 auth string, as R || S (64 bytes)."""
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+        ec = _crypto()[0]
+        r, s = decode_dss_signature(self._priv.sign(auth, ec.ECDSA(hashes.SHA256())))
+        return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+def file_type(mime):
+    return FILE_TYPES.get((mime or "").split("/", 1)[0], 0)
+
+
+class Sender:
+    """Sends files to a receiver over a connected socket, as the client. Run send() on its own thread; abort() from
+    any other. Callbacks run on the sending thread:
+        on_code(pin)                    the 4-digit code, as soon as the keys are agreed
+        on_waiting()                    the receiver has the list and is asking its user
+        on_progress(sent, total)        bytes of file data sent so far
+    send() returns ACCEPT once everything went out, or the receiver's answer (REJECT, NOT_ENOUGH_SPACE, ...); it
+    raises Closed or ProtoError when the connection fails."""
+
+    def __init__(self, sock, my_name, files, qr=None, on_code=None, on_waiting=None, on_progress=None):
+        self.ch = Channel(sock)
+        self.my_name = my_name
+        self.files = files              # [(path, name, size, mime)]
+        self.qr = qr
+        self.on_code = on_code or (lambda pin: None)
+        self.on_waiting = on_waiting or (lambda: None)
+        self.on_progress = on_progress or (lambda sent, total: None)
+        self.stop = threading.Event()
+        self.peer_gone = threading.Event()
+        self.peer_error = None
+
+    def abort(self):
+        self.stop.set()
+        try:
+            self.ch.send_sharing(SH_CANCEL)
+        except Exception:
+            pass
+        self.ch.close()
+
+    def _keep_alive(self):
+        while not self.stop.wait(10):
+            try:
+                self.ch.send_keep_alive()
+            except Exception:
+                return
+
+    def _negotiate(self):
+        """Up to the receiver's answer."""
+        reader = PayloadReader(self._no_files)
+        ids = []
+        intro_sent = False
+        while True:
+            ftype, v1 = parse_offline(self.ch.recv())
+            if ftype == OFF_DISCONNECTION:
+                raise Closed("the receiver closed the connection")
+            if ftype != OFF_PAYLOAD_TRANSFER:
+                continue                # keep-alives, and bandwidth upgrades (only Wi-Fi LAN was offered)
+            data = reader.feed(v1)
+            if data is None:
+                continue
+            stype, sv1 = parse_sharing(data)
+            if stype == SH_PAIRED_KEY_ENCRYPTION:
+                self.ch.send_sharing(SH_PAIRED_KEY_RESULT, 5, paired_key_result())
+            elif stype == SH_PAIRED_KEY_RESULT and not intro_sent:
+                metas = []
+                for path, name, size, mime in self.files:
+                    pid = self.ch.next_payload_id()
+                    ids.append(pid)
+                    metas.append(pb((1, name), (2, file_type(mime)), (3, pid), (4, size),
+                                    (5, mime or "application/octet-stream"), (6, secrets.randbelow(1 << 62))))
+                self.ch.send_sharing(SH_INTRODUCTION, 2, pb((1, metas)))
+                intro_sent = True
+                self.on_waiting()
+            elif stype == SH_RESPONSE and intro_sent:
+                return sv1.msg(3).int(1), ids
+            elif stype == SH_CANCEL:
+                raise Closed("the receiver cancelled")
+
+    @staticmethod
+    def _no_files(*_a):
+        raise ProtoError("the receiver sent a file")
+
+    def _watch(self):
+        """After the answer: read what the receiver sends while the files go out (keep-alives, a cancel, the end)."""
+        import select
+        reader = PayloadReader(self._no_files)
+        try:
+            while not self.stop.is_set():
+                if not select.select([self.ch.sock], [], [], 1)[0]:
+                    continue
+                ftype, v1 = parse_offline(self.ch.recv())
+                if ftype == OFF_DISCONNECTION:
+                    self.peer_gone.set()
+                    return
+                if ftype == OFF_PAYLOAD_TRANSFER:
+                    data = reader.feed(v1)
+                    if data is not None and parse_sharing(data)[0] == SH_CANCEL:
+                        raise Closed("the receiver cancelled")
+        except Exception as e:          # noqa: BLE001 - handed to the sending thread
+            if not self.stop.is_set():
+                self.peer_error = e
+            self.peer_gone.set()
+
+    def send(self):
+        try:
+            pin = client_handshake(self.ch, new_endpoint_id(), endpoint_info(self.my_name))
+            self.on_code(pin)
+            threading.Thread(target=self._keep_alive, daemon=True).start()
+            pke = pb((1, os.urandom(72)), (2, os.urandom(6)),
+                     (4, self.qr.sign(self.ch.keys.auth) if self.qr else None))
+            self.ch.send_sharing(SH_PAIRED_KEY_ENCRYPTION, 4, pke)
+            status, ids = self._negotiate()
+            if status != ACCEPT:
+                self._finish(wait=0)
+                return status
+            threading.Thread(target=self._watch, daemon=True).start()
+            total = sum(f[2] for f in self.files)
+            sent = 0
+            self.on_progress(0, total)
+            for (path, name, size, _mime), pid in zip(self.files, ids):
+                with open(path, "rb") as fh:
+                    offset = 0
+                    while offset < size:
+                        if self.peer_gone.is_set() or self.stop.is_set():
+                            raise self.peer_error or Closed("the receiver stopped the transfer")
+                        body = fh.read(min(CHUNK, size - offset))
+                        if not body:
+                            raise ProtoError("a file got shorter while it was being sent")
+                        self.ch.send_file_chunk(pid, size, offset, body, False, name)
+                        offset += len(body)
+                        sent += len(body)
+                        self.on_progress(sent, total)
+                self.ch.send_file_chunk(pid, size, size, b"", True, name)
+            self._finish(wait=15)
+            return ACCEPT
+        finally:
+            self.stop.set()
+
+    def _finish(self, wait):
+        """End politely: give the receiver a moment to close first, then say goodbye, and let our last frames reach
+        it before the socket goes (closing with unread data would reset the connection)."""
+        if wait:
+            self.peer_gone.wait(wait)
+        self.stop.set()
+        try:
+            self.ch.send_disconnection()
+            self.ch.sock.shutdown(socket.SHUT_WR)
+            self.ch.sock.settimeout(3)
+            while self.ch.sock.recv(65536):
+                pass
+        except OSError:
+            pass
+        except Closed:
+            pass
+        self.ch.close()

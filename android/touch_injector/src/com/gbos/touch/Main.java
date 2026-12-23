@@ -405,7 +405,7 @@ public class Main {
                 ShellCast.updateHost(s.getInetAddress().getHostAddress(), false);
                 String v = p[1];
                 try {
-                    if (v.equals("ping")) { out.write("pong v63 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol applocal multipc appspull multipcnotifs offstagenotif offstagetakeover offstagephonetakeover netmove peerfind offstagemovetask desktopwindows widgetbind desktop300 desktopnav rightclick latency frameend desktopbare btdevices btnearby btcaseclosed dwidgetmove offstagepage\n".getBytes()); out.flush(); }
+                    if (v.equals("ping")) { out.write("pong v64 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol applocal multipc appspull multipcnotifs offstagenotif offstagetakeover offstagephonetakeover netmove peerfind offstagemovetask desktopwindows widgetbind desktop300 desktopnav rightclick latency frameend desktopbare btdevices btnearby btcaseclosed dwidgetmove offstagepage quickshare\n".getBytes()); out.flush(); }
                     else if (v.equals("target") && p.length >= 3) {
                         if ("mirror".equals(p[2])) {
                             CONN_TARGET.set(1);
@@ -440,6 +440,7 @@ public class Main {
                     else if (v.equals("clock")) { out.write(("clock " + System.nanoTime() / 1000 + "\n").getBytes()); out.flush(); }
                     else if (v.equals("dnd")) { out.write((PhoneExtras.dnd(p.length >= 3 ? p[2] : "status") + "\n").getBytes()); out.flush(); }
                     else if (v.equals("unlock")) { out.write("unlock failed use-tls\n".getBytes()); out.flush(); }   // the PIN goes only over PhoneFiles' TLS port
+                    else if (v.equals("qsopen") && p.length >= 3) { out.write((PhoneExtras.quickShareOpen(p[2]) + "\n").getBytes()); out.flush(); }
                     else if (v.equals("ring")) { out.write((PhoneExtras.ring(p.length >= 3 ? p[2] : "on") + "\n").getBytes()); out.flush(); }
                     else if (v.equals("fg")) { out.write(("fg " + queryForegroundPackage() + "\n").getBytes()); out.flush(); }
                     else if (v.equals("cast")) {

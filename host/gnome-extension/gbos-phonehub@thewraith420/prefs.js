@@ -94,7 +94,8 @@ export default class GbosPhoneHubPreferences extends ExtensionPreferences {
             title: 'Quick Share',
             description: 'Android phones and Windows PCs on the same network can send files to this PC with Quick ' +
                 'Share. Each transfer asks you first, with a code to compare; files go to Downloads. With the GBOS ' +
-                'firewall, this PC is visible only on networks you trust.',
+                'firewall, this PC is visible only on networks you trust. To send, use Send files in the menu, ' +
+                'or Send with Quick Share in Files.',
         });
         const row = new Adw.SwitchRow({
             title: 'Receive with Quick Share',

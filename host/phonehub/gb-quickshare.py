@@ -60,13 +60,7 @@ def _cached(seconds):
 
 @_cached(30)
 def device_name():
-    name = os.environ.get("GB_QS_NAME", "").strip()
-    if not name:
-        try:
-            name = subprocess.run(["hostnamectl", "--pretty"], capture_output=True, text=True, timeout=5).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            name = ""
-    return name or socket.gethostname() or "Linux PC"
+    return qs.device_name()
 
 
 def downloads_dir():

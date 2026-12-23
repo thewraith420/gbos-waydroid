@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Quick Share
+GenericName=Send Files
+Comment=Send files to a phone or PC nearby with Quick Share
+Exec=/usr/bin/python3 @PHONEHUB@/gb-quickshare-send.py %F
+Icon=document-send-symbolic
+Terminal=false
+Categories=Network;FileTransfer;GTK;
+Keywords=share;send;nearby;android;phone;transfer;
+MimeType=application/octet-stream;
+StartupNotify=true
