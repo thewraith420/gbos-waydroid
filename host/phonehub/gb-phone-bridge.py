@@ -10,8 +10,10 @@ The GBOS Cast app (NotifListener + PhoneBridge.java) dials this on TCP 8093 and 
   {"t":"notif","key":K,"pkg":P,"app":L,"title":T,"text":B,"reply":bool,"silent":bool,"ongoing":bool,
    "call":{"type":"incoming|ongoing|screening|other","caller":S,"answer":bool,"decline":bool,"hangup":bool}}
   {"t":"removed","key":K}                           {"t":"hb"}
-  {"t":"hb"}                                        {"t":"dwctl","op":"providers|list|add|remove|tap|scroll|resize",...}
+  {"t":"hb"}                                        {"t":"dwctl","op":"providers|list|add|remove|tap|scroll|resize|previews",...}
   {"t":"dwidget","id":N,"w":px,"h":px,"png":base64} (phone widgets for the desktop; see DeskWidgets.java)
+  {"t":"dwpreview","provider":P,"v":V,"png":base64}  (a widget's preview for the "Add widget" picker; no "png": none.
+                                                      kept as desk-widgets/previews/<sha1(P)[:16]>@V.png, or .none)
   {"t":"dwproviders|dwlist|dwadded|dwremoved|dwerror",...}  (kept in desk-widgets/state.json, with "link": up or not)
   {"t":"dwopen","pkg":P,"key":"dw|P|token"}        (a tapped widget opens its app in a phone window; "dws|P|token":
   {"t":"dwsetup","pkg":P,"ok":bool}                  a widget being added shows its settings there, then dwsetup)
@@ -66,6 +68,7 @@ NOTIF_SYNC_OFF = os.path.expanduser("~/.config/gbos/notif-sync-off")
 ACTIVE_IDS_FILE = gbos_env.run_path("gb-phone-bridge-notifs.json")
 ICON_DIR = os.path.join(gbos_env.STATE, "phone-icons")
 DESK_DIR = os.path.join(gbos_env.STATE, "desk-widgets")      # phone widgets for the desktop: <id>.png + state.json
+PREVIEW_DIR = os.path.join(DESK_DIR, "previews")               # the "Add widget" picker's previews (_save_preview)
 CONTROL_SOCK = gbos_env.run_path("gb-phone-bridge.sock")     # local senders of "dwctl" (the GNOME extension)
 PHONE_SILENT_S = 10          # no heartbeat for this long = phone gone (its notifications stay until it says otherwise)
 
@@ -604,6 +607,8 @@ class Bridge:
                     GLib.idle_add(self._main, self.media.update, m)
                 elif t == "dwidget":
                     self._save_widget(m)
+                elif t == "dwpreview":
+                    self._save_preview(m)
                 elif t in ("dwproviders", "dwlist", "dwadded", "dwremoved", "dwerror"):
                     self._widget_event(m)
                 elif t == "dwopen":
@@ -668,6 +673,38 @@ class Bridge:
         with open(tmp, "wb") as f:
             f.write(data)
         os.replace(tmp, os.path.join(DESK_DIR, f"{wid}.png"))
+
+    @staticmethod
+    def _save_preview(m):
+        """A widget's preview for the extension's "Add widget" picker: previews/<key>@<v>.png, or <key>@<v>.none when
+        the widget has none (so the picker stops asking). key = the first 16 hex digits of sha1("package/class"), a
+        safe file name however the provider is named; v changes when the widget's app or the phone's look changes, and
+        the files of older versions are removed."""
+        provider, v = m.get("provider"), m.get("v")
+        if not (isinstance(provider, str) and re.fullmatch(r"[\w.$]+/[\w.$]+", provider) and len(provider) <= 400
+                and isinstance(v, str) and re.fullmatch(r"[0-9a-z.]{1,40}", v)):
+            return
+        data = b""
+        if m.get("png"):
+            try:
+                data = base64.b64decode(m["png"], validate=True)
+            except (TypeError, ValueError):
+                return
+            if not data.startswith(b"\x89PNG"):
+                return
+        key = hashlib.sha1(provider.encode()).hexdigest()[:16]
+        name = f"{key}@{v}." + ("png" if data else "none")
+        os.makedirs(PREVIEW_DIR, exist_ok=True)
+        tmp = os.path.join(PREVIEW_DIR, name + ".tmp")
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, os.path.join(PREVIEW_DIR, name))
+        for old in os.listdir(PREVIEW_DIR):
+            if old.startswith(key + "@") and old != name and not old.endswith(".tmp"):
+                try:
+                    os.unlink(os.path.join(PREVIEW_DIR, old))
+                except OSError:
+                    pass
 
     def _widget_event(self, m):
         """Keep the phone's answers (providers, list, added, removed, errors) in state.json for the desktop side."""

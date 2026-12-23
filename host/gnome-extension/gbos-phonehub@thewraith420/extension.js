@@ -167,22 +167,24 @@ function _isFullBleed(path) {
     return full;
 }
 
-/* A phone app's icon: round like on the phone when the phone sent a full square, otherwise as sent. */
-function _appIcon(path) {
+/* A phone app's icon, `size` px: round like on the phone when the phone sent a full square, otherwise as sent. */
+function _appIcon(path, size = APP_ICON_SIZE) {
     if (!GLib.file_test(path, GLib.FileTest.EXISTS)) {
-        return new St.Icon({icon_size: APP_ICON_SIZE, x_align: Clutter.ActorAlign.CENTER,
+        return new St.Icon({icon_size: size, x_align: Clutter.ActorAlign.CENTER,
             icon_name: 'application-x-executable-symbolic'});
     }
     if (_isFullBleed(path)) {
         // St draws a background image clipped to the border radius (as GNOME does for round user avatars).
         const uri = Gio.File.new_for_path(path).get_uri();
+        const sized = size === APP_ICON_SIZE ? ''
+            : ` width: ${size}px; height: ${size}px; border-radius: ${size / 2}px;`;
         return new St.Widget({
             style_class: 'gbos-app-icon-round',
-            style: `background-image: url("${uri}");`,
+            style: `background-image: url("${uri}");${sized}`,
             x_align: Clutter.ActorAlign.CENTER,
         });
     }
-    return new St.Icon({icon_size: APP_ICON_SIZE, x_align: Clutter.ActorAlign.CENTER,
+    return new St.Icon({icon_size: size, x_align: Clutter.ActorAlign.CENTER,
         gicon: Gio.FileIcon.new(Gio.File.new_for_path(path))});
 }
 
@@ -2308,7 +2310,7 @@ export default class GbosPhoneHubExtension extends Extension {
                 stateDir: state,
                 runDir: GLib.getenv('GB_RUN') || GLib.build_filenamev([GLib.get_user_runtime_dir(), 'gbos']),
                 appLabel: pkg => this._indicator?._apps?.find(a => a.pkg === pkg)?.label ?? null,
-                appIcon: pkg => _appIcon(GLib.build_filenamev([_resolveAppsDir(), 'icons', `${pkg}.png`])),
+                appIcon: (pkg, size) => _appIcon(GLib.build_filenamev([_resolveAppsDir(), 'icons', `${pkg}.png`]), size),
             });
             this._indicator.onAddWidget = () => this._deskWidgets?.openPicker();
         } catch (e) {
