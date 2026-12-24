@@ -527,8 +527,8 @@ class LatencyStats:
         self.offset_us = None          # phone clock minus ours
         self.ping_us = None
         self.tail = b""
-        self.arrived = collections.deque()      # (arrive, capture, send, bytes, key)
-        self.decoding = collections.deque()     # (arrive, capture, send, bytes, key, into decoder)
+        self.notes = {}                         # seq -> (arrive, capture, send, bytes, key)
+        self.decoding = collections.deque()     # (seq or None, into decoder)
         self.conv_in = {}
         self._new_window()
         self.closed = False
@@ -549,7 +549,7 @@ class LatencyStats:
     def new_stream(self):
         with self.lock:
             self.tail = b""
-            self.arrived.clear()
+            self.notes.clear()
             self.decoding.clear()
 
     def feed(self, data):
@@ -566,23 +566,31 @@ class LatencyStats:
                 keep = buf[i:i + 256]          # the note continues in the next read
                 break
             try:
-                _seq, cap, snd, nbytes, key = (int(x) for x in buf[i + len(NOTE_ID):j].split())
+                seq, cap, snd, nbytes, key = (int(x) for x in buf[i + len(NOTE_ID):j].split())
                 with self.lock:
-                    self.arrived.append((now, cap, snd, nbytes, key))
-                    while len(self.arrived) > 30:
-                        self.arrived.popleft()
+                    self.notes[seq] = (now, cap, snd, nbytes, key)
+                    while len(self.notes) > 30:
+                        del self.notes[next(iter(self.notes))]
             except ValueError:
                 pass
             pos = j + 1
         self.tail = keep if keep is not None else buf[max(pos, len(buf) - len(NOTE_ID) + 1):]
 
-    def on_decoder_in(self, *_a):
+    def on_decoder_in(self, _pad, info):
+        """The parser puts each note at the head of the next frame, so a frame's own note is the one after the note it
+        carries. Matching by arrival order instead slipped by a frame for good once a note was split over two reads, and
+        then showed a whole frame time as "parser" (FOUND 2026-12-23)."""
         now = _mono_us()
+        head = info.get_buffer().extract_dup(0, 256)
+        i = head.find(NOTE_ID)
+        try:
+            seq = int(head[i + len(NOTE_ID):].split(None, 1)[0]) + 1 if i >= 0 else None
+        except (ValueError, IndexError):
+            seq = None
         with self.lock:
-            if self.arrived:
-                self.decoding.append(self.arrived.popleft() + (now,))
-                while len(self.decoding) > 30:
-                    self.decoding.popleft()
+            self.decoding.append((seq, now))
+            while len(self.decoding) > 30:
+                self.decoding.popleft()
         return Gst.PadProbeReturn.OK
 
     def on_decoder_out(self, *_a):
@@ -590,10 +598,14 @@ class LatencyStats:
         with self.lock:
             if not self.decoding:
                 return Gst.PadProbeReturn.OK
-            arrive, cap, snd, nbytes, key, dec_in = self.decoding.popleft()
+            seq, dec_in = self.decoding.popleft()
+            note = self.notes.pop(seq, None)
+            if note is None:                    # a stream's first frame, or its note is not here yet
+                return Gst.PadProbeReturn.OK
+            arrive, cap, snd, nbytes, key = note
             w = self.win
             w["encode"].append(snd - cap)
-            w["parser"].append(dec_in - arrive)
+            w["parser"].append(max(0, dec_in - arrive))
             w["decode"].append(now - dec_in)
             if self.offset_us is not None:
                 w["wifi"].append(arrive + self.offset_us - snd)

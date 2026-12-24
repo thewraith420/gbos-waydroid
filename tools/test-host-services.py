@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Host-side tests of the Phone Hub services' failure handling, with stand-ins for adb, Waydroid and lxc.
+Needs no root, no GBOS and no phone. Exit status 0 = all cases pass."""
+import importlib.util
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.dont_write_bytecode = True
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PH = os.path.join(ROOT, "host", "phonehub")
+TMP = tempfile.TemporaryDirectory(prefix="gbos-test-")
+for var in ("XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "GB_RUN", "GB_STATE"):
+    os.environ[var] = os.path.join(TMP.name, var)
+    os.makedirs(os.environ[var], mode=0o700)
+sys.path[:0] = [os.path.join(PH, "lib"), PH]
+failed = 0
+
+
+def check(name, ok, got=""):
+    global failed
+    failed += not ok
+    print("%s  %s%s" % ("ok  " if ok else "FAIL", name, "" if ok else "   got %r" % (got,)))
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def script(name, text):
+    path = os.path.join(TMP.name, name)
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, 0o755)
+    return path
+
+
+# ---- audio relay: a failed adb is "can't tell", not "no window"
+audio = load("audio_relay", os.path.join(PH, "injector", "audio_relay.py"))
+env = audio.gbos_env
+env.container_running, env.container_frozen = lambda: True, lambda: False
+for out, want in (("0\n", 0), ("2\n", 2), ("", None), ("error: closed\n", None)):
+    audio.adb = lambda *a, out=out, **k: out
+    got = audio.count_windows()
+    check("windows when adb says %r -> %s" % (out, want), got == want, got)
+env.container_frozen = lambda: True
+audio.adb = lambda *a, **k: 1 / 0
+check("asleep: 0 windows, adb not asked", audio.count_windows() == 0)
+
+# ---- audio relay: a phone waiting for a window hears about it at once
+a, b = socket.socketpair()
+res = []
+t = threading.Thread(target=lambda: res.append((audio.wait_for_window(a), time.monotonic())), daemon=True)
+t.start()
+time.sleep(0.3)
+t0 = time.monotonic()
+audio.set_windows(1, "test")
+t.join(3)
+check("a waiting phone link is answered within 100 ms", bool(res) and res[0][0] == "OK" and res[0][1] - t0 < 0.1, res)
+check("and got its sign of life meanwhile", b.recv(8) == b".")
+audio.set_windows(0, "test")
+
+os.makedirs(audio.OFFSTAGE_DIR, exist_ok=True)
+threading.Thread(target=audio.watch_offstage, daemon=True).start()
+time.sleep(0.4)
+viewer = subprocess.Popen(["sleep", "60"])
+with open(os.path.join(audio.OFFSTAGE_DIR, "x.pid"), "w") as f:
+    f.flush()
+    time.sleep(0.6)                         # the file is there before its content is
+    f.write(str(viewer.pid))
+time.sleep(0.6)
+check("a phone window is noticed", audio.desired_mode() == "OA", audio.desired_mode())
+time.sleep(5)
+check("and stays noticed", audio.desired_mode() == "OA", audio.desired_mode())
+viewer.kill()
+viewer.wait()
+time.sleep(0.6)
+check("a phone window that died is noticed", audio.desired_mode() is None, audio.desired_mode())
+
+# ---- link daemon: what GBOS may ask for
+daemon = load("link_daemon", os.path.join(PH, "gb-link-daemon.py"))
+daemon.get_status = lambda: {"cds": "test"}
+called = []
+daemon._set_sleep_mode = lambda on: called.append(on)
+daemon._waydroid_running = lambda **k: False
+
+
+def ask(line, verbs):
+    c, s = socket.socketpair()
+    c.sendall(line.encode())
+    daemon.handle_client(s, ("test", 0), verbs)
+    return json.loads(c.recv(4096))
+
+
+check("GBOS side: STATUS", ask("STATUS\n", daemon.BRIDGE_VERBS) == {"cds": "test"})
+for line in ("UNLOCK 0000\n", "SHUTDOWN_GBOS\n", "SLEEP_GBOS\n", "STANDALONE OPEN_APP a.b\n", "RECONNECTX\n", "\n"):
+    got = ask(line, daemon.BRIDGE_VERBS)
+    check("GBOS side: %r refused" % line.strip(), got == {"error": "not_allowed"}, got)
+got = ask("SLEEP_GBOS\n", None)
+check("this PC: SLEEP_GBOS still works", got.get("status") == "enabled" and called == [True], got)
+
+# ---- link daemon: a slow freeze is not a failed one
+real_run = subprocess.run
+
+
+def slow(*a, **k):
+    raise subprocess.TimeoutExpired("gdbus", 10)
+
+
+polls = []
+daemon.subprocess.run = slow
+daemon.gbos_env.container_frozen = lambda: (polls.append(1), len(polls) >= 3)[1]
+check("a freeze that finishes late counts", daemon._freeze_container() is True)
+daemon.subprocess.run = real_run
+
+# ---- the Wi-Fi radio service keeps running when adding the radios fails
+stub = script("wifi.sh", open(os.path.join(ROOT, "host/system/wifi-hwsim.sh")).read().split('case "${1:-status}" in')[0] + '''
+tries=0
+id() { echo 0; }
+cpid() { echo $$; }
+publish_ssid() { :; }
+cphys() { [ -e "$TRIES.ok" ] && printf 'phy1\\nphy2\\n'; }
+up() { echo x >> "$TRIES"; [ "$(wc -l < "$TRIES")" -ge 3 ] && { touch "$TRIES.ok"; echo done; return 0; }; echo "radios missing"; exit 1; }
+sleep() { [ "$n" -lt 8 ] || exit 7; }
+watch
+''')
+r = real_run(["bash", stub], capture_output=True, text=True, timeout=20, env=dict(os.environ, TRIES=TMP.name + "/tries"))
+lines = r.stdout.splitlines()
+check("radio service: survives failures, tries again, then stops trying",
+      r.returncode == 7 and len(open(TMP.name + "/tries").readlines()) == 3, (r.returncode, r.stdout, r.stderr))
+check("radio service: says why once, then that it worked",
+      len(lines) == 2 and lines[0].endswith("radios missing") and lines[1].endswith("added"), lines)
+
+# ---- autostop: acts once the container it has seen is gone, and only then
+bindir = os.path.join(TMP.name, "bin")
+os.makedirs(bindir)
+script("bin/waydroid", '#!/bin/sh\n[ "$1" = status ] && echo "Session:	RUNNING"\n[ "$1" = session ] && echo stop >> "$STOPS"\nexit 0\n')
+script("bin/pgrep", '#!/bin/sh\necho look >> "$LOOKS"\nkill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null && cat "$PIDF"\n')
+fake = os.path.join(TMP.name, "lxc-start")
+os.symlink("/bin/sleep", fake)
+box = subprocess.Popen([fake, "60"])
+E = dict(os.environ, PATH=bindir + ":" + os.environ["PATH"], STOPS=TMP.name + "/stops", LOOKS=TMP.name + "/looks",
+         PIDF=TMP.name + "/pid")
+open(E["PIDF"], "w").write("%d\n" % box.pid)
+auto = subprocess.Popen(["bash", os.path.join(PH, "gb-autostop.sh")], env=E, stdout=subprocess.DEVNULL)
+time.sleep(5)
+looks = len(open(E["LOOKS"]).readlines())
+check("autostop: looks the container up once while it runs", looks == 1, looks)
+check("autostop: leaves a running container alone", not os.path.exists(E["STOPS"]))
+box.kill()
+box.wait()
+time.sleep(7)
+check("autostop: stops the session after the container is gone", os.path.exists(E["STOPS"]))
+auto.kill()
+auto.wait()
+
+print("%s" % ("all passed" if not failed else "%d FAILED" % failed))
+sys.exit(1 if failed else 0)

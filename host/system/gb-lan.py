@@ -260,7 +260,11 @@ WAYDROID_CGROUP = "/sys/fs/cgroup/lxc.payload.waydroid"
 
 
 def _container_frozen():
+    """True while the container exists (its cgroup has processes) and is frozen."""
     try:
+        with open(WAYDROID_CGROUP + "/cgroup.events") as f:
+            if "populated 1" not in f.read():
+                return False
         with open(WAYDROID_CGROUP + "/cgroup.freeze") as f:
             return f.read().strip() == "1"
     except OSError:
@@ -306,14 +310,14 @@ def run(conf):
     reclaimed = False
     while True:
         try:
-            up, pid = uplink(conf), container_pid()
-            if pid and _container_frozen():
+            if _container_frozen():                  # checked first: asking for the uplink and pid costs three processes
                 if not reclaimed:
                     _reclaim_frozen()
                     reclaimed = True
                 time.sleep(2)
                 continue
             reclaimed = False
+            up, pid = uplink(conf), container_pid()
             # The whole uplink is compared, not just the card: the laptop put to sleep at home and woken at work on the
             # same Wi-Fi card can be on the new network before this loop ever sees it go away. eth1 then kept its home
             # address on the work network and GBOS could not reach the phone (MEASURED 2026-12-19).

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """gb-link-daemon.py — local control daemon for GBOS Waydroid widget and shortcuts.
 Listens strictly on the Waydroid bridge address (default 192.168.240.1) port 8092.
-NOTE: unauthenticated by design; any app in the container can ask it to reconnect or open a cast window.
+NOTE: unauthenticated by design; any app in the container can ask it to reconnect or open a cast window. The container
+gets only the verbs the widget uses (BRIDGE_VERBS); everything else is for this PC (127.0.0.1).
 Allows the Waydroid home screen widget to trigger gb-reconnect.sh and query status.
 """
 import os as _os, sys as _sys
@@ -25,6 +26,9 @@ from pathlib import Path
 
 HOST = gbos_env.BRIDGE_IP
 PORT = 8092
+# What the Phone Hub widget in GBOS sends. Every verb was accepted from there until 2026-12-23, so any Android app could
+# try PINs on the phone (UNLOCK), ring it, or shut GBOS down.
+BRIDGE_VERBS = frozenset(("STATUS", "RECONNECT", "LAUNCH_APPCAST", "OPEN_PHONE_HOME"))
 CONTINUITY_PORT = int(os.environ.get("GB_CONTINUITY_PORT", "8095"))
 RECONNECT_SCRIPT = Path(__file__).resolve().parent / "gb-reconnect.sh"
 _continuity = None
@@ -301,6 +305,13 @@ def _freeze_container():
             capture_output=True, text=True, timeout=10,
         )
         return r.returncode == 0
+    except subprocess.TimeoutExpired:
+        # Slow is not failed: the container service carries on (2026-12-22: reported as failed, and GBOS froze after all).
+        for _ in range(40):
+            if gbos_env.container_frozen():
+                return True
+            time.sleep(0.5)
+        return False
     except (subprocess.SubprocessError, OSError):
         return False
 
@@ -647,7 +658,8 @@ def _open_app_in_cast(pkg, force_standalone=False):
     )
 
 
-def handle_client(conn, addr):
+def handle_client(conn, addr, verbs=None):
+    """One request. verbs: the only ones accepted (None: all)."""
     try:
         conn.settimeout(15)
         raw = conn.recv(1024).decode("utf-8", "replace").strip()
@@ -659,7 +671,9 @@ def handle_client(conn, addr):
         verb = parts[0].upper() if parts else ""
         arg = parts[1].strip() if len(parts) > 1 else ""
 
-        if verb == "STATUS":
+        if verbs is not None and verb not in verbs:
+            conn.sendall(b'{"error":"not_allowed"}\n')
+        elif verb == "STATUS":
             st = get_status()
             conn.sendall((json.dumps(st) + "\n").encode())
         elif verb.startswith("RECONNECT") or verb.startswith("FIX"):
@@ -985,7 +999,9 @@ def _serve_bridge():
             if addr[0].rsplit(".", 1)[0] != bridge_prefix:
                 conn.close()
                 continue
-            threading.Thread(target=handle_client, args=(conn, addr), daemon=True).start()
+            # from the bridge address itself = this PC (a container app cannot complete a connection from it)
+            verbs = None if addr[0] == HOST else BRIDGE_VERBS
+            threading.Thread(target=handle_client, args=(conn, addr, verbs), daemon=True).start()
         except Exception:
             time.sleep(0.5)
 

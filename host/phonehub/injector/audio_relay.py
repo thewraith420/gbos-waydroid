@@ -40,6 +40,9 @@ OFFSTAGE_DIR = gbos_env.run_path("offstage")
 
 lock = threading.Lock()
 current = {"conn": None, "proc": None, "mode": None}
+changed = threading.Condition()  # notified when a cast or phone window opens or closes
+offstage = {"open": False}      # kept by watch_offstage
+ASK_FAILURES = 5                # recounts in a row that GBOS did not answer before its windows count as closed
 windows = {"n": 0}              # live AppCastActivity instances (a re-skin briefly has two)
 
 
@@ -67,7 +70,7 @@ def desired_mode():
     """Return 'OK' for Waydroid App Cast, 'OA' for standalone Offstage audio, or None if idle."""
     if windows["n"] > 0:
         return "OK"
-    if offstage_open():
+    if offstage["open"]:
         return "OA"
     return None
 
@@ -91,6 +94,8 @@ def set_windows(n, why):
     was = windows["n"]
     windows["n"] = max(0, n)
     publish_windows()
+    with changed:
+        changed.notify_all()
     if (was > 0) != (windows["n"] > 0):
         log(f"cast window {'OPEN' if windows['n'] else 'CLOSED'} ({why})")
         with lock:
@@ -99,19 +104,15 @@ def set_windows(n, why):
             drop_current("cast window mode changed")
 
 
-def initial_windows():
-    try:
-        out = adb("shell", "dumpsys activity activities")
-        return sum(1 for ln in out.splitlines() if "ActivityRecord" in ln and "AppCastActivity" in ln and "{" in ln)
-    except Exception:
-        return 0
-
-
 def count_windows():
-    """AppCastActivity count straight from the container (None if it can't be asked)."""
+    """AppCastActivity count straight from the container; 0 while GBOS is off or asleep, None if it can't be asked.
+    grep -c always prints a number, so no output means adb failed. That used to read as 0: one adb hiccup closed the
+    audio link, and Continue On then closed the app on the phone."""
+    if not gbos_env.container_running() or gbos_env.container_frozen():
+        return 0
     try:
-        out = adb("shell", "dumpsys activity activities | grep -c 'ActivityRecord{.*AppCastActivity'", timeout=8)
-        return int(out.strip() or "0")
+        out = adb("shell", "dumpsys activity activities | grep -c 'ActivityRecord{.*AppCastActivity'", timeout=8).strip()
+        return int(out) if out else None
     except Exception:
         return None
 
@@ -120,11 +121,15 @@ def reconcile_windows():
     """Recount the windows every few seconds and correct the event-driven count when it drifts. MEASURED 2026-11-28:
     after a run of App Cast session restarts the logcat event stream went silent without ending; the count stayed
     at 'open' for half an hour, the phone kept its panel dark after the cast window closed, and its audio link up."""
+    failures = 0
     while True:
         # Every 4 s while a window is believed open (a missed close keeps the phone's panel dark), every 20 s otherwise
         # (a missed open only delays audio): each recount is an adb + dumpsys round trip.
         time.sleep(4 if windows["n"] > 0 else 20)
         n = count_windows()
+        failures = failures + 1 if n is None else 0
+        if failures >= ASK_FAILURES:            # still not answering: do not hold the phone's panel dark for it
+            n = 0
         if n is not None and (n > 0) != (windows["n"] > 0):
             set_windows(n, "recount")
 
@@ -134,7 +139,9 @@ def watch_windows():
     ev = re.compile(r"(wm_create_activity|wm_destroy_activity|am_proc_died)\b.*")
     while True:
         try:
-            set_windows(initial_windows(), "initial state")
+            n = count_windows()
+            if n is not None:
+                set_windows(n, "initial state")
             p = subprocess.Popen(
                 ["adb", "-s", gbos_env.container(), "logcat", "-b", "events", "-T", "1", "-v", "brief",
                  "wm_create_activity:I", "wm_destroy_activity:I", "am_proc_died:I", "*:S"],
@@ -179,16 +186,30 @@ def read_header(conn):
 
 
 def watch_offstage():
-    """Poll standalone Offstage viewer PID so audio attaches/drops cleanly without Waydroid AppCastActivity."""
+    """Poll standalone Offstage viewer PID so audio attaches/drops cleanly without Waydroid AppCastActivity. While none is
+    open, the pid files are only read after one came or went (and for 5 s after: it is created first, written next)."""
     was = False
+    stamp, read_until = None, 0.0
     while True:
-        is_open = offstage_open()
+        now_stamp = (mtime_ns(OFFSTAGE_DIR), mtime_ns(OFFSTAGE_PID_FILE))
+        if now_stamp != stamp:
+            stamp, read_until = now_stamp, time.monotonic() + 5
+        is_open = offstage_open() if was or time.monotonic() < read_until else False
         if is_open != was:
-            was = is_open
+            was = offstage["open"] = is_open
+            with changed:
+                changed.notify_all()
             log(f"offstage viewer {'OPEN' if is_open else 'CLOSED'}")
             if not is_open and windows["n"] <= 0:
                 drop_current("offstage viewer closed")
-        time.sleep(0.5)
+        time.sleep(0.25)
+
+
+def mtime_ns(path):
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
 
 
 def wait_for_window(conn):
@@ -207,7 +228,9 @@ def wait_for_window(conn):
                 conn.sendall(b".")
             except OSError:
                 return None
-        time.sleep(0.25)
+        with changed:
+            if desired_mode() is None:
+                changed.wait(max(0.01, last + 2 - time.time()))
 
 
 def heartbeat(conn):
@@ -319,6 +342,7 @@ def main():
     threading.Thread(target=watch_windows, daemon=True).start()
     threading.Thread(target=reconcile_windows, daemon=True).start()
     threading.Thread(target=watch_offstage, daemon=True).start()
+    publish_windows()               # the count from before a restart may be stale; the recount follows
     log(f"listening on :{PORT} (pw-cat latency {LATENCY_MS} ms, delay {DELAY_MS} ms)")
     while True:
         conn, addr = srv.accept()

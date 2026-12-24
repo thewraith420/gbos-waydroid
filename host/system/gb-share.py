@@ -298,7 +298,8 @@ def run():
     cur = None                                       # (container pid, inode of the folder, user)
     said = None
     while True:
-        pid = container_pid()
+        # our mount being there proves the container is still the same one, without running lxc-info
+        pid = cur[0] if cur and mounted(cur[0], TARGET) else container_pid()
         try:
             if cur and (pid != cur[0] or not mounted(pid, TARGET) or not same_folder(cur[2], cur[1])):
                 cur = None                           # GBOS restarted, or the folder was deleted or replaced

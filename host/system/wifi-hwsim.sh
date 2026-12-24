@@ -100,9 +100,10 @@ watch() {
     [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
     # Only a running container needs either job. The SSID is published at once for a new container, then every 30 s;
     # the radios are checked until a container has them, then once a minute (they only leave with its namespace).
-    local P ok_pid="" seen_pid="" n=0
+    local P="" ok_pid="" seen_pid="" n=0 err said=""
     while true; do
-        P=$(cpid)
+        # lxc-info once a minute, or as soon as the init process we know is gone
+        if [ -z "$P" ] || [ $((n % 12)) -eq 0 ] || [ ! -e "/proc/$P/ns/net" ]; then P=$(cpid); fi
         if [ -n "$P" ]; then
             if [ "$P" != "$seen_pid" ] || [ $((n % 6)) -eq 0 ]; then
                 publish_ssid
@@ -111,8 +112,16 @@ watch() {
             if { [ "$P" != "$ok_pid" ] || [ $((n % 12)) -eq 0 ]; } && [ -e /proc/$P/ns/net ]; then
                 if [ "$(cphys "$P" | wc -l)" -lt $RADIOS ]; then
                     ok_pid=""
-                    echo "container (pid $P) has fewer than $RADIOS Wi-Fi radios: adding"
-                    up </dev/null >/dev/null 2>&1 || echo "up failed (will retry)"
+                    # In a subshell: `up` ends with `exit` on trouble. Run directly it ended this whole service, and the
+                    # unit's ExecStopPost then took the radios out of GBOS (17 restarts counted on 2026-12-23).
+                    if err=$( (up) </dev/null 2>&1); then
+                        echo "container (pid $P) had fewer than $RADIOS Wi-Fi radios: added"
+                        said=""
+                    else
+                        err=$(printf '%s\n' "$err" | tail -1)
+                        [ "$err" = "$said" ] || echo "adding the Wi-Fi radios to the container (pid $P) failed, will retry: $err"
+                        said=$err
+                    fi
                 else
                     ok_pid=$P
                 fi

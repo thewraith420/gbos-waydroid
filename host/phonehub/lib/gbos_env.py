@@ -67,22 +67,36 @@ def run_path(name):
 _container_memo = (0.0, None)
 
 
+_lxc_start_pid = None
+
+
+def _is_lxc_start(pid):
+    try:
+        with open("/proc/%s/cmdline" % pid, "rb") as f:
+            argv = f.read().split(b"\0")
+    except OSError:
+        return False
+    return os.path.basename(argv[0]) == b"lxc-start" and b"/var/lib/waydroid/lxc" in argv
+
+
 def container_running():
     """True while GBOS's container (Waydroid's lxc-start) runs. Read from the process list, never from `waydroid
     status`: each of those asks the root container service, which runs lxc-info for it, and with this polled every few
     seconds the service ran out of file descriptors (FOUND 2026-12-07: "Too many open files" on every stop attempt,
-    its status reading STOPPED while Android kept running)."""
+    its status reading STOPPED while Android kept running). The process found is remembered and only checked again, so the
+    whole list is read just while GBOS is off."""
+    global _lxc_start_pid
+    pid = _lxc_start_pid
+    if pid is not None and _is_lxc_start(pid):
+        return True
+    _lxc_start_pid = None
     try:
         pids = [p for p in os.listdir("/proc") if p.isdigit()]
     except OSError:
         return False
     for pid in pids:
-        try:
-            with open("/proc/%s/cmdline" % pid, "rb") as f:
-                argv = f.read().split(b"\0")
-        except OSError:
-            continue
-        if argv and os.path.basename(argv[0]) == b"lxc-start" and b"/var/lib/waydroid/lxc" in argv:
+        if _is_lxc_start(pid):
+            _lxc_start_pid = pid
             return True
     return False
 
