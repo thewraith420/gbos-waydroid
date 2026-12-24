@@ -42,6 +42,10 @@ final class PhoneBridge {
     private static final String TAG = "GBPhoneBridge";
     static final int PORT = 8093;
     private static final int TEXT_MAX = 2000;
+    private static final String HEARTBEAT = "{\"t\":\"hb\"}";
+
+    /** Never sent: makes a waiting writer look whether its connection is still open. */
+    private static final String WAKE = "";
 
     private static PhoneBridge instance;
 
@@ -56,7 +60,7 @@ final class PhoneBridge {
     private PhoneBridge(NotificationListenerService l) {
         listener = l;
         media = new PhoneMedia(l, this::broadcast);
-        desk = new DeskWidgets(l, this::sendToPc, this::connectedPcs);
+        desk = new DeskWidgets(l, this::sendToPc, this::connectedPcs, this::nobodyLooking);
     }
 
     static synchronized void start(NotificationListenerService l) {
@@ -115,6 +119,33 @@ final class PhoneBridge {
         java.util.List<String> r = new java.util.ArrayList<>();
         for (PeerLink p : peers.values()) if (p.sock != null && !p.pin.isEmpty()) r.add(p.pin);
         return r;
+    }
+
+    /** That PC is connected and locked ("": every connected PC is), so nobody sees its widgets now. */
+    private boolean nobodyLooking(String pin) {
+        boolean locked = false;
+        for (PeerLink p : peers.values()) {
+            if (p.sock == null || !(pin.isEmpty() || pin.equals(p.pin))) continue;
+            if (!p.locked) return false;
+            locked = true;
+        }
+        return locked;
+    }
+
+    /**
+     * A PC (its phone bridge from 2026-12 on) says whether it is locked and how many seconds apart its heartbeats will
+     * be. From then on we answer each of those instead of sending our own on a timer: one wake-up of the radio serves
+     * both directions, and it still works while this phone's processor sleeps in between, when timers stand still.
+     */
+    private void pcState(JSONObject m, PeerLink from) throws Exception {
+        int beat = Math.max(5, Math.min(60, m.optInt("beat", 5)));
+        Socket s = from.sock;
+        if (s == null) return;
+        s.setSoTimeout(Math.max(20, beat * 3) * 1000);
+        from.locked = m.optBoolean("locked");
+        from.answerBeats = true;
+        from.offer(new JSONObject().put("t", "pcok").put("beat", beat).toString());
+        if (!from.locked) desk.release();
     }
 
     // ---- what we send
@@ -259,9 +290,13 @@ final class PhoneBridge {
         return null;
     }
 
-    private void handle(JSONObject m, PeerLink from) {
+    private void handle(JSONObject m, PeerLink from) throws Exception {
         String t = m.optString("t"), key = m.optString("key");
-        if ("dismiss".equals(t) && !key.isEmpty()) {
+        if ("hb".equals(t)) {
+            if (from.answerBeats) from.offer(HEARTBEAT);
+        } else if ("pc".equals(t)) {
+            pcState(m, from);
+        } else if ("dismiss".equals(t) && !key.isEmpty()) {
             try {
                 listener.cancelNotification(key);   // also clears other paired PCs via onNotificationRemoved
             } catch (Exception e) {
@@ -382,6 +417,9 @@ final class PhoneBridge {
         volatile int fails;
         /** Which paired PC this is (its certificate fingerprint), once connected. */
         volatile String pin = "";
+        /** What the connected PC last said (pcState). */
+        volatile boolean locked;
+        volatile boolean answerBeats;
 
         PeerLink(String host) {
             this.host = host;
@@ -426,10 +464,16 @@ final class PhoneBridge {
         private void run() {
             long backoff = 2000;
             while (running && alive) {
+                if (!Discovery.onLan()) {            // mobile data only: no PC to reach, and trying wakes the modem
+                    fails++;
+                    sleep(5000);
+                    continue;
+                }
                 try (Socket s = Link.connect(listener, host, PORT, 3000)) {
                     s.setSoTimeout(20_000);              // the PCs heartbeat every 5 s (older ones every 2 s)
-                    sock = s;
+                    locked = answerBeats = false;
                     pin = Link.peerPin(s);
+                    sock = s;
                     OutputStream o = s.getOutputStream();
                     BufferedReader in = new BufferedReader(
                             new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
@@ -451,10 +495,11 @@ final class PhoneBridge {
                     reader.start();
                     long lastBeat = 0;
                     while (running && alive && !s.isClosed()) {
-                        String line = out.poll(500, TimeUnit.MILLISECONDS);
+                        String line = out.poll(answerBeats ? 5000 : 500, TimeUnit.MILLISECONDS);
+                        if (WAKE.equals(line)) continue;
                         long now = System.currentTimeMillis();
                         // every 4 s: the PCs drop a phone that is silent for 10 s
-                        if (line == null && now - lastBeat >= 4000) line = "{\"t\":\"hb\"}";
+                        if (line == null && !answerBeats && now - lastBeat >= 4000) line = HEARTBEAT;
                         if (line == null) continue;
                         if (line.startsWith("{\"t\":\"hb\"")) lastBeat = now;
                         o.write((line + "\n").getBytes(StandardCharsets.UTF_8));
@@ -492,6 +537,7 @@ final class PhoneBridge {
         } catch (Exception ignored) {
         } finally {
             try { s.close(); } catch (Exception ignored) { }   // also ends the writer loop
+            from.out.offer(WAKE);
         }
     }
 

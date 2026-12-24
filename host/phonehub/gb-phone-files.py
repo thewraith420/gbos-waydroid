@@ -42,6 +42,7 @@ DAV_PORT = int(os.environ.get("GB_FILES_PORT", "8141"))
 READ_CHUNK = 4 << 20
 _LOCAL_HOST = re.compile(r"(?:[a-z0-9-]+\.localhost|localhost|127\.0\.0\.1|\[::1\])(?::%d)?" % DAV_PORT)
 OFFLINE_GRACE = 30          # seconds without the phone before the sidebar entry goes (a Wi-Fi blip keeps it)
+HELLO, HELLO_LOCKED = 20, 90    # s between checks that a phone we have is still there (it drops a connection after 120)
 IDLE_DISCONNECT = int(os.environ.get("GB_FILES_IDLE", "120"))   # unused this long, and in no Files window: unmount
 _last_use = 0.0             # monotonic time of the last request from Files (0: none since the start)
 BOOKMARKS = os.path.join(os.path.expanduser("~"), ".config", "gtk-3.0", "bookmarks")
@@ -652,23 +653,35 @@ class IdleDisconnect:
         self.done = seen                        # unmounted, or it was not mounted at all
 
 
+class _NotYet(Exception):
+    """The phone was there a moment ago: not time to look again."""
+
+
 def mount_loop(stop):
     shown = None          # the name the sidebar entry was added under
-    last_ok = 0.0
+    failing_since = None
+    next_hello = 0.0
     idle = IdleDisconnect()
     while not stop.is_set():
         try:
+            if time.monotonic() < next_hello:
+                raise _NotYet
             name = PHONE.hello()
-            last_ok = time.monotonic()
+            failing_since = None
+            # Each check wakes the phone, and all it can find out is that the phone left.
+            next_hello = time.monotonic() + (HELLO_LOCKED if os.path.exists(gbos_env.run_path("gb-pc-locked")) else HELLO)
             if shown != name:
                 # Only the sidebar entry: Files mounts it when it is opened (a mount made up front would sit in the
                 # sidebar as a second, "<host>:<port>" entry the whole time).
                 set_bookmark(name)
                 shown = name
                 log(f"{name} reachable: sidebar entry added")
+        except _NotYet:
+            pass
         except (Offline, PhoneError) as e:
             PHONE.drop_all()
-            if shown and time.monotonic() - last_ok > OFFLINE_GRACE:
+            failing_since = failing_since or time.monotonic()
+            if shown and time.monotonic() - failing_since > OFFLINE_GRACE:
                 hide(shown)
                 shown = None
                 log(f"phone gone ({e}): sidebar entry removed")

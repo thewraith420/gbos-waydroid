@@ -388,6 +388,61 @@ def drain(sock):
             pass
 
 
+class ControlLine:
+    """One control connection to the phone helper, kept open and shared by everything in this process that asks it
+    small questions. A new connection for each question costs the phone a TLS handshake and a radio wake-up: about 12
+    a minute with nothing open (MEASURED 2026-12-23). Only for commands that are harmless to repeat: a question on a
+    connection the phone dropped meanwhile is asked again on a new one."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._sock = None
+        self._key = None
+
+    def _close(self):
+        s, self._sock = self._sock, None
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    def ask(self, ip, token, cmds, timeout=2.0, answers=None):
+        """The one-line answer to each command, in order, all sent together. Shorter than cmds when the phone cannot
+        be reached or did not answer one in time (a helper too old for it). answers: how many of the commands have
+        one, if not all."""
+        want = len(cmds) if answers is None else answers
+        with self._lock:
+            if self._sock is not None and (self._key != (ip, token) or not drain(self._sock)):
+                self._close()
+            while True:
+                kept = self._sock is not None
+                data = b""
+                try:
+                    if not kept:
+                        self._sock = control_connect(ip, token, timeout=timeout)
+                        self._key = (ip, token)
+                    self._sock.settimeout(timeout)
+                    self._sock.sendall("".join(f"{token} {c}\n" for c in cmds).encode())
+                    while data.count(b"\n") < want:
+                        chunk = self._sock.recv(4096)
+                        if not chunk:
+                            raise OSError("closed by the phone")
+                        data += chunk
+                except OSError:
+                    self._close()               # a late answer must never be read as the next question's
+                    if kept and not data:
+                        continue
+                return [ln.decode("utf-8", "replace").strip() for ln in data.split(b"\n")[:-1]][:want]
+
+    def close(self):
+        with self._lock:
+            self._close()
+
+
+control_line = ControlLine()        # this process's
+
+
 def phone_proves_identity(ip, token, timeout=2.0):
     """True only if ip is our phone helper: it must present the pinned certificate, and only then is the token sent,
     inside TLS. The way to vet an address before trusting it: the older check sent the token in clear to whatever

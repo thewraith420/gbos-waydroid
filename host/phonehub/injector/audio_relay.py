@@ -42,6 +42,8 @@ lock = threading.Lock()
 current = {"conn": None, "proc": None, "mode": None}
 changed = threading.Condition()  # notified when a cast or phone window opens or closes
 offstage = {"open": False}      # kept by watch_offstage
+LIFE_S, LIFE_SLOW_S = 2, 15     # between the "." that tell a waiting phone we are here; slow: the phone agreed to it
+SLOW_OK = b"wwww"               # its agreement (one stereo sample long, should one ever end up in the sound)
 ASK_FAILURES = 5                # recounts in a row that GBOS did not answer before its windows count as closed
 windows = {"n": 0}              # live AppCastActivity instances (a re-skin briefly has two)
 
@@ -213,16 +215,33 @@ def mtime_ns(path):
 
 
 def wait_for_window(conn):
-    """No cast window yet: hold this connection and answer 'OK' or 'OA' the moment one opens, sending '.' every 2 s meanwhile so
-    the phone knows the laptop is alive. The phone used to reconnect every 500 ms to ask again (~120 connections a
+    """No cast window yet: hold this connection and answer 'OK' or 'OA' the moment one opens, sending '.' meanwhile so
+    the phone knows the laptop is alive: every 15 s once the phone has answered our 'w' (helper v65), else every 2 s,
+    because an older helper gives up after 6. The phone used to reconnect every 500 ms to ask again (~120 connections a
     minute, around the clock, while idle). An older phone helper reads the dots as a refusal and reconnects as before."""
-    last = 0.0
+    last, every = 0.0, LIFE_S
+    try:
+        conn.sendall(b"w")
+        conn.setblocking(False)
+    except OSError:
+        return None
     while True:
+        if every == LIFE_S:
+            try:
+                said = conn.recv(len(SLOW_OK))
+                if not said:
+                    return None
+                if said == SLOW_OK:
+                    every = LIFE_SLOW_S
+            except BlockingIOError:
+                pass
+            except OSError:
+                return None
         mode = desired_mode()
         if mode is not None:
             return mode
         now = time.time()
-        if now - last >= 2:
+        if now - last >= every:
             last = now
             try:
                 conn.sendall(b".")
@@ -230,7 +249,7 @@ def wait_for_window(conn):
                 return None
         with changed:
             if desired_mode() is None:
-                changed.wait(max(0.01, last + 2 - time.time()))
+                changed.wait(max(0.01, last + every - time.time()))
 
 
 def heartbeat(conn):
@@ -279,6 +298,7 @@ def serve(conn, addr):
         mode = desired_mode() or wait_for_window(conn)
         if mode is None:
             return                      # the phone hung up while there was no cast window
+        conn.settimeout(5)              # wait_for_window leaves it non-blocking
         with lock:
             old_conn, old_proc = current["conn"], current["proc"]
             current.update(conn=conn, proc=None, mode=mode)
@@ -297,10 +317,17 @@ def serve(conn, addr):
         log(f"{ip} connected ({mode}): {rate} Hz x{channels} -> pw-cat (latency {LATENCY_MS} ms, delay {DELAY_MS} ms)")
         conn.settimeout(None)
         total = 0
+        first = True
         while True:
             data = conn.recv(8192)
             if not data:
                 break
+            if first:
+                first = False
+                if data.startswith(SLOW_OK):    # its answer to the "w", when a window opened just then
+                    data = data[len(SLOW_OK):]
+                    if not data:
+                        continue
             if proc is None:
                 proc = subprocess.Popen(
                     ["pw-cat", "--playback", "--raw", "--format", "s16", "--rate", str(rate),

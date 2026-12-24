@@ -30,11 +30,34 @@ final class Discovery {
      * token. Null if the helper is not running or does not know. Blocks for at most ~5.5 s.
      */
     static String fromHelper() {
+        return fromHelper("laptop\n");
+    }
+
+    /**
+     * False when no network but mobile data (or a VPN over it) is up, so no PC can be reached. Hotspot and USB
+     * tethering count as a network here.
+     */
+    static boolean onLan() {
+        try {
+            for (java.net.NetworkInterface nif : java.util.Collections.list(
+                    java.net.NetworkInterface.getNetworkInterfaces())) {
+                if (!nif.isUp() || nif.isLoopback()
+                        || nif.getName().matches("(v4-)?(rmnet|ccmni|tun|ipsec|dummy|clat).*")) continue;
+                for (InetAddress a : java.util.Collections.list(nif.getInetAddresses()))
+                    if (a instanceof java.net.Inet4Address) return true;
+            }
+            return false;
+        } catch (Exception e) {
+            return true;                // can't tell
+        }
+    }
+
+    private static String fromHelper(String ask) {
         java.net.Socket s = new java.net.Socket();
         try {
             s.connect(new java.net.InetSocketAddress(InetAddress.getLoopbackAddress(), HELPER_PORT), 500);
             s.setSoTimeout(5000);      // it searches the network before answering
-            s.getOutputStream().write("laptop\n".getBytes(StandardCharsets.US_ASCII));
+            s.getOutputStream().write(ask.getBytes(StandardCharsets.US_ASCII));
             String line = new java.io.BufferedReader(new java.io.InputStreamReader(s.getInputStream(),
                     StandardCharsets.US_ASCII)).readLine();
             if (line == null) return null;
@@ -87,7 +110,9 @@ final class Discovery {
      * phone reboot) the open network probe. Returns {ip, port} or null.
      */
     static String[] find(Context ctx) {
-        String ip = fromHelper();
+        // "now": the person pressed Find, so search however long ago the last search was. A helper before v65 does not
+        // know that line and answers the second one.
+        String ip = fromHelper("laptop now\nlaptop\n");
         if (ip != null) {
             android.util.Log.i("GBOSCast", "discover: helper says the laptop is at " + ip);
             return new String[]{ip, String.valueOf(CaptureService.port(ctx))};

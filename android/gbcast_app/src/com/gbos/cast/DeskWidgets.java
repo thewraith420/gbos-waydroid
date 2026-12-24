@@ -62,6 +62,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -212,6 +213,8 @@ final class DeskWidgets {
     private final Map<Integer, Bitmap> lastSent = new HashMap<>();
     private final Map<Integer, Long> lastSentAt = new HashMap<>();
     private final Map<Integer, Bitmap> dirty = new HashMap<>();
+    /** That PC ("": every PC) is locked: its widgets' newest pictures stay in `dirty` until release(). */
+    private final Predicate<String> nobodyLooking;
     /** The newest PNG per widget, for "list" and new PCs. */
     private final Map<Integer, JSONObject> latest = Collections.synchronizedMap(new HashMap<>());
 
@@ -235,8 +238,10 @@ final class DeskWidgets {
         }
     }
 
-    DeskWidgets(Context ctx, BiConsumer<String, JSONObject> toPc, Supplier<Collection<String>> connectedPcs) {
+    DeskWidgets(Context ctx, BiConsumer<String, JSONObject> toPc, Supplier<Collection<String>> connectedPcs,
+                Predicate<String> nobodyLooking) {
         this.ctx = ctx;
+        this.nobodyLooking = nobodyLooking;
         this.toPc = toPc;
         this.connectedPcs = connectedPcs;
         this.host = new AppWidgetHost(ctx.getApplicationContext(), HOST_ID);
@@ -356,6 +361,7 @@ final class DeskWidgets {
     /** A PC just connected: its widget list, so it drops pictures it should not show (its pictures follow). */
     void connected(String pc) {
         if (pc.isEmpty()) return;
+        release();                      // pictures held for it before the link dropped
         main.post(() -> {
             try {
                 sendList(pc, false);
@@ -1297,9 +1303,18 @@ final class DeskWidgets {
         else img.postDelayed(() -> flush(id), wait);
     }
 
+    /** A PC was unlocked: send what was held back for it. */
+    void release() {
+        Handler h = img;
+        if (h != null) h.post(() -> {
+            for (Integer id : new ArrayList<>(dirty.keySet())) flush(id);
+        });
+    }
+
     private void flush(int id) {
-        Bitmap b = dirty.remove(id);
         Live l = live.get(id);
+        if (l != null && nobodyLooking.test(l.pc)) return;      // the clock alone is about 50 KB a minute
+        Bitmap b = dirty.remove(id);
         if (b == null || l == null) return;
         ByteArrayOutputStream png = new ByteArrayOutputStream();
         b.compress(Bitmap.CompressFormat.PNG, 100, png);

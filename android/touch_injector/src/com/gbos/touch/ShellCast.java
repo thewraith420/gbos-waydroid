@@ -126,12 +126,11 @@ final class ShellCast {
         long since = noWindowSince;
         return since > 0 && System.currentTimeMillis() - since > IDLE_AFTER_MS;
     }
-    private static long lastDiscoverMs;
     /**
      * Away from the laptop (phone out, laptop off) every retry failed forever: video + audio reconnects every ~2 s and a
      * /24 discovery sweep every 8 s, all day (battery). Back off while unreachable, back to full speed on any success.
      */
-    private static long discoverIntervalMs = DISCOVER_MIN_INTERVAL_MS;
+    private static volatile long discoverIntervalMs = DISCOVER_MIN_INTERVAL_MS;
     private static volatile int audioConnectFails;
 
     private static long awayBackoffMs(int fails, long base) {
@@ -897,8 +896,11 @@ final class ShellCast {
         return new java.util.ArrayList<>(out);
     }
 
+    /** The idle audio link to the current PC is up: it is there, even if a locked PC asks nothing for minutes. */
+    private static volatile boolean audioWaiting;
+
     static boolean hostFresh() {
-        return hostIp != null && (audioLinked || OffstageStream.hasSessionForHost(hostIp)
+        return hostIp != null && (audioLinked || audioWaiting || OffstageStream.hasSessionForHost(hostIp)
                 || System.currentTimeMillis() - hostSeenMs < HOST_STICKY_MS);
     }
 
@@ -1044,7 +1046,7 @@ final class ShellCast {
         boolean idleLogged = false;
         while (enabled) {
             String host = hostIp;
-            if (host == null || host.isEmpty()) {
+            if (host == null || host.isEmpty() || (!videoIdle() && !onLan())) {
                 sleepMs(1000);
                 continue;
             }
@@ -1296,26 +1298,8 @@ final class ShellCast {
     /** Ask the network for the laptop (same probe as the app's Find button) and switch to it if it moved. */
     private static void rediscoverHost(String oldHost) {
         if (sameNetwork() && (audioLinked || OffstageStream.hasSessionForHost(oldHost) || hostFresh())) return;
-        long now = System.currentTimeMillis();
-        // A different Wi-Fi network is news: look now, however far the searches had backed off.
-        String net = wifiAddresses();
-        if (!net.equals(lastWifi)) {
-            lastWifi = net;
-            lastDiscoverMs = 0;
-            discoverIntervalMs = DISCOVER_MIN_INTERVAL_MS;
-        }
-        if (now - lastDiscoverMs < discoverIntervalMs) return;
-        lastDiscoverMs = now;
-        String found = discoverHost();
-        if (found == null) {
-            if (discoverIntervalMs < 300_000L) {
-                discoverIntervalMs = Math.min(300_000L, discoverIntervalMs * 2);
-                System.out.println("SHELL_VIDEO laptop not at " + oldHost + " and no discovery reply on this network"
-                        + " (next look in " + discoverIntervalMs / 1000 + " s)");
-            }
-            return;
-        }
-        discoverIntervalMs = DISCOVER_MIN_INTERVAL_MS;
+        String found = search(false);
+        if (found == null) return;
         synchronized (LIFECYCLE_LOCK) {
             if (!enabled || explicitStop || found.equals(hostIp)) return;
             System.out.println("SHELL_VIDEO laptop moved: " + hostIp + " -> " + found + " (discovery)");
@@ -1324,8 +1308,6 @@ final class ShellCast {
             closeQuiet(audioSock);
         }
     }
-
-    private static volatile String lastWifi = "";
 
     /** This phone's Wi-Fi IPv4 addresses, as one string to compare. */
     private static String wifiAddresses() {
@@ -1353,18 +1335,58 @@ final class ShellCast {
      * MEASURED 2026-12-04: back from work, the held work address was handed to the app for minutes.
      */
     static String trustedLaptop() {
+        return trustedLaptop(false);
+    }
+
+    /** now: search even if the last searches found nothing and the next one is not due (the app's Find button). */
+    static String trustedLaptop(boolean now) {
         String h = hostIp;
         if (h != null && sameNetwork() && (videoActive || audioLinked || hostFresh())) return h;
+        String found = search(now);
+        if (found == null) return hostIp;
+        adoptHost(found);
+        return found;
+    }
+
+    /**
+     * The one way to search the network for the laptop, for the stream loops and the app alike: each search is a packet
+     * to every address of the network. An answer is good for 15 s. With no answer the next search waits longer each time
+     * (8 s up to 5 min) and callers get null at once, until the phone joins another network.
+     * FOUND 2026-12-23: the app asks every 10 s while it knows no PC, and each ask searched, all day away from home.
+     */
+    private static String search(boolean now) {
         synchronized (FIND_LOCK) {
             String net = wifiAddresses();
-            if (System.currentTimeMillis() - lastFoundMs >= 15_000L || !net.equals(lastFoundWifi)) {
-                lastFound = discoverHost();
-                lastFoundMs = System.currentTimeMillis();
-                lastFoundWifi = net;
+            long age = System.currentTimeMillis() - lastFoundMs;
+            if (!net.equals(lastFoundWifi)) discoverIntervalMs = DISCOVER_MIN_INTERVAL_MS;
+            else if (lastFound != null && age < 15_000L) return lastFound;
+            else if (lastFound == null && age < discoverIntervalMs && !now) return null;
+            lastFound = discoverHost();
+            lastFoundMs = System.currentTimeMillis();
+            lastFoundWifi = net;
+            if (lastFound != null) {
+                discoverIntervalMs = DISCOVER_MIN_INTERVAL_MS;
+            } else if (discoverIntervalMs < 300_000L) {
+                discoverIntervalMs = Math.min(300_000L, discoverIntervalMs * 2);
+                System.out.println("SHELL_VIDEO no PC answered on this network (next look in "
+                        + discoverIntervalMs / 1000 + " s)");
             }
-            if (lastFound == null) return hostIp;
-            adoptHost(lastFound);
             return lastFound;
+        }
+    }
+
+    /** False when nothing but mobile data (or a VPN) is up: no PC can be reached, and trying wakes the modem. */
+    private static boolean onLan() {
+        try {
+            for (NetworkInterface nif : java.util.Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!nif.isUp() || nif.isLoopback()
+                        || nif.getName().matches("(v4-)?(rmnet|ccmni|tun|ipsec|dummy|clat).*")) continue;
+                for (InterfaceAddress ia : nif.getInterfaceAddresses())
+                    if (ia.getAddress() instanceof Inet4Address) return true;
+            }
+            return false;
+        } catch (Throwable t) {
+            return true;                // can't tell
         }
     }
 
@@ -1462,17 +1484,20 @@ final class ShellCast {
             @Override
             public void run() {
                 String lastNet = "";
-                long lastLook = 0;
+                long lastLook = 0, every = PEER_LOOK_MS;
                 while (true) {
                     try {
                         String net = wifiAddresses();
                         long now = System.currentTimeMillis();
                         boolean moved = !net.equals(lastNet);
-                        if (!net.isEmpty() && (moved || now - lastLook >= PEER_LOOK_MS)) {
+                        if (!net.isEmpty() && (moved || now - lastLook >= every)) {
                             if (moved) Thread.sleep(3000);      // let the new network settle (DHCP, routes)
                             lastNet = wifiAddresses();
                             lastLook = System.currentTimeMillis();
-                            for (String ip : discover(true)) {
+                            List<String> here = discover(true);
+                            // none here (work, a friend's): 5, 10, 20, then every 30 min
+                            every = here.isEmpty() && !moved ? Math.min(every * 2, 1_800_000L) : PEER_LOOK_MS;
+                            for (String ip : here) {
                                 if (!PEER_SEEN_MS.containsKey(ip) && !ip.equals(hostIp))
                                     System.out.println("SHELL_VIDEO found a paired PC on this network: " + ip);
                                 notePeer(ip);
@@ -1620,7 +1645,7 @@ final class ShellCast {
         byte[] buf = new byte[AUDIO_RATE * AUDIO_CHANNELS * 2 / 50]; // 20 ms PCM chunks
         while (enabled) {
             String host = hostIp;
-            if (host == null || host.isEmpty()) {
+            if (host == null || host.isEmpty() || !onLan()) {
                 sleepMs(1000);
                 continue;
             }
@@ -1646,16 +1671,17 @@ final class ShellCast {
                 InputStream in = s.getInputStream();
                 // The laptop answers "OK\n" for a Waydroid cast window, or "OA\n" for standalone Offstage audio
                 // (audio only, no mirror privacy darkening or :8098 video wake). With none open, it sends "."
-                // every 2 s until one opens.
+                // until one opens: every 2 s, or every 15 s once we have answered its "w" ("may I be slow?").
                 int matchState = 0; // 0=idle, 1='O', 2="OK", 3="OA"
                 boolean isOffstageAudio = false;
                 long lastLife = System.currentTimeMillis();
+                long silentMs = 6000;
                 while (enabled) {
                     int b;
                     try {
                         b = in.read();
                     } catch (java.net.SocketTimeoutException te) {
-                        if (System.currentTimeMillis() - lastLife > 6000) break;   // laptop silent: reconnect
+                        if (System.currentTimeMillis() - lastLife > silentMs) break;   // laptop silent: reconnect
                         continue;
                     }
                     if (b < 0) {                     // closed without "OK"/"OA" (older host): no window open
@@ -1663,6 +1689,15 @@ final class ShellCast {
                         break;
                     }
                     lastLife = System.currentTimeMillis();
+                    if (b == 'w') {
+                        out.write("wwww".getBytes("US-ASCII"));
+                        out.flush();
+                        silentMs = 45_000;
+                        audioWaiting = true;
+                        s.setSoTimeout(15_000);
+                        matchState = 0;
+                        continue;
+                    }
                     if (b == '.') {
                         if (noWindowSince == 0) noWindowSince = lastLife;
                         matchState = 0;
@@ -1687,6 +1722,7 @@ final class ShellCast {
                     }
                 }
                 if (ok) {
+                    s.setSoTimeout(1500);
                     audioOnly = isOffstageAudio;
                     if (!isOffstageAudio) {
                         noWindowSince = 0;
@@ -1694,6 +1730,7 @@ final class ShellCast {
                         noWindowSince = System.currentTimeMillis();
                     }
                     audioLinked = true;
+                    audioWaiting = false;
                     System.out.println("SHELL_AUDIO linked -> " + host + ":" + AUDIO_PORT
                             + " (mode=" + (isOffstageAudio ? "offstage-audio" : "cast")
                             + " route=" + (castAudio ? "laptop" : "phone") + ")");
@@ -1738,6 +1775,7 @@ final class ShellCast {
                 if (ok && enabled) System.out.println("SHELL_AUDIO stream ended: " + t.getMessage());
                 if (!ok) noWindowSince = 0;   // laptop unreachable or silent: can't tell, so keep video running
             } finally {
+                audioWaiting = false;
                 audioLinked = false;
                 audioOnly = false;
                 audioSock = null;

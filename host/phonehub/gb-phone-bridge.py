@@ -70,6 +70,8 @@ ICON_DIR = os.path.join(gbos_env.STATE, "phone-icons")
 DESK_DIR = os.path.join(gbos_env.STATE, "desk-widgets")      # phone widgets for the desktop: <id>.png + state.json
 PREVIEW_DIR = os.path.join(DESK_DIR, "previews")               # the "Add widget" picker's previews (_save_preview)
 CONTROL_SOCK = gbos_env.run_path("gb-phone-bridge.sock")     # local senders of "dwctl" (the GNOME extension)
+PC_LOCKED = gbos_env.run_path("gb-pc-locked")       # exists while this PC's screen is locked (gb_continuity reads it)
+BEAT_S, BEAT_LOCKED_S = 5, 15                       # heartbeat to the phone: normally, and while this PC is locked
 PHONE_SILENT_S = 10          # no heartbeat for this long = phone gone (its notifications stay until it says otherwise)
 
 NOTIF_BUS, NOTIF_PATH, NOTIF_IFACE = "org.freedesktop.Notifications", "/org/freedesktop/Notifications", \
@@ -141,7 +143,11 @@ class Bridge:
         self.media = gb_phone_media.PhoneMedia(
             self.bus, self.send, log, playing_file=gbos_env.run_path("gb-phone-media-playing")
         )
-        self.extras = gb_phone_extras.PhoneExtras(self.phone_ip, log)
+        self.locked = False
+        self.beat_s = BEAT_S      # what the phone agreed to
+        self.beat_now = threading.Event()
+        self._watch_lock()
+        self.extras = gb_phone_extras.PhoneExtras(self.phone_ip, log, lambda: self.locked)
         self.extras.start()
         self._call_since = {}     # call id -> when it went up (ms), for the call section's timer
         self._call_board = None   # what CALL_STATE holds
@@ -159,6 +165,43 @@ class Bridge:
                                   Gio.DBusSignalFlags.NONE, self._on_closed)
         self._cleanup_persisted_ids()
         GLib.timeout_add_seconds(1, self._poll_notif_toggle)
+
+    # ---- this PC's lock screen
+    def _watch_lock(self):
+        """While this PC is locked nobody sees what the phone sends, so the phone is asked for less: it keeps its
+        widgets' pictures until the unlock, and heartbeats are further apart."""
+        name, path = "org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"
+        self.bus.signal_subscribe(name, name, "ActiveChanged", path, None, Gio.DBusSignalFlags.NONE,
+                                  lambda *a: self._lock_changed(a[5].unpack()[0]))
+        try:
+            locked = self.bus.call_sync(name, path, name, "GetActive", None, GLib.VariantType("(b)"),
+                                        Gio.DBusCallFlags.NO_AUTO_START, 3000, None).unpack()[0]
+        except GLib.Error:
+            locked = False
+        self._set_locked(locked)
+
+    def _set_locked(self, locked):
+        self.locked = bool(locked)
+        try:
+            if self.locked:
+                open(PC_LOCKED, "w").close()
+            else:
+                os.unlink(PC_LOCKED)
+        except OSError:
+            pass
+
+    def _lock_changed(self, locked):
+        if bool(locked) == self.locked:
+            return
+        self._set_locked(locked)
+        if not locked:
+            self.extras.refresh()
+        # not from the main loop: a phone that just left can hold up a send
+        threading.Thread(target=self._tell_phone, daemon=True).start()
+
+    def _tell_phone(self):
+        """GBOS Cast 1.40 and newer answers "pcok"; until it does (older ones never do) nothing changes."""
+        self.send({"t": "pc", "locked": self.locked, "beat": BEAT_LOCKED_S if self.locked else BEAT_S})
 
     # ---- to the phone
     def send(self, obj):
@@ -580,6 +623,7 @@ class Bridge:
             with self.lock:
                 old, self.conn = self.conn, conn
                 self.peer = ip
+                self.beat_s = BEAT_S
             if old is not None:
                 try:
                     old.close()
@@ -589,13 +633,20 @@ class Bridge:
             self.set_link(True)
             threading.Thread(target=self._record_phone_ip, args=(ip,), daemon=True).start()
             threading.Thread(target=self._heartbeat, args=(conn,), daemon=True).start()
+            self._tell_phone()
             for raw in f:
                 try:
                     m = json.loads(raw)
                 except ValueError:
                     continue
                 t = m.get("t")
-                if t == "notif":
+                if t == "pcok":
+                    # From here on it only answers our heartbeats, so allow for nearly three of them.
+                    beat = BEAT_LOCKED_S if m.get("beat") == BEAT_LOCKED_S else BEAT_S
+                    conn.settimeout(beat * 2.8)
+                    self.beat_s = beat
+                    self.beat_now.set()
+                elif t == "notif":
                     GLib.idle_add(self._main, self.show, m)
                 elif t == "removed":
                     GLib.idle_add(self._main, self.remove, m.get("key"))
@@ -649,9 +700,11 @@ class Bridge:
 
     def _heartbeat(self, conn):
         # Every 5 s (the phone gives up after 20 s; GBOS Cast 1.26 and older after 10 s). Each one wakes the phone's
-        # radio, so not more often.
+        # radio, so not more often, and less often while this PC is locked if the phone agreed to that.
         while True:
-            time.sleep(5)
+            if self.beat_now.wait(self.beat_s):
+                self.beat_now.clear()
+                continue                # the pace changed
             with self.lock:
                 if self.conn is not conn:
                     return
@@ -803,6 +856,9 @@ class Bridge:
                         reply = _on_main(lambda: self.call_action(op, str(m.get("key", ""))))
                 elif t == "contacts":
                     reply = self.contacts()
+                elif t == "refresh":
+                    self.extras.refresh()
+                    reply = {"ok": True}
                 else:
                     reply = {"ok": bool(t == "dwctl" and self.send(m))}
                 f.write(json.dumps(reply).encode() + b"\n")
@@ -944,6 +1000,7 @@ def main():
         log("stopping: closing active mirrored notifications")
         bridge.close_all()
         bridge.set_link(False)
+        bridge._set_locked(False)       # the file must not outlive what keeps it right
         loop.quit()
         return GLib.SOURCE_REMOVE
 

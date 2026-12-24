@@ -218,11 +218,13 @@ def get_status():
     return status
 
 
-_cast_cache = {"t": 0.0, "v": False, "ip": ""}
+_cast_cache = {"t": 0.0, "v": False, "ip": "", "keep": 0}
 
 
 def _helper_cast(cmd):
     """Send 'cast <cmd>' to the phone helper; returns its status line, or None if the phone can't be reached."""
+    if cmd != "status":
+        _cast_cache["t"] = 0.0          # it may switch casting on or off
     return _helper("cast " + cmd)
 
 
@@ -258,39 +260,39 @@ def _helper(cmd, timeout=2.0):
 
 
 def _phone_cast_enabled(phone_ip):
-    """True if the phone's cast helper reports casting enabled. Cached 15 s: the GNOME extension asks every 5 s, and with
-    the phone away each ask waited out a 1 s connect timeout."""
+    """True if the phone's cast helper reports casting enabled. Kept 30 s (15 s if it did not answer): the GNOME
+    extension asks every 5 s, and with the phone away each ask waited out a 1 s connect timeout."""
     now = time.time()
-    if _cast_cache["ip"] == phone_ip and now - _cast_cache["t"] < 15:
+    if _cast_cache["ip"] == phone_ip and now - _cast_cache["t"] < _cast_cache["keep"]:
         return _cast_cache["v"]
-    _cast_cache["v"] = _phone_cast_enabled_uncached(phone_ip)
-    _cast_cache["ip"] = phone_ip
-    _cast_cache["t"] = now
+    line = _phone_cast_status(phone_ip)
+    _cast_cache.update(v="enabled=true" in line, ip=phone_ip, t=now, keep=30 if line else 15)
     return _cast_cache["v"]
 
 
-def _phone_cast_enabled_uncached(phone_ip):
+def _phone_cast_status(phone_ip):
     try:
         ip = phone_ip if phone_ip and phone_ip != "none" else \
             open(os.path.join(gbos_env.STATE, "phone-ip")).read().strip()
         token = open(os.path.join(gbos_env.STATE, "agent-token")).read().strip()
-    except Exception:
-        return False
-    if not ip or not token:
-        return False
-    try:
-        with gbos_files_tls.control_connect(ip, token, timeout=1.0) as s:
-            s.settimeout(1.0)
-            s.sendall(f"{token} cast status\n".encode())
-            data = b""
-            while b"\n" not in data:
-                chunk = s.recv(256)
-                if not chunk:
-                    break
-                data += chunk
-        return "enabled=true" in data.decode("utf-8", "replace")
     except OSError:
-        return False
+        return ""
+    if not ip or not token:
+        return ""
+    return (gbos_files_tls.control_line.ask(ip, token, ["cast status"], timeout=1.0) or [""])[0]
+
+
+def _menu_opened():
+    """The Phone Hub menu asks for the pocket mode status each time it opens: have the phone bridge bring what the menu
+    shows (batteries, devices) up to date."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1)
+            s.connect(gbos_env.run_path("gb-phone-bridge.sock"))
+            s.sendall(b'{"t":"refresh"}\n')
+            s.recv(64)
+    except OSError:
+        pass
 
 
 _shutdown_lock = threading.Lock()
@@ -844,6 +846,8 @@ def handle_client(conn, addr, verbs=None):
             if how not in ("on", "off", "keep", "status"):
                 conn.sendall(b'{"error":"usage: POCKET on|off|keep|status"}\n')
             else:
+                if how == "status":
+                    _menu_opened()
                 line = _helper_cast("status" if how == "status" else f"pocket {how}")
                 if line is None:
                     st = "unreachable"

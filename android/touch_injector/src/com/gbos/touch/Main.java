@@ -379,12 +379,12 @@ public class Main {
             OutputStream out = s.getOutputStream();
             String line;
             while ((line = in.readLine()) != null) {
-                if ("laptop".equals(line.trim()) && s.getInetAddress().isLoopbackAddress()) {
+                if (("laptop".equals(line.trim()) || "laptop now".equals(line.trim())) && s.getInetAddress().isLoopbackAddress()) {
                     // The GBOS Cast app on this phone asks where the laptop is. No token: the answer is not secret,
                     // and only this phone can ask. What it gets is an address the helper trusts (one the laptop
                     // reached it from with the token, or a discovery reply signed with it), not whatever answered an
                     // open probe on this network.
-                    String ip = ShellCast.trustedLaptop();
+                    String ip = ShellCast.trustedLaptop(line.trim().endsWith(" now"));
                     out.write(("laptop " + (ip != null ? ip : "none") + "\n").getBytes("US-ASCII"));
                     out.flush();
                     continue;
@@ -405,7 +405,7 @@ public class Main {
                 ShellCast.updateHost(s.getInetAddress().getHostAddress(), false);
                 String v = p[1];
                 try {
-                    if (v.equals("ping")) { out.write("pong v64 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol applocal multipc appspull multipcnotifs offstagenotif offstagetakeover offstagephonetakeover netmove peerfind offstagemovetask desktopwindows widgetbind desktop300 desktopnav rightclick latency frameend desktopbare btdevices btnearby btcaseclosed dwidgetmove offstagepage quickshare\n".getBytes()); out.flush(); }
+                    if (v.equals("ping")) { out.write("pong v65 key fg close scroll cast rediscover privacy keyframe vwatch lockprompt vscreen osize agentport waitok phonesize pocket battery dnd ring unlock desktop tablet desktopshade desktophome audioroute mirrorportrait offstage2 offstageaudio offstagemulti offstagemodes offstagephonesize offstagephonedpi offstageallphonedpi files tlsunlock authdiscover applaptop tlscontrol applocal multipc appspull multipcnotifs offstagenotif offstagetakeover offstagephonetakeover netmove peerfind offstagemovetask desktopwindows widgetbind desktop300 desktopnav rightclick latency frameend desktopbare btdevices btnearby btcaseclosed dwidgetmove offstagepage quickshare slowidle\n".getBytes()); out.flush(); }
                     else if (v.equals("target") && p.length >= 3) {
                         if ("mirror".equals(p[2])) {
                             CONN_TARGET.set(1);

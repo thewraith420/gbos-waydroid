@@ -172,20 +172,8 @@ def _recv_exact(conn, n):
 class _PhoneFgClient:
     def __init__(self, gbos_env):
         self.gbos_env = gbos_env
-        self._sock = None
-        self._ip = None
-        self._token = None
-        self._has_close = False
         self._no_fg_until = 0.0
-        self._warned_no_fg = False
-
-    def _close(self):
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-            self._sock = None
+        self._up = None
 
     def _load_phone_creds(self):
         ip = ""
@@ -206,98 +194,31 @@ class _PhoneFgClient:
             pass
         return ip, tok
 
-    def _connect(self, ip, tok):
-        self._close()
-        s = None
-        try:
-            s = gbos_files_tls.control_connect(ip, tok, timeout=1.5)
-            s.sendall(f"{tok} ping\n".encode())
-            data = b""
-            while b"\n" not in data and len(data) < 2048:
-                chunk = s.recv(512)
-                if not chunk:
-                    break
-                data += chunk
-            reply = data.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
-            if reply.startswith("pong"):
-                if "fg" not in reply.split():
-                    s.close()
-                    self._no_fg_until = time.monotonic() + 30.0
-                    if not self._warned_no_fg:
-                        print("[gb-continuity] phone gb-touch.jar lacks 'fg' verb; re-arm phone to enable live sync", flush=True)
-                        self._warned_no_fg = True
-                    return False
-                self._sock = s
-                self._ip = ip
-                self._token = tok
-                self._has_close = "close" in reply.split()
-                self._warned_no_fg = False
-                print(f"[gb-continuity] connected to phone fg sensor at {ip} (close={self._has_close})", flush=True)
-                return True
-            s.close()
-        except OSError:
-            if s:
-                try:
-                    s.close()
-                except OSError:
-                    pass
-        return False
+    def _ask(self, cmds, answers=None):
+        """Answers over this process's one connection to the phone; [] if it can't be reached."""
+        ip, tok = self._load_phone_creds()
+        if not ip or not tok:
+            return []
+        return gbos_files_tls.control_line.ask(ip, tok, cmds, timeout=1.5, answers=answers)
 
     def poll(self):
         """Return foreground package name (str) or None if unavailable/home/locked."""
         if time.monotonic() < self._no_fg_until:
             return None
-        ip, tok = self._load_phone_creds()
-        if not ip or not tok:
-            self._close()
+        line = (self._ask(["fg"]) or [""])[0]
+        up = line.startswith("fg ")
+        if up != self._up:
+            self._up = up
+            print(f"[gb-continuity] phone fg sensor {'connected' if up else 'not answering'}", flush=True)
+        if not up:
+            self._no_fg_until = time.monotonic() + 5.0
             return None
-        if self._sock is None or ip != self._ip or tok != self._token:
-            if not self._connect(ip, tok):
-                return None
-        try:
-            self._sock.settimeout(1.5)
-            self._sock.sendall(f"{tok} fg\n".encode())
-            data = b""
-            while b"\n" not in data:
-                chunk = self._sock.recv(256)
-                if not chunk:
-                    raise OSError("eof")
-                data += chunk
-            line = data.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
-            if line.startswith("fg "):
-                pkg = line[3:].strip()
-                if pkg == OFFSTAGE_EMPTY:
-                    return OFFSTAGE_EMPTY
-                if pkg in IGNORED_PACKAGES:
-                    return None
-                if re.fullmatch(r"[A-Za-z0-9._-]{1,256}", pkg):
-                    return pkg
+        pkg = line[3:].strip()
+        if pkg == OFFSTAGE_EMPTY:
+            return OFFSTAGE_EMPTY
+        if pkg in IGNORED_PACKAGES or not re.fullmatch(r"[A-Za-z0-9._-]{1,256}", pkg):
             return None
-        except OSError:
-            self._close()
-            return None
-
-    def cast_status(self):
-        """Return ShellCast's one-line status using the existing touch connection, or ''."""
-        ip, tok = self._load_phone_creds()
-        if not ip or not tok:
-            return ""
-        if self._sock is None or ip != self._ip or tok != self._token:
-            if not self._connect(ip, tok):
-                return ""
-        try:
-            self._sock.settimeout(1.5)
-            self._sock.sendall(f"{tok} cast status\n".encode())
-            data = b""
-            while b"\n" not in data:
-                chunk = self._sock.recv(512)
-                if not chunk:
-                    raise OSError("eof")
-                data += chunk
-            return data.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
-        except OSError:
-            self._close()
-            return ""
+        return pkg
 
     def close_app(self, pkg):
         """Send the phone Home when an App Cast window showing pkg is closed - what you'd do with the phone in hand.
@@ -306,20 +227,11 @@ class _PhoneFgClient:
         else the phone's own), so the phone's screen is left alone when the app wasn't on it."""
         if not pkg or pkg in IGNORED_PACKAGES:
             return False
-        ip, tok = self._load_phone_creds()
-        if not ip or not tok:
+        # Key presses have no answer of their own; "ping" is there for its answer, so a dropped connection is noticed.
+        if not self._ask(["K 0 3 0", "K 1 3 0", "ping"], answers=1):
             return False
-        if self._sock is None or ip != self._ip or tok != self._token:
-            if not self._connect(ip, tok):
-                return False
-        try:
-            self._sock.settimeout(1.5)
-            self._sock.sendall(f"{tok} K 0 3 0\n{tok} K 1 3 0\n".encode())
-            print(f"[gb-continuity] App Cast closed -> sent Home to phone (was {pkg}; left running)", flush=True)
-            return True
-        except OSError:
-            self._close()
-            return False
+        print(f"[gb-continuity] App Cast closed -> sent Home to phone (was {pkg}; left running)", flush=True)
+        return True
 
 
 # ── Continuity Bridge Service ────────────────────────────────────────────────
@@ -344,6 +256,7 @@ class ContinuityBridge:
         self._override_pkg = None    # optional manual override for testing
         self._override_until = 0.0
         self._fg_client = _PhoneFgClient(gbos_env)
+        self._last_app = time.monotonic()    # when the phone last had an app in use
         self._open_pkg = None        # app the open cast window is showing (closed with the window)
         self._empty_polls = 0        # consecutive "Offstage display empty" answers
         self._no_close = False       # window closed because its app went back to the phone: don't stop it
@@ -547,7 +460,8 @@ class ContinuityBridge:
 
     def _poll_loop(self):
         while True:
-            time.sleep(0.8 if self._appcast_open else 2.0)
+            # Every question wakes the phone. After a minute with no app in use on it, ask less often.
+            time.sleep(0.8 if self._appcast_open else 2.0 if time.monotonic() - self._last_app < 60 else 5.0)
             with self._lock:
                 attached = self._conn is not None
                 ov_pkg = self._override_pkg if time.monotonic() < self._override_until else None
@@ -581,7 +495,13 @@ class ContinuityBridge:
             if ov_pkg is not None:
                 self._push_pkg(ov_pkg)
                 continue
+            if not now_open and os.path.exists(self.gbos_env.run_path("gb-pc-locked")):
+                self._push_pkg(None)        # nobody here to continue on: leave the phone alone until the unlock
+                self._last_app = time.monotonic()
+                continue
             pkg = self._fg_client.poll()
+            if pkg is not None:
+                self._last_app = time.monotonic()
             if pkg == OFFSTAGE_EMPTY:
                 # Only close once an app was actually seen in this window (self._open_pkg is not None):
                 # a freshly opened window can take 5-6 s to wake Offstage and cold-start its first app,

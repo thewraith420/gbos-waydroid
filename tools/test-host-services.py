@@ -65,7 +65,7 @@ t0 = time.monotonic()
 audio.set_windows(1, "test")
 t.join(3)
 check("a waiting phone link is answered within 100 ms", bool(res) and res[0][0] == "OK" and res[0][1] - t0 < 0.1, res)
-check("and got its sign of life meanwhile", b.recv(8) == b".")
+check("and got its sign of life meanwhile", b.recv(8) == b"w.")
 audio.set_windows(0, "test")
 
 os.makedirs(audio.OFFSTAGE_DIR, exist_ok=True)
@@ -84,6 +84,59 @@ viewer.kill()
 viewer.wait()
 time.sleep(0.6)
 check("a phone window that died is noticed", audio.desired_mode() is None, audio.desired_mode())
+
+# ---- audio relay: the slower sign of life only for a phone that agreed to it
+audio.LIFE_S, audio.LIFE_SLOW_S = 0.1, 5
+for agrees in (True, False):
+    a, b = socket.socketpair()
+    threading.Thread(target=audio.wait_for_window, args=(a,), daemon=True).start()
+    time.sleep(0.05)
+    if agrees:
+        b.sendall(audio.SLOW_OK)
+    time.sleep(0.8)
+    dots = b.recv(64).count(b".")
+    check("phone %s: %s signs of life" % (("agreed", "few") if agrees else ("did not agree", "all the")),
+          dots <= 2 if agrees else dots >= 6, dots)
+    b.close()
+
+# ---- one connection to the phone for all the small questions
+tls = audio.gbos_files_tls
+ends, asked = [], []
+
+
+def fake_connect(ip, token, timeout=2.0):
+    ours, phone = socket.socketpair()
+    ours.settimeout(timeout)
+    ends.append(phone)
+
+    def answer():
+        for raw in phone.makefile("rb"):
+            cmd = raw.decode().split(" ", 1)[1].strip()
+            asked.append(cmd)
+            if cmd.startswith("K "):
+                continue
+            if cmd != "unknown":
+                phone.sendall(("re:" + cmd + "\n").encode())
+    threading.Thread(target=answer, daemon=True).start()
+    return ours
+
+
+tls.control_connect = fake_connect
+tls.drain = lambda s: True              # the real one looks for TLS records; the next case covers a dead connection
+line = tls.ControlLine()
+got = [line.ask("ip", "t", ["battery"]), line.ask("ip", "t", ["dnd status", "fg"]),
+       line.ask("ip", "t", ["K 0", "K 1", "ping"], answers=1)]
+check("answers in order", got == [["re:battery"], ["re:dnd status", "re:fg"], ["re:ping"]], got)
+check("all over one connection", len(ends) == 1, len(ends))
+ends[0].shutdown(socket.SHUT_RDWR)
+got = line.ask("ip", "t", ["battery"])
+check("asked again on a new connection when the phone dropped it", got == ["re:battery"] and len(ends) == 2, (got, len(ends)))
+got = line.ask("ip", "t", ["fg", "unknown"], timeout=0.3)
+check("a command the phone does not know: the others are answered", got == ["re:fg"], got)
+got = line.ask("ip", "t", ["battery"])
+check("and no late answer gets mixed up", got == ["re:battery"] and len(ends) == 3, (got, len(ends)))
+line.ask("ip2", "t", ["battery"])
+check("another address: another connection", len(ends) == 4, len(ends))
 
 # ---- link daemon: what GBOS may ask for
 daemon = load("link_daemon", os.path.join(PH, "gb-link-daemon.py"))

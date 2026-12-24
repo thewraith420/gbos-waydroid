@@ -4,12 +4,13 @@ TLS control channel.
 Runs inside gb-phone-bridge (it already has the GLib main loop and knows when the phone is connected), so it works
 with GBOS shut down, like the notifications:
 
-* Battery: polled once a minute while the phone is connected; written to $GB_RUN/gb-phone-battery ("82 charging" /
+* Battery: polled once a minute while the phone is connected (every 2 minutes while this PC is locked); written to $GB_RUN/gb-phone-battery ("82 charging" /
   "15 discharging") for the GNOME extension and link daemon, and a GNOME notification when it drops to
   GB_LOW_BATTERY % (default 15) while not charging, once per discharge.
 * Bluetooth devices: the battery of whatever is connected to the phone (watch, earbuds...), and of Fast Pair earbuds
-  whose case is near it, open (helper v60) or closed (v61), polled every 10 s (a case is not open for long) and written as JSON to
-  $GB_RUN/gb-phone-devices for the battery panel in the Phone Hub menu (helper v59 "btdevices").
+  whose case is near it, open (helper v60) or closed (v61), polled every 30 s and whenever the Phone Hub menu opens,
+  not while this PC is locked, and written as JSON to $GB_RUN/gb-phone-devices for the battery panel in that menu
+  (helper v59 "btdevices").
 * Do Not Disturb sync (the "Sync Do Not Disturb" switch in the Phone Hub menu, i.e. no ~/.config/gbos/dnd-sync-off;
   GB_DND_SYNC=0 turns it off for good): GNOME's Do Not Disturb (org.gnome.desktop.notifications
   show-banners = false) and the phone's (zen mode) follow each other. Whichever side changed since the last sync wins.
@@ -51,18 +52,9 @@ def helper(ip, cmd, timeout=3.0):
         token = open(os.path.join(gbos_env.STATE, "agent-token")).read().strip()
     except OSError:
         return ""
-    try:
-        with gbos_files_tls.control_connect(ip, token, timeout=timeout) as s:
-            s.sendall(f"{token} {cmd}\n".encode())
-            data = b""
-            while b"\n" not in data:
-                chunk = s.recv(512)
-                if not chunk:
-                    break
-                data += chunk
-        return data.decode("utf-8", "replace").strip()
-    except OSError:
+    if not ip or not token:
         return ""
+    return (gbos_files_tls.control_line.ask(ip, token, [cmd], timeout) or [""])[0]
 
 
 def _kv(line):
@@ -70,8 +62,10 @@ def _kv(line):
 
 
 class PhoneExtras:
-    def __init__(self, phone_ip, log):
-        """phone_ip(): the connected phone's address, or None; log(str)."""
+    def __init__(self, phone_ip, log, locked=lambda: False):
+        """phone_ip(): the connected phone's address, or None; log(str); locked(): this PC's screen is locked."""
+        self.locked = locked
+        self._now = threading.Event()   # ask everything now
         self.phone_ip = phone_ip
         self.log = log
         self.low_warned = False
@@ -84,6 +78,10 @@ class PhoneExtras:
 
     def start(self):
         threading.Thread(target=self._loop, name="gb-phone-extras", daemon=True).start()
+
+    def refresh(self):
+        """Ask the phone everything now: the Phone Hub menu opened, or this PC was unlocked."""
+        self._now.set()
 
     # ---- GNOME side (main loop)
     def _gnome_dnd(self):
@@ -116,11 +114,13 @@ class PhoneExtras:
 
     # ---- poll loop (worker thread)
     def _loop(self):
-        last_battery = last_dnd = 0.0
+        last_battery = last_dnd = last_devices = 0.0
         seen = time.time()          # treat start-up as "just seen", so a laptop booted without the phone isn't locked
         locked_for_absence = False
         while True:
-            time.sleep(10)
+            if self._now.wait(10):
+                self._now.clear()
+                last_battery = last_dnd = last_devices = 0.0
             ip = self.phone_ip()
             if not ip:
                 self.synced_dnd = None              # resync from scratch on the next connection
@@ -133,14 +133,17 @@ class PhoneExtras:
             locked_for_absence = False
             if time.time() < self.unsupported_until:
                 continue
-            if time.time() - last_battery >= 60:
+            locked = self.locked()
+            if time.time() - last_battery >= (120 if locked else 60):
                 last_battery = time.time()
                 if not self._battery(ip):
                     self.unsupported_until = time.time() + 600
                     continue
-            if time.time() >= self.devices_unsupported_until and not self._devices(ip):
-                self.devices_unsupported_until = time.time() + 600     # a helper older than v59 never answers
-            if self.gnome is not None and time.time() - last_dnd >= 30:
+            if not locked and time.time() - last_devices >= 30 and time.time() >= self.devices_unsupported_until:
+                last_devices = time.time()
+                if not self._devices(ip):
+                    self.devices_unsupported_until = time.time() + 600     # a helper older than v59 never answers
+            if self.gnome is not None and time.time() - last_dnd >= (120 if locked else 30):
                 last_dnd = time.time()
                 if dnd_sync_on():
                     self._dnd_poll(ip)
