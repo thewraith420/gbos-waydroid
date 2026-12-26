@@ -2,7 +2,7 @@
 """gb-offstage-viewer.py — Native GTK4 + GStreamer viewer for standalone Offstage apps.
 
 Receives an H.264 stream pushed by OffstageStream (`gb-touch.jar`) on a local TCP port and
-renders it via `appsrc ! h264parse ! avdec_h264 ! videoconvert ! gtk4paintablesink` inside a
+renders it via `appsrc ! h264parse ! vah264dec (or avdec_h264) ! videoconvert ! gtk4paintablesink` inside a
 resizable GTK4 window, while Display 0 Mirror Mode stays open in its own portrait window.
 
 Also maintains a single-instance Unix control socket at `$GB_RUN/gb-offstage-viewer.sock`
@@ -496,6 +496,9 @@ class TouchConn:
             self._close_locked()
 
 
+# Exists: decode video in software even if this PC's graphics chip can (make_decoder). GB_HW_DECODE=0 does the same.
+HW_DECODE_OFF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "gbos",
+                             "hw-decode-off")
 LATENCY_FLAG = os.path.expanduser("~/.config/gbos/latency-stats")
 LATENCY_LOG = os.path.join(gbos_env.STATE, "latency.log")
 NOTE_ID = b"GBOS-FRAME-TIME1"      # the phone's timing note after each frame (OffstageStream.timingNote)
@@ -515,7 +518,7 @@ class LatencyStats:
       encode   capture -> sent, on the phone (composition + hardware encoder)
       wifi     sent -> its last byte here (latency plus the time to carry the frame's bytes)
       parser   here -> into the decoder (h264parse holding the frame)
-      decode   into -> out of avdec_h264
+      decode   into -> out of the decoder
       convert  videoconvert, just before the frame goes to GTK (GTK then shows it at its next screen refresh)
       total    capture -> decoded, on one clock
     """
@@ -684,12 +687,225 @@ class LatencyStats:
         self.closed = True
 
 
-def build_gst_pipeline():
+SPS_START, NAL_START = b"\0\0\1\x67", b"\0\0\1"
+
+
+def sps_two_frames(nal):
+    """A stream header (SPS, without its start code) that declares room for one stored frame, changed to two; any other
+    comes back as it was. Pixel phones declare one, and GStreamer's hardware decoders then keep every picture until the
+    next one arrives: a frame late, and the last change before a pause not shown at all (FOUND 2026-12-24)."""
+    bits, zeros = [], 0
+    for n, b in enumerate(nal):
+        if zeros >= 2 and b == 3:       # an escape byte, not part of the content
+            zeros = 0
+            continue
+        zeros = zeros + 1 if b == 0 else 0
+        if n:
+            bits += [(n, 7 - k) for k in range(8)]
+    pos = 0
+
+    def u(n):
+        nonlocal pos
+        v = 0
+        for _ in range(n):
+            byte, bit = bits[pos]
+            v = v * 2 + (nal[byte] >> bit & 1)
+            pos += 1
+        return v
+
+    def ue():
+        n = 0
+        while not u(1):
+            n += 1
+        return (1 << n) - 1 + u(n)
+
+    try:
+        profile = u(8)
+        u(16)                           # constraints, level
+        ue()
+        if profile in (100, 110, 122, 244):
+            if ue() == 3:
+                u(1)
+            ue()
+            ue()
+            u(1)
+            if u(1):                    # scaling lists: not seen from a phone
+                return nal
+        ue()
+        order = ue()
+        if order == 1:
+            return nal
+        if order == 0:
+            ue()
+        ue()                            # reference frames
+        u(1)
+        ue()                            # size
+        ue()
+        if not u(1):
+            u(1)
+        u(1)
+        if u(1):                        # cropping
+            for _ in range(4):
+                ue()
+        if not u(1):                    # no VUI
+            return nal
+        if u(1) and u(8) == 255:
+            u(32)
+        if u(1):
+            u(1)
+        if u(1):
+            u(4)
+            if u(1):
+                u(24)                   # colours
+        if u(1):
+            ue()
+            ue()
+        if u(1):
+            u(65)                       # timing
+        if u(1) or u(1):                # HRD
+            return nal
+        u(1)
+        if not u(1):                    # no bitstream restrictions
+            return nal
+        u(1)
+        for _ in range(5):
+            ue()
+        at = pos
+        if ue() != 1:                   # max_dec_frame_buffering
+            return nal
+        byte, bit = bits[at + 2]        # 1 is written 010, 2 is 011
+        out = bytearray(nal)
+        out[byte] |= 1 << bit
+        return bytes(out)
+    except IndexError:
+        return nal
+
+
+class HeaderFix:
+    """sps_two_frames for a stream arriving in pieces."""
+
+    def __init__(self):
+        self.held = b""
+
+    def feed(self, data):
+        if self.held:
+            data = self.held + data
+            self.held = b""
+        out, done = [], 0
+        while True:
+            i = data.find(SPS_START, done)
+            if i < 0:
+                break
+            i += 3
+            j = data.find(NAL_START, i)
+            if j < 0:                           # the rest of it is in the next piece (the phone sends more right away)
+                if len(data) - i < 1024:
+                    data, self.held = data[:i - 3], data[i - 3:]
+                break
+            out += [data[done:i], sps_two_frames(data[i:j])]
+            done = j
+        if not self.held:
+            for n in (3, 2, 1):                 # a start code cut in two
+                if data.endswith(SPS_START[:n]):
+                    data, self.held = data[:-n], data[-n:]
+                    break
+        if not out:
+            return data
+        out.append(data[done:])
+        return b"".join(out)
+
+
+def make_decoder(hardware=True):
+    """The H.264 decoder: the graphics chip's (VA-API, Intel and AMD) if this PC has one that opens, else software.
+    The hardware one turns the picture into RGB on the chip and leaves it in graphics memory (DMABuf) for GTK, so
+    videoconvert, which passes that through, and the processor never touch it. (GTK 4.18 would take the decoder's own
+    format too, but shows it with the wrong colour standard: a slight tint.) Where GTK cannot take a DMABuf the RGB
+    picture is copied out instead."""
+    if hardware and os.environ.get("GB_HW_DECODE", "1") != "0" and not os.path.exists(HW_DECODE_OFF):
+        dec = _hardware_decoder()
+        if dec is not None:
+            return dec
+    dec = Gst.ElementFactory.make("avdec_h264", "dec")
+    if dec is not None:
+        dec.set_property("max-threads", 2)
+        Gst.util_set_object_arg(dec, "thread-type", "slice")
+    return dec
+
+
+def _hardware_decoder():
+    dec, post, rgb = (Gst.ElementFactory.make(n) for n in ("vah264dec", "vapostproc", "capsfilter"))
+    if not all((dec, post, rgb)):
+        return None
+    formats = []
+    caps = post.get_static_pad("src").get_pad_template_caps()
+    for n in range(caps.get_size()):
+        if caps.get_features(n).contains("memory:DMABuf"):
+            found = re.search(r"drm-format=\(string\)(\{[^}]*\}|[^,;]+)", caps.get_structure(n).to_string())
+            formats += [f for f in re.split(r"[{}, ]+", found.group(1)) if f[:4] in ("XR24", "XB24", "AR24", "AB24")] \
+                if found else []
+    want = "video/x-raw,format=(string){ BGRx, RGBx, BGRA, RGBA }"
+    if formats:
+        want = "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=(string){ %s }; %s" % (", ".join(formats), want)
+    rgb.set_property("caps", Gst.Caps.from_string(want))
+    # Hand out each frame at once: a decoder may hold frames back in case later ones belong before them, and the phone
+    # never sends such frames.
+    Gst.util_set_object_arg(dec, "compliance", "flexible")
+    box = Gst.Bin.new("dec")
+    for el in (dec, post, rgb):
+        box.add(el)
+    if not (dec.link(post) and post.link(rgb)):
+        return None
+    box.add_pad(Gst.GhostPad.new("sink", dec.get_static_pad("sink")))
+    box.add_pad(Gst.GhostPad.new("src", rgb.get_static_pad("src")))
+    opens = box.set_state(Gst.State.READY) != Gst.StateChangeReturn.FAILURE
+    box.set_state(Gst.State.NULL)
+    return box if opens else None
+
+
+def is_hardware(dec):
+    return isinstance(dec, Gst.Bin)
+
+
+def watch_for_lag(dec, on_lag, frames=90):
+    """Call on_lag (from the video thread) if the decoder keeps pictures back: each must be out before the next goes in.
+    Looks at a stream's first frames only."""
+    state = {"in": 0, "out": 0, "late": 0}
+
+    def going_in(pad, _info):
+        state["late"] = state["late"] + 1 if state["in"] > state["out"] else 0
+        state["in"] += 1
+        if state["late"] >= 20:
+            on_lag()
+        return Gst.PadProbeReturn.REMOVE if state["late"] >= 20 or state["in"] >= frames else Gst.PadProbeReturn.OK
+
+    def coming_out(_pad, _info):
+        state["out"] += 1
+        return Gst.PadProbeReturn.OK if state["in"] < frames else Gst.PadProbeReturn.REMOVE
+
+    dec.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, going_in)
+    dec.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, coming_out)
+
+
+def use_software_decoder(pipeline):
+    """Swap the hardware decoder of a pipeline that failed; the sink, and so the window's picture, stays. The picture
+    returns with the phone's next keyframe."""
+    pipeline.set_state(Gst.State.NULL)
+    old, parse, queue = (pipeline.get_by_name(n) for n in ("dec", "parse", "q"))
+    pipeline.remove(old)                        # unlinks it too
+    dec = make_decoder(hardware=False)
+    pipeline.add(dec)
+    if not (parse.link(dec) and dec.link(queue)):
+        raise RuntimeError("Failed linking the software decoder")
+    pipeline.set_state(Gst.State.PLAYING)
+    return dec
+
+
+def build_gst_pipeline(hardware=True):
     """Create the GStreamer pipeline feeding GTK4's Paintable sink."""
     pipeline = Gst.Pipeline.new("gb-offstage")
     appsrc = Gst.ElementFactory.make("appsrc", "src")
     parse = Gst.ElementFactory.make("h264parse", "parse")
-    dec = Gst.ElementFactory.make("avdec_h264", "dec")
+    dec = make_decoder(hardware)
     queue = Gst.ElementFactory.make("queue", "q")
     conv = Gst.ElementFactory.make("videoconvert", "conv")
     sink = Gst.ElementFactory.make("gtk4paintablesink", "sink")
@@ -702,8 +918,6 @@ def build_gst_pipeline():
     appsrc.set_property("do-timestamp", False)
     appsrc.set_property("format", Gst.Format.TIME)
     parse.set_property("config-interval", -1)
-    dec.set_property("max-threads", 2)
-    Gst.util_set_object_arg(dec, "thread-type", "slice")
     queue.set_property("max-size-buffers", 1)
     queue.set_property("max-size-bytes", 0)
     queue.set_property("max-size-time", 0)
@@ -787,12 +1001,18 @@ class OffstageViewerApp(Adw.Application):
     def do_activate(self):
         self.pipeline, self.appsrc, sink = build_gst_pipeline()
         self.paintable = sink.get_property("paintable")
+        bus = self.pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::error", self._on_video_error)
+        dec = self.pipeline.get_by_name("dec")
+        print(f"[gb-offstage-viewer] video decoder: {'hardware' if is_hardware(dec) else 'software'}", flush=True)
+        if is_hardware(dec):
+            watch_for_lag(dec, lambda: GLib.idle_add(self._drop_hardware_decoder, "it holds pictures back"))
         if LatencyStats.wanted():
             self.lat = LatencyStats(self.sid, self.ctl_conn)
-            dec = self.pipeline.get_by_name("dec")
+            self._time_decoder(dec)
             conv = self.pipeline.get_by_name("conv")
-            for el, pad, cb in ((dec, "sink", self.lat.on_decoder_in), (dec, "src", self.lat.on_decoder_out),
-                                (conv, "sink", self.lat.on_convert_in), (sink, "sink", self.lat.on_sink_in)):
+            for el, pad, cb in ((conv, "sink", self.lat.on_convert_in), (sink, "sink", self.lat.on_sink_in)):
                 el.get_static_pad(pad).add_probe(Gst.PadProbeType.BUFFER, cb)
             print(f"[gb-offstage-viewer] latency stats on: {LATENCY_LOG}", flush=True)
 
@@ -887,6 +1107,31 @@ class OffstageViewerApp(Adw.Application):
         self.win.present()
         self.resize_timer = GLib.timeout_add(300, self._poll_resize)
         threading.Thread(target=self._start_remote_offstage, daemon=True).start()
+
+    def _time_decoder(self, dec):
+        for pad, cb in (("sink", self.lat.on_decoder_in), ("src", self.lat.on_decoder_out)):
+            dec.get_static_pad(pad).add_probe(Gst.PadProbeType.BUFFER, cb)
+
+    def _on_video_error(self, _bus, msg):
+        err, _debug = msg.parse_error()
+        print(f"[gb-offstage-viewer] video error from {msg.src.get_name()}: {err.message}", flush=True)
+        self._drop_hardware_decoder("it failed")
+
+    def _check_picture(self):
+        """Some time after the first video data: a hardware decoder that shows nothing has failed without saying so."""
+        if self.paintable.get_intrinsic_width() <= 0:
+            self._drop_hardware_decoder("no picture from it")
+        return False
+
+    def _drop_hardware_decoder(self, why):
+        if self.closing or not is_hardware(self.pipeline.get_by_name("dec")):
+            return False
+        print(f"[gb-offstage-viewer] hardware decoder: {why}; using software for this window", flush=True)
+        dec = use_software_decoder(self.pipeline)
+        if self.lat is not None:
+            self.lat.new_stream()
+            self._time_decoder(dec)
+        return False
 
     def _on_paintable_size_changed(self, paintable):
         iw = paintable.get_intrinsic_width()
@@ -1417,6 +1662,7 @@ class OffstageViewerApp(Adw.Application):
             conn.settimeout(2.0)
             if self.lat is not None:
                 self.lat.new_stream()
+            header = HeaderFix()
             while not self.closing:
                 try:
                     data = conn.recv(131072)
@@ -1428,11 +1674,15 @@ class OffstageViewerApp(Adw.Application):
                     break
                 if self.lat is not None:
                     self.lat.feed(data)
+                data = header.feed(data)
+                if not data:
+                    continue
                 buf = Gst.Buffer.new_wrapped(data)
                 if self.appsrc is not None:
                     self.appsrc.emit("push-buffer", buf)
                 if not self.first_frame_seen:
                     self.first_frame_seen = True
+                    GLib.timeout_add(4000, self._check_picture)
                     if self.return_home:
                         threading.Thread(target=self._delayed_mirror_home, daemon=True).start()
             try:
@@ -1636,11 +1886,22 @@ def run_self_test():
         loader.write(svg)
         loader.close()
         assert loader.get_pixbuf() is not None
-    pipe, _src, sink = build_gst_pipeline()
+    pipe, _src, sink = build_gst_pipeline()     # whichever decoder this PC gets
     assert sink.get_property("paintable") is not None
+    pipe.set_state(Gst.State.NULL)
+    pipe, _src, sink = build_gst_pipeline(hardware=False)
     assert "Slice" in str(pipe.get_by_name("dec").get_property("thread-type"))
     assert pipe.get_by_name("q").get_property("max-size-buffers") == 1
     pipe.set_state(Gst.State.NULL)
+
+    pixel = bytes.fromhex("67640032acb40220096f2f35010101078a1550")      # a Pixel 7's header, 1080x2400
+    fixed = pixel[:-1] + b"\x70"
+    assert sps_two_frames(pixel) == fixed and sps_two_frames(fixed) == fixed
+    assert sps_two_frames(b"\x67\x64") == b"\x67\x64"
+    stream = b"\0\0\0\1" + pixel + b"\0\0\0\1\x68\xee\0\0\0\1\x65picture\x80"
+    for cut in range(len(stream) + 1):
+        fix = HeaderFix()
+        assert fix.feed(stream[:cut]) + fix.feed(stream[cut:]) == stream.replace(pixel, fixed), cut
 
     tq = collections.deque()
     for cmd in ("D 0 1 2", "M 0 3 4", "M 0 5 6", "M 0 7 8", "U 0 7 8"):
