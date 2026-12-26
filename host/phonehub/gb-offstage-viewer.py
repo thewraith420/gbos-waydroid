@@ -1890,7 +1890,7 @@ def run_self_test():
     assert sink.get_property("paintable") is not None
     pipe.set_state(Gst.State.NULL)
     pipe, _src, sink = build_gst_pipeline(hardware=False)
-    assert "Slice" in str(pipe.get_by_name("dec").get_property("thread-type"))
+    assert int(pipe.get_by_name("dec").get_property("thread-type")) == 2      # slice
     assert pipe.get_by_name("q").get_property("max-size-buffers") == 1
     pipe.set_state(Gst.State.NULL)
 

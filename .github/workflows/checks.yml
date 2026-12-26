@@ -1,0 +1,84 @@
+# Runs on every push to main and every pull request. Needs no secrets, keys, phone or Googlebook image.
+# The same checks run on your own PC: see "Checks" in docs/RELEASING.md.
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  files:
+    name: Private data and syntax
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Nothing private or third-party in the tree
+        run: tools/scrub.sh
+      - name: Syntax of every script and data file
+        if: always()
+        run: python3 tools/check-syntax.py
+
+  tests:
+    name: Tests on ${{ matrix.os }}
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ["debian:13", "ubuntu:26.04"]
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install what the Phone Hub needs
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends ca-certificates git gcc libc6-dev openssl procps python3 \
+            python3-cryptography python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-gstreamer-1.0 gstreamer1.0-gtk4 \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-bad gstreamer1.0-libav librsvg2-common
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Phone Hub services
+        run: python3 tools/test-host-services.py
+      - name: Phone window
+        if: always()
+        run: python3 host/phonehub/gb-offstage-viewer.py --self-test
+      - name: Installer add-ons
+        if: always()
+        run: tools/test-addons-plan.sh
+      - name: Display size parser
+        if: always()
+        run: tools/test-input-bridge-parse.sh
+      - name: Zygote stub
+        if: always()
+        run: |
+          gcc -Wall -Werror -O2 -o /tmp/gb-zygote-stub native/gb-zygote-stub.c
+          python3 tools/test-zygote-stub.py /tmp/gb-zygote-stub
+
+  android:
+    name: Android parts compile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gbos-check
+          key: gbos-check-${{ hashFiles('sources.lock') }}
+      - name: Compile the phone helper, GBOS Cast and the image's apps
+        run: PATH="$JAVA_HOME_21_X64/bin:$PATH" tools/check-java.sh

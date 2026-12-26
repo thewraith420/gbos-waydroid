@@ -275,4 +275,4 @@ sha256).
 | [`host/`](host) | services on the PC, the phone windows and the GNOME extension |
 | [`android/`](android) | sources of the Android apps and the phone helper |
 | [`native/`](native), [`kernel/`](kernel/README.md), [`gpu/`](gpu/README.md) | native helpers, optional kernel add-ons, optional hybrid-GPU mode |
-| [`tools/`](tools) | `scrub.sh` (run before any commit) and the release script |
+| [`tools/`](tools) | `scrub.sh` (run before any commit), the checks GitHub runs on every push, and the release script |

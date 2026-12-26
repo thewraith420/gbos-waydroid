@@ -24,3 +24,20 @@ download, and the Android binaries are reproducible. Rebuilding gives identical 
 binary was linked with host `gcc`, so only the download can be checked against `prebuilt.sha256`, not rebuilt.
 
 `VERSION` holds the release name. Bump it first.
+
+## Checks
+
+GitHub runs these on every push to `main` and on every pull request ([checks.yml](../.github/workflows/checks.yml)), the
+tests on both Debian 13 and Ubuntu 26.04. To run them yourself:
+
+| Command | What it checks |
+|---|---|
+| `tools/scrub.sh` | nothing private or third-party in the tree; on your own PC it also uses your `~/.config/gbos-scrub-extra`, which GitHub does not have, so still run it before you commit |
+| `tools/check-syntax.py` | every shell, Python, JavaScript, XML and JSON file parses |
+| `tools/check-java.sh` | the phone helper, GBOS Cast and the image's apps compile (downloads about 200 MB the first time) |
+| `tools/test-host-services.py` | how the Phone Hub services handle failures |
+| `host/phonehub/gb-offstage-viewer.py --self-test` | the phone window's video, pointer and key handling |
+| `tools/test-addons-plan.sh`, `tools/test-input-bridge-parse.sh`, `tools/test-zygote-stub.py` | the installer's add-on choices, the display size parser, the zygote stub (build it first) |
+
+They need no phone and no Googlebook image, so they say nothing about video on a real graphics chip, the phone link
+itself or GBOS starting up: try those on a real PC before a release.
