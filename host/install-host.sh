@@ -162,6 +162,48 @@ fetch_frida_server() {
     say "frida-server verified and cached: $bin"
 }
 
+# Starting GBOS announces every device of the PC again (its init regenerates the device events). libcamera aborts all of
+# WirePlumber, the audio service, when it sees the same camera twice, so the PC's sound dropped out at every GBOS start
+# (MEASURED 2026-12-27: 1356 events in 0.2 s, WirePlumber gone 1.3 s later; with this setting it kept running). Turn its
+# libcamera part off, but only where every camera is a USB webcam: those work through V4L2 as well, while the built-in
+# camera of some newer laptops needs libcamera. GB_TEST_ROOT is for tools/test-camera-setting.sh.
+camera_setting() {   # camera_setting add|remove
+    local conf="${XDG_CONFIG_HOME:-$HOME/.config}/wireplumber" root="${GB_TEST_ROOT:-}" want=0 changed="" f v text
+    [ -n "$STAGE" ] && conf="$STAGE/wireplumber"
+    f="$conf/wireplumber.conf.d/60-gbos-no-libcamera.conf"
+    if [ "$1" = add ] && grep -qs 'monitor\.libcamera' "$root/usr/share/wireplumber/wireplumber.conf" "$root/etc/wireplumber/wireplumber.conf"; then
+        for v in "$root"/sys/class/video4linux/*; do
+            [ -e "$v/device" ] || continue                       # a virtual camera (v4l2loopback) or no camera at all
+            if [ "$(basename "$(readlink -f "$v/device/driver")")" = uvcvideo ]; then want=1; else want=0; break; fi
+        done
+        # someone who set this by hand keeps their own choice
+        if grep -rqs --exclude="${f##*/}" 'monitor\.libcamera' "$conf/wireplumber.conf.d" "$root/etc/wireplumber/wireplumber.conf.d"; then want=0; fi
+    fi
+    text='# Starting GBOS announces every device of this PC again. libcamera stops the whole audio service when it sees the same
+# camera announced twice ("Trying to register a camera with a duplicated ID"), so sound drops out at every GBOS start.
+# USB webcams keep working through V4L2. Delete this file to undo, then: systemctl --user restart wireplumber
+wireplumber.profiles = {
+  main = {
+    monitor.libcamera = disabled
+  }
+}'
+    if [ "$want" = 1 ]; then
+        if [ "$(cat "$f" 2>/dev/null)" != "$text" ]; then
+            install -d "${f%/*}"
+            printf '%s\n' "$text" > "$f"
+            changed="audio service: its libcamera part is off, so starting GBOS does not interrupt the sound ($f)"
+        fi
+    elif [ -e "$f" ]; then
+        rm -f "$f"
+        rmdir "$conf/wireplumber.conf.d" "$conf" 2>/dev/null || true      # only when nothing else is in there
+        changed="audio service: its libcamera part is back on (removed $f)"
+    fi
+    [ -n "$changed" ] || return 0
+    say "$changed"
+    if [ "$START" = 1 ]; then ctl --user try-restart wireplumber.service || true
+    else say "it takes effect at the next login"; fi
+}
+
 do_phonehub() {
     PREFIX="${PREFIX:-${XDG_DATA_HOME:-$HOME/.local/share}/gbos}"
     local PH="$PREFIX/phonehub" udir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user" u
@@ -185,6 +227,7 @@ do_phonehub() {
         ctl --user daemon-reload
         rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/com.gbos.QuickShare.desktop" \
               "${XDG_DATA_HOME:-$HOME/.local/share}/nautilus-python/extensions/gb-quickshare.py"
+        camera_setting remove
         say "services removed. Left in place (delete by hand if you want them gone): $PH, ~/.config/gbos, ~/.cache/gbos"
         return 0
     fi
@@ -258,6 +301,8 @@ do_phonehub() {
         echo "GB_INTEGRATION_ONLY=1" >> "$cfg"
         say "recorded GNOME Integration mode in $cfg"
     fi
+
+    if [ "$INTEGRATION" = 1 ]; then camera_setting remove; else camera_setting add; fi      # only GBOS starting needs it
 
     ctl --user daemon-reload
     if [ "$START" = 1 ]; then

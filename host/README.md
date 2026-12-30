@@ -50,6 +50,10 @@ The Phone Hub part copies itself to `~/.local/share/gbos/phonehub`, builds a Pyt
 `sources.lock`, installs the units into `~/.config/systemd/user` and starts them. `--no-start` only enables them.
 Remove with `--remove`.
 
+With full GBOS, and only when every camera of the PC is a USB webcam, it also turns off WirePlumber's libcamera part
+(`~/.config/wireplumber/wireplumber.conf.d/60-gbos-no-libcamera.conf`): GBOS announces the PC's devices again as it
+starts, and libcamera then crashed the audio service. A `monitor.libcamera` setting of your own is left alone.
+
 ## Configuration
 
 Nothing needs configuring: the container address comes from the DHCP lease Waydroid's `dnsmasq` hands out (asking

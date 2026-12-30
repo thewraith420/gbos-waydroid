@@ -59,6 +59,9 @@ jobs:
       - name: Installer add-ons
         if: always()
         run: tools/test-addons-plan.sh
+      - name: Installer camera setting
+        if: always()
+        run: tools/test-camera-setting.sh
       - name: Display size parser
         if: always()
         run: tools/test-input-bridge-parse.sh

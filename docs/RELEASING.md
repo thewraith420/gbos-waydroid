@@ -37,7 +37,7 @@ tests on both Debian 13 and Ubuntu 26.04. To run them yourself:
 | `tools/check-java.sh` | the phone helper, GBOS Cast and the image's apps compile (downloads about 200 MB the first time) |
 | `tools/test-host-services.py` | how the Phone Hub services handle failures |
 | `host/phonehub/gb-offstage-viewer.py --self-test` | the phone window's video, pointer and key handling |
-| `tools/test-addons-plan.sh`, `tools/test-input-bridge-parse.sh`, `tools/test-zygote-stub.py` | the installer's add-on choices, the display size parser, the zygote stub (build it first) |
+| `tools/test-addons-plan.sh`, `tools/test-camera-setting.sh`, `tools/test-input-bridge-parse.sh`, `tools/test-zygote-stub.py` | the installer's add-on choices and its camera setting, the display size parser, the zygote stub (build it first) |
 
 They need no phone and no Googlebook image, so they say nothing about video on a real graphics chip, the phone link
 itself or GBOS starting up: try those on a real PC before a release.
