@@ -72,7 +72,7 @@ final class CastControl {
     }
 
     /** Whether anything listens where the helper does. */
-    private static boolean helperListening() {
+    static boolean helperListening() {
         try (Socket s = new Socket()) {
             s.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), Discovery.HELPER_PORT), 500);
             return true;
@@ -128,24 +128,45 @@ final class CastControl {
 
     /**
      * Have the laptop start the helper again, switching wireless debugging on for it if needed (the laptop switches it
-     * off again when it is done; we do if it fails). True if the helper is armed.
+     * off again when it is done; we do if it had nothing to do or failed). True if the helper is armed. One at a time:
+     * a caller that had to wait for another gets that one's helper.
      */
     static boolean rearm(Context c, String host) {
         if (c.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) != PackageManager.PERMISSION_GRANTED)
             return false;
+        boolean waited = !REARM.tryLock();
+        if (waited) REARM.lock();
+        try {
+            boolean armed = (waited && helper(c, "cast status") != null) || rearmNow(c, host);
+            if (armed) PhoneBridge.kick();
+            return armed;
+        } finally {
+            REARM.unlock();
+        }
+    }
+
+    private static final java.util.concurrent.locks.ReentrantLock REARM = new java.util.concurrent.locks.ReentrantLock();
+
+    /** The PC's answer to the last re-arm. */
+    static volatile String rearmReply = "";
+
+    private static boolean rearmNow(Context c, String host) {
         boolean weEnabled = false;
         boolean armed = false;
+        boolean pcSwitchedOff = false;
+        rearmReply = "";
         try {
             if (Settings.Global.getInt(c.getContentResolver(), "adb_wifi_enabled", 0) != 1) {
                 Settings.Global.putInt(c.getContentResolver(), "adb_wifi_enabled", 1);
                 weEnabled = true;
                 Thread.sleep(1500);     // let adbd bind before the laptop scans for it
             }
-            String rep = MainActivity.askRearm(c, host, "REARM", 90000);
-            armed = rep.startsWith("OK") || rep.startsWith("ALREADY_ARMED");
+            String rep = rearmReply = MainActivity.askRearm(c, host, "REARM", 90000);
+            pcSwitchedOff = rep.startsWith("OK");
+            armed = pcSwitchedOff || rep.startsWith("ALREADY_ARMED");
         } catch (Exception ignored) {
         }
-        if (!armed && weEnabled) {
+        if (!pcSwitchedOff && weEnabled) {
             try { Settings.Global.putInt(c.getContentResolver(), "adb_wifi_enabled", 0); }
             catch (Exception ignored) { }
         }

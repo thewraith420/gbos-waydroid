@@ -391,7 +391,8 @@ public class MainActivity extends Activity {
                     Thread.sleep(1500);     // let adbd bind before the laptop scans for it
                 }
                 reply = ask(host, "REARM");
-                if (weEnabled && !reply.startsWith("OK") && !reply.startsWith("ALREADY_ARMED")) {
+                if (reply.startsWith("OK") || reply.startsWith("ALREADY_ARMED")) PhoneBridge.kick();
+                if (weEnabled && !reply.startsWith("OK")) {         // "OK": the PC switched it off itself
                     Settings.Global.putInt(getContentResolver(), "adb_wifi_enabled", 0);
                     reply += " (wireless debugging switched back off)";
                 }

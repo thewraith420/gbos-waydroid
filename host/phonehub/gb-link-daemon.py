@@ -192,6 +192,7 @@ def get_status():
     if not cast_active and _phone_cast_enabled(status["phone"]):
         cast_active = True
         status["cast"] = "on"
+    status["helper"] = "running" if cast_active or _cast_cache["up"] else _helper_missing()
 
     if not cast_active:
         status["appcast"] = "off"
@@ -218,7 +219,46 @@ def get_status():
     return status
 
 
-_cast_cache = {"t": 0.0, "v": False, "ip": "", "keep": 0}
+_cast_cache = {"t": 0.0, "v": False, "ip": "", "keep": 0, "up": False, "refused": False}
+HELPER_START_S = 150         # a start takes about 15 s; phone_rearm gives up within this
+
+
+def _helper_noted():
+    """(what phone_rearm.py last did about the phone helper, when), ("", 0.0) if nothing."""
+    path = gbos_env.run_path(gbos_env.HELPER_STATE)
+    try:
+        return gbos_env._read_trimmed(path), os.stat(path).st_mtime
+    except OSError:
+        return "", 0.0
+
+
+def _helper_missing():
+    """The phone helper does not answer: "starting" (this PC is starting one now), "stopped" (the phone is there and
+    nothing listens where its helper does), or "unknown" (the phone may be away, or slow to answer)."""
+    state, when = _helper_noted()
+    if state == "starting" and time.time() - when < HELPER_START_S:
+        return "starting"
+    return "stopped" if _cast_cache["refused"] else "unknown"
+
+
+def _phone_linked():
+    """Whether GBOS Cast on the phone is linked to this PC now (kept by gb-phone-bridge)."""
+    try:
+        with open(os.path.join(gbos_env.STATE, "desk-widgets", "state.json")) as f:
+            return json.load(f)["link"]["up"] is True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _helper_refused(phone_ip):
+    """True if the phone answers and has nothing listening on the helper's port."""
+    try:
+        socket.create_connection((phone_ip, gbos_files_tls.PHONE_TLS_PORT), timeout=1.0).close()
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 def _helper_cast(cmd):
@@ -261,12 +301,15 @@ def _helper(cmd, timeout=2.0):
 
 def _phone_cast_enabled(phone_ip):
     """True if the phone's cast helper reports casting enabled. Kept 30 s (15 s if it did not answer): the GNOME
-    extension asks every 5 s, and with the phone away each ask waited out a 1 s connect timeout."""
+    extension asks every 5 s, and with the phone away each ask waited out a 1 s connect timeout. Not kept once this PC
+    has started a helper since."""
     now = time.time()
-    if _cast_cache["ip"] == phone_ip and now - _cast_cache["t"] < _cast_cache["keep"]:
+    if (_cast_cache["ip"] == phone_ip and now - _cast_cache["t"] < _cast_cache["keep"]
+            and _helper_noted()[1] <= _cast_cache["t"]):
         return _cast_cache["v"]
     line = _phone_cast_status(phone_ip)
-    _cast_cache.update(v="enabled=true" in line, ip=phone_ip, t=now, keep=30 if line else 15)
+    _cast_cache.update(v="enabled=true" in line, ip=phone_ip, t=now, keep=30 if line else 15, up=bool(line),
+                       refused=not line and _phone_linked() and _helper_refused(phone_ip))
     return _cast_cache["v"]
 
 

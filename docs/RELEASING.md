@@ -36,6 +36,7 @@ tests on both Debian 13 and Ubuntu 26.04. To run them yourself:
 | `tools/check-syntax.py` | every shell, Python, JavaScript, XML and JSON file parses |
 | `tools/check-java.sh` | the phone helper, GBOS Cast and the image's apps compile (downloads about 200 MB the first time) |
 | `tools/test-host-services.py` | how the Phone Hub services handle failures |
+| `tools/test-helper-pace.sh` | when GBOS Cast asks a PC to start the phone helper again |
 | `host/phonehub/gb-offstage-viewer.py --self-test` | the phone window's video, pointer and key handling |
 | `tools/test-addons-plan.sh`, `tools/test-camera-setting.sh`, `tools/test-input-bridge-parse.sh`, `tools/test-zygote-stub.py` | the installer's add-on choices and its camera setting, the display size parser, the zygote stub (build it first) |
 

@@ -50,6 +50,7 @@ obfuscated and change between versions.
 | GBOS has no LAN (no `eth1`) after an update; `gb-lan` logs `No such file or directory: '/root/.local/share/waydroid/...'` | [43](#43-after-an-update-the-pc-keeps-running-the-old-network-services) |
 | On a touchscreen, a small finger movement flings or drags far; taps register as drags | [44](#44-touchscreen-fingers-move-ten-times-too-far) |
 | Multi-window mode: an app opened from the PC's app menu shows only its title bar, the rest see-through | [45](#45-multi-window-apps-show-only-their-title-bar) |
+| GBOS says the phone is connected, the Phone Hub menu says it isn't; `gb-phone-bridge` logs `not our phone` | [50](#50-the-phone-link-stays-down-because-the-phone-helper-is-gone) |
 | Boot stops early; kernel log: `vold: Waited for hwservicemanager.ready` every second | [46](#46-boot-stops-early-vold-waits-for-hwservicemanagerready) |
 | Black screen; `system_server` dies with `Failed to import secret key` or `Failed to initialize Keystore super keys`; keystore2: `getcon failed` | [47](#47-black-screen-on-a-kernel-with-no-active-lsm-keystore2) |
 | Boot loop near the end; `Failed to inform zygote of boot_completed ... Unsupported zygote ABI: x86` | [48](#48-boot-loop-at-boot_completed-unsupported-zygote-abi-x86) |
@@ -662,6 +663,25 @@ backup it takes first). The image brings its own ARM translation. *Where:* `reci
 *Cause:* the jar was repacked with deflate, whose output depends on the zlib implementation; Arch's `zlib-ng-compat` deflates
 differently from classic zlib. *Fix:* entries are stored uncompressed, so the jar is byte-identical on any host; new pin.
 *Where:* `recipe/patch-services-cdm-race.py`, `installer/derive_patched.py`. *Status:* verified (reproducible across runs).
+
+### 50. The phone link stays down because the phone helper is gone
+*Symptom:* GBOS's own Cross-device link is connected, but the Phone Hub menu says GBOS Cast is off or the phone is unreachable,
+and `gb-phone-bridge` logs `refused ...: not our phone` every 30 s. Seen after a night's sleep and a change of networks: 26
+minutes, until casting was switched on by hand.
+*Cause:* the phone had been restarted while the PC slept, which stops the phone helper. Two things then kept the link down. GBOS Cast
+asked a PC for a new helper only after a phone restart, with pauses that double up to hours. And the PC took the phone only if the
+helper answered too, a check from before the link was encrypted: since then the phone has already proved itself with the
+pairing's secret by that point.
+*Fix:* the PC takes the phone on that proof alone, so notifications, calls and widgets work without the helper, and it notes the
+phone's new address. GBOS Cast looks for the helper every 10 s and has a PC it reaches start one, with pauses from 1 up to 30
+minutes between failed tries, and starts over when the phone joins a Wi-Fi network. With USB debugging off the PC refuses
+(`ERR usb-debugging-off`: Android would stop the helper again at once) and the app stops asking until the next network. The PC has
+to check that: Android 17 tells apps that `adb_enabled` is 0 while `adb shell settings get global adb_enabled` says 1.
+The menu says "Starting the phone helper" or "Helper Stopped" instead of blaming GBOS Cast.
+*Where:* `HelperKeeper.java`, `HelperPace.java`, `RearmJob.java` and `PhoneBridge.java` in GBOS Cast; `gb-phone-bridge.py`,
+`gb-link-daemon.py` and `injector/phone_rearm.py` on the PC. *Status:* verified on one phone (Pixel 7, Android 17): the helper was
+back 9 s after the app started without one, and 32 s after it was stopped while the app was running. The phone's notifications
+stayed linked the whole time.
 
 ---
 

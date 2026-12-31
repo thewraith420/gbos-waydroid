@@ -597,6 +597,17 @@ def _is_local_address(ip):
         return False
 
 
+def note_helper(state):
+    """What became of the phone helper, for the Phone Hub menu (gb-link-daemon): starting, then started or failed."""
+    path = gbos_env.run_path(gbos_env.HELPER_STATE)
+    try:
+        with open(path + ".tmp", "w") as f:
+            f.write(state + "\n")
+        os.replace(path + ".tmp", path)
+    except OSError as e:
+        log(f"could not note the helper's state: {e}")
+
+
 def handle(args, req):
     """REARM -> find adb, start the agent, report, then switch wireless debugging back off."""
     phone_ip = args.phone
@@ -679,10 +690,7 @@ def handle(args, req):
             if m_agent:                                  # an agent from before it was loopback-only was replaced
                 alive_port = int(m_agent.group(1))
             restart_relay(serial, phone_ip, alive_port, args.token, touch_port=touch_port)
-            if args.disable_after:
-                r = adb("-s", serial, "shell", "settings", "put", "global", "adb_wifi_enabled", "0")
-                log(f"wireless debugging off again ({(r.stdout or r.stderr).strip() or 'ok'})")
-                adb("disconnect", serial)
+            wireless_debugging_off(args, serial)
             return f"OK {alive_port}"
         log("adbd not available for live key upgrade — keeping existing agent")
         restart_relay(None, phone_ip, alive_port, args.token, touch_port=touch_port)
@@ -691,6 +699,24 @@ def handle(args, req):
     if req_upper.startswith("STATUS") or req_upper.startswith("PROBE"):
         return "ERR not-armed"
 
+    note_helper("starting")
+    reply = "ERR"
+    try:
+        reply = start_helper(args, phone_ip)
+    finally:
+        note_helper("started" if reply.startswith("OK") else "failed")
+    return reply
+
+
+def wireless_debugging_off(args, serial):
+    if args.disable_after:
+        r = adb("-s", serial, "shell", "settings", "put", "global", "adb_wifi_enabled", "0")
+        log(f"wireless debugging off again ({(r.stdout or r.stderr).strip() or 'ok'})")
+        adb("disconnect", serial)
+
+
+def start_helper(args, phone_ip):
+    """No helper answers: find the phone's adb, start one over it, switch wireless debugging off again."""
     lo, hi = scan_range(args)
     skip = {args.listen_port, args.agent_port, 8097, 8098, 8099, 8100}
     bad_ports = set(STATIC_BAD_PORTS)
@@ -706,6 +732,12 @@ def handle(args, req):
         time.sleep(2)
     if not serial:
         return "ERR no-adbd"
+
+    if (adb("-s", serial, "shell", "settings", "get", "global", "adb_enabled").stdout or "").strip() == "0":
+        # Android would stop the helper again the moment wireless debugging goes off. The app cannot see this itself.
+        log("USB debugging is off on the phone: the phone helper cannot keep running (Developer options, USB debugging)")
+        wireless_debugging_off(args, serial)
+        return "ERR usb-debugging-off"
 
     port, touch_port = start_agent(serial, args.token, args.agent_port)
     if not port:
@@ -724,10 +756,7 @@ def handle(args, req):
     restart_relay(serial, phone_ip, port, args.token, touch_port=touch_port)
     # Leave no debugging surface behind: the bootstrap is done, so switch it off again from the
     # shell we already have. This is the whole point of routing the button through the laptop.
-    if args.disable_after:
-        r = adb("-s", serial, "shell", "settings", "put", "global", "adb_wifi_enabled", "0")
-        log(f"wireless debugging off again ({(r.stdout or r.stderr).strip() or 'ok'})")
-        adb("disconnect", serial)
+    wireless_debugging_off(args, serial)
     return f"OK {port}"
 
 

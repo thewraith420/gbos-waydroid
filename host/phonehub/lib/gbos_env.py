@@ -340,6 +340,8 @@ def verify_phone_helper(ip, timeout=2.0):
     return gbos_files_tls.phone_proves_identity(ip, _read_trimmed(os.path.join(STATE, "agent-token")), timeout)
 
 
+HELPER_STATE = "gb-helper-state"      # run file: what phone_rearm.py last did about the phone helper (note_helper there)
+
 _trust_memo = {}             # ip -> (monotonic time, proven?)
 _trust_lock = threading.Lock()
 

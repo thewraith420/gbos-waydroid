@@ -7,6 +7,10 @@ import android.app.Person;
 import android.app.RemoteInput;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.os.Bundle;
 import android.os.Parcelable;
 import android.service.notification.NotificationListenerService;
@@ -49,6 +53,37 @@ final class PhoneBridge {
 
     private static PhoneBridge instance;
 
+    /** Counts the kicks, so one that comes while a link is being tried is not lost. */
+    private static final Object KICK = new Object();
+    private static int kicks;
+
+    /** Try the PCs now instead of after the current pause: the helper is back, or the phone joined a network. */
+    static void kick() {
+        synchronized (KICK) {
+            kicks++;
+            KICK.notifyAll();
+        }
+    }
+
+    private static int kicksSoFar() {
+        synchronized (KICK) {
+            return kicks;
+        }
+    }
+
+    /** Sleep, or return true as soon as there is a kick after the first `seen`. */
+    private static boolean pause(long ms, int seen) {
+        long end = System.nanoTime() + ms * 1_000_000;
+        synchronized (KICK) {
+            while (kicks == seen) {
+                long left = (end - System.nanoTime()) / 1_000_000;
+                if (left <= 0) return false;
+                try { KICK.wait(left); } catch (InterruptedException e) { return false; }
+            }
+            return true;
+        }
+    }
+
     private final NotificationListenerService listener;
     private final ConcurrentHashMap<String, PeerLink> peers = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> iconCache = new ConcurrentHashMap<>();
@@ -56,6 +91,14 @@ final class PhoneBridge {
 
     private final PhoneMedia media;
     private final DeskWidgets desk;
+
+    private final ConnectivityManager.NetworkCallback wifi = new ConnectivityManager.NetworkCallback() {
+        @Override
+        public void onAvailable(Network n) {        // also once right after registering, when already on Wi-Fi
+            kick();
+            HelperKeeper.networkUp(listener);
+        }
+    };
 
     private PhoneBridge(NotificationListenerService l) {
         listener = l;
@@ -69,6 +112,12 @@ final class PhoneBridge {
         instance.media.start();
         instance.desk.start();
         LinkService.start(l);
+        try {
+            l.getSystemService(ConnectivityManager.class).registerNetworkCallback(new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), instance.wifi);
+        } catch (Exception e) {
+            Log.w(TAG, "network callback: " + e);
+        }
         Thread t = new Thread(instance::supervise, "gb-phone-bridge-sup");
         t.setDaemon(true);
         t.start();
@@ -98,6 +147,10 @@ final class PhoneBridge {
 
     private void stop() {
         running = false;
+        try {
+            listener.getSystemService(ConnectivityManager.class).unregisterNetworkCallback(wifi);
+        } catch (Exception ignored) {               // never registered
+        }
         media.stop();
         desk.stop();
         for (PeerLink p : peers.values()) p.stop();
@@ -401,6 +454,10 @@ final class PhoneBridge {
                         if (peers.remove(e.getKey(), p)) p.stop();
                     }
                 }
+
+                java.util.List<String> met = new java.util.ArrayList<>();
+                for (PeerLink p : peers.values()) if (p.reached) met.add(p.host);
+                HelperKeeper.tick(listener.getApplicationContext(), met);
             } catch (Exception e) {
                 Log.w(TAG, "supervise: " + e);
             }
@@ -415,6 +472,8 @@ final class PhoneBridge {
         volatile boolean alive = true;
         volatile Socket sock;
         volatile int fails;
+        /** The last try got as far as a paired PC (its certificate checked), whether or not it took the link. */
+        volatile boolean reached;
         /** Which paired PC this is (its certificate fingerprint), once connected. */
         volatile String pin = "";
         /** What the connected PC last said (pcState). */
@@ -464,12 +523,16 @@ final class PhoneBridge {
         private void run() {
             long backoff = 2000;
             while (running && alive) {
+                int seen = kicksSoFar();
                 if (!Discovery.onLan()) {            // mobile data only: no PC to reach, and trying wakes the modem
                     fails++;
-                    sleep(5000);
+                    reached = false;
+                    pause(5000, seen);
                     continue;
                 }
+                boolean met = false;
                 try (Socket s = Link.connect(listener, host, PORT, 3000)) {
+                    met = reached = true;
                     s.setSoTimeout(20_000);              // the PCs heartbeat every 5 s (older ones every 2 s)
                     locked = answerBeats = false;
                     pin = Link.peerPin(s);
@@ -510,6 +573,7 @@ final class PhoneBridge {
                     fails++;
                 } finally {
                     sock = null;
+                    if (!met) reached = false;
                 }
                 if (running && alive && fails >= 2 && host.equals(CaptureService.host(listener))
                         && Discovery.relocate(listener, host) != null) {
@@ -518,8 +582,7 @@ final class PhoneBridge {
                     continue;
                 }
                 if (running && alive) {
-                    sleep(backoff);
-                    backoff = Math.min(backoff * 2, 30_000);
+                    backoff = pause(backoff, seen) ? 2000 : Math.min(backoff * 2, 30_000);
                 }
             }
         }

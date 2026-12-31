@@ -13,11 +13,12 @@ import android.util.Log;
  * left the phone "unreachable" in the PC's Phone Hub until the helper was started by hand, because the helper (a shell
  * process the PC starts over wireless debugging) does not survive a restart.
  *
- * Scheduled at boot (BootReceiver). Runs once the phone is on Wi-Fi: if no helper answers, it finds the paired PC (the
- * saved address, else the network probe; either way only a PC holding this phone's pairing gets past Link.connect) and
- * asks it to re-arm, exactly as the Re-arm button does (CastControl.rearm: wireless debugging on for the PC, which
- * switches it off again). The PC not there (asleep, another network): retried with a growing back-off, so it comes
- * back by itself once the PC is reachable.
+ * Scheduled at boot (BootReceiver), and when the phone joins a Wi-Fi network without a helper (HelperKeeper). Runs once
+ * the phone is on Wi-Fi: if no helper answers, it finds the paired PC (the saved address, else the network probe;
+ * either way only a PC holding this phone's pairing gets past Link.connect) and asks it to re-arm, exactly as the
+ * Re-arm button does (CastControl.rearm: wireless debugging on for the PC, which switches it off again). The PC not
+ * there (asleep, another network): retried with a slowly growing back-off, so it comes back by itself once the PC is
+ * reachable.
  */
 public class RearmJob extends JobService {
     static final int JOB_ID = 4201;
@@ -28,10 +29,11 @@ public class RearmJob extends JobService {
         if (js == null) return;
         JobInfo job = new JobInfo.Builder(JOB_ID, new ComponentName(c, RearmJob.class))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)      // the PC is on the Wi-Fi, not mobile data
-                .setBackoffCriteria(30_000, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
+                // Linear: after a night without the PC the next try is some 20 minutes away. Doubling made it hours.
+                .setBackoffCriteria(30_000, JobInfo.BACKOFF_POLICY_LINEAR)
                 .build();
         int r = js.schedule(job);
-        Log.i(TAG, "boot: helper re-arm job " + (r == JobScheduler.RESULT_SUCCESS ? "scheduled" : "NOT scheduled"));
+        Log.i(TAG, "helper re-arm job " + (r == JobScheduler.RESULT_SUCCESS ? "scheduled" : "NOT scheduled"));
     }
 
     @Override
@@ -58,6 +60,10 @@ public class RearmJob extends JobService {
     private boolean run() {
         Context c = getApplicationContext();
         if (!Link.paired(c)) return true;
+        if (!HelperKeeper.allowed(c)) {
+            Log.i(TAG, "re-arm job: not allowed to switch wireless debugging on");
+            return true;
+        }
         if (CastControl.helper(c, "cast status") != null) {
             Log.i(TAG, "re-arm job: the helper is already running");
             return true;
@@ -68,8 +74,8 @@ public class RearmJob extends JobService {
             return false;
         }
         boolean armed = CastControl.rearm(c, host);
-        Log.i(TAG, "re-arm job: " + (armed ? "helper started by " + host : "re-arm through " + host + " failed; retrying later"));
-        return armed;
+        Log.i(TAG, "re-arm job: " + (armed ? "helper started by " + host : "re-arm through " + host + " failed: " + CastControl.rearmReply));
+        return armed || CastControl.rearmReply.startsWith(HelperKeeper.USB_DEBUGGING_OFF);
     }
 
     /** The paired PC's address if it answers (an authenticated status request, no side effects), else null. */

@@ -1738,7 +1738,19 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
             }
             const gbosOff = gbosAbsent ? '' : (gbosFrozen ? ' \u2022 GBOS Sleeping' : ' \u2022 GBOS Off');
 
-            if (waydroid === 'stopped' || gbosFrozen || gbosAbsent) {
+            // The phone's helper (it does the casting and phone windows): 'running', 'starting' (this PC is starting
+            // one), 'stopped' (the phone is linked, only its helper is not running) or 'unknown' (phone may be away).
+            const helper = String(data.helper ?? '').toLowerCase();
+
+            if (cast === 'off' && helper === 'starting') {
+                this._setDotClass('gbos-dot-paused');
+                this._titleLabel.text = 'Phone \u2022 Reconnecting';
+                this._subLabel.text = 'Starting the phone helper\u2026';
+            } else if (cast === 'off' && helper === 'stopped') {
+                this._setDotClass('gbos-dot-paused');
+                this._titleLabel.text = 'Phone \u2022 Helper Stopped';
+                this._subLabel.text = 'If it stays so, press Re-arm in GBOS Cast';
+            } else if (waydroid === 'stopped' || gbosFrozen || gbosAbsent) {
                 if (cast === 'on' && offstage > 0) {
                     this._setDotClass('gbos-dot-live');
                     this._titleLabel.text = 'Phone \u2022 Direct Live';
@@ -1753,7 +1765,11 @@ class GbosPhoneHubIndicator extends PanelMenu.Button {
                     this._subLabel.text = `Phone unreachable${gbosOff}`;
                 }
             } else if (cds === 'connected') {
-                if (cast === 'off' || appcast === 'off') {
+                if (cast === 'off' && helper === 'unknown') {
+                    this._setDotClass('gbos-dot-paused');
+                    this._titleLabel.text = 'Phone \u2022 Not Linked';
+                    this._subLabel.text = 'Only GBOS is linked: GBOS Cast does not answer';
+                } else if (cast === 'off' || appcast === 'off') {
                     this._setDotClass('gbos-dot-paused');
                     this._titleLabel.text = 'Phone \u2022 Cast Off';
                     this._subLabel.text = 'GBOS Cast is turned off on phone';

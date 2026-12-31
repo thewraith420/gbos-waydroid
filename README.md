@@ -236,8 +236,8 @@ switch on features Google has not rolled out to this device. Details:
   Talking on the PC needs a Bluetooth connection to the phone and has no echo cancellation yet, so headphones sound
   best. While GBOS's Bluetooth is on, the PC itself has no Bluetooth.
 * **Four phone windows at a time**, counted across all your PCs: the phone helper streams no more than that.
-* **After a phone restart**, GBOS Cast now starts the phone helper again by itself once the phone is unlocked and back
-  on the same network as your PC. This is new and lightly tested; **Re-arm** in GBOS Cast does the same by hand.
+* **When the phone helper stops** (a phone restart does that), GBOS Cast has your PC start it again once the phone is
+  unlocked and on the same network. This is new and lightly tested; **Re-arm** in GBOS Cast does the same by hand.
 * **Long trips:** Google's Cross-Device link inside GBOS can stay at "Looking for your nearby devices" after the phone
   has been away a long time. Restarting GBOS clears it.
 * **First-run setup wizard:** only its sign-in step runs; the rest needs a Google security chip that doesn't exist here.

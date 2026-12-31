@@ -614,11 +614,9 @@ class Bridge:
             if f.readline(256).decode("utf-8", "replace").strip() != f"GBPHONE1 {TOKEN}":
                 log(f"refused {ip}: bad handshake")
                 return
-            if not gbos_env.trusted_phone(ip):
-                # The handshake's password is shared and public: without this, anything on the network could post
-                # notifications on the desktop and receive the replies typed to them.
-                log(f"refused {ip}: not our phone")
-                return
+            # accept_link has already had it prove that it is our phone (the pairing's link secret, inside TLS). This
+            # used to want the phone helper to answer too, from before the link was encrypted: with the helper gone the
+            # phone was refused as "not our phone" for 26 minutes (FOUND 2026-12-30).
             conn.sendall(b"OK\n")
             with self.lock:
                 old, self.conn = self.conn, conn
@@ -687,8 +685,11 @@ class Bridge:
 
     @staticmethod
     def _record_phone_ip(ip):
-        if gbos_env.record_phone_ip(ip, verify_helper=True):
+        # It has proved itself (serve). Without its helper too: the rest of this PC then looks for it where it is now.
+        if gbos_env.record_phone_ip(ip, verify_helper=False):
             log(f"phone IP updated -> {ip}")
+        if not gbos_env.trusted_phone(ip):
+            log("the phone helper does not answer: no casting or phone windows until it runs again")
 
     @staticmethod
     def _main(fn, arg):

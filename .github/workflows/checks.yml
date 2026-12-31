@@ -85,3 +85,6 @@ jobs:
           key: gbos-check-${{ hashFiles('sources.lock') }}
       - name: Compile the phone helper, GBOS Cast and the image's apps
         run: PATH="$JAVA_HOME_21_X64/bin:$PATH" tools/check-java.sh
+      - name: When GBOS Cast asks for a new phone helper
+        if: always()
+        run: PATH="$JAVA_HOME_21_X64/bin:$PATH" tools/test-helper-pace.sh

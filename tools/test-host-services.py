@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -231,6 +232,126 @@ time.sleep(7)
 check("autostop: stops the session after the container is gone", os.path.exists(E["STOPS"]))
 auto.kill()
 auto.wait()
+
+# ---- phone link: the phone proves itself with the pairing's secret; its helper may be gone
+bridge = load("phone_bridge", os.path.join(PH, "gb-phone-bridge.py"))
+tls = bridge.gbos_files_tls
+token = env.agent_token(create=True)
+env.verify_phone_helper = lambda ip, timeout=2.0: False         # nothing answers where the helper does
+tls.ensure_link()
+said, links = [], []
+bridge.log = said.append
+box = object.__new__(bridge.Bridge)
+box.lock, box.send_lock, box.beat_now = threading.Lock(), threading.Lock(), threading.Event()
+box.conn, box.beat_s, box.media = None, 5, type("Media", (), {"clear": lambda self: None})()
+box.set_link, box._tell_phone = links.append, lambda: None
+
+
+def phone_says(secret, addr="192.168.77.5"):
+    """What the PC's phone link answers a phone that sends this secret ('' = hung up)."""
+    with socket.create_server(("127.0.0.1", 0)) as srv:
+        c = socket.create_connection(srv.getsockname())
+        server_end = srv.accept()[0]
+    t = threading.Thread(target=box.serve, args=(server_end, (addr, 0)), daemon=True)
+    t.start()
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    c.settimeout(10)
+    answer = b""
+    try:
+        with ctx.wrap_socket(c) as s:
+            s.sendall(f"GBLINK1 {secret}\nGBPHONE1 {bridge.TOKEN}\n".encode())
+            answer = s.recv(16)
+            time.sleep(0.3)
+    except OSError:
+        pass
+    t.join(10)
+    return answer
+
+
+got = phone_says(tls.link_secret(token))
+check("phone link: our phone gets in without its helper", got == b"OK\n" and links == [True, False], (got, links, said))
+check("phone link: and the PC notes where it is now",
+      env._read_trimmed(os.path.join(env.STATE, "phone-ip")) == "192.168.77.5")
+check("phone link: and the log says the helper is missing", any("helper does not answer" in x for x in said), said)
+del links[:]
+got = phone_says("0" * 64, "192.168.77.6")
+check("phone link: a wrong secret does not", got == b"" and links == [], (got, links))
+check("phone link: nor is its address noted",
+      env._read_trimmed(os.path.join(env.STATE, "phone-ip")) == "192.168.77.5")
+
+# ---- what the menu is told about the phone helper
+rearm = load("phone_rearm", os.path.join(PH, "injector", "phone_rearm.py"))
+rearm.log = lambda m: None
+rearm.check_alive_agent = lambda *a: None
+args = type("Args", (), {"phone": "192.168.77.5", "token": "t", "agent_port": 8110, "scan_range": None,
+                         "listen_port": 8091, "wait_tries": 1, "disable_after": True})()
+answers, asked = [""], []
+
+
+def cast_status(ip):
+    asked.append(ip)
+    return answers[0]
+
+
+def helper_now(forget=True):
+    if forget:
+        daemon._cast_cache["t"] = 0.0
+    on = daemon._phone_cast_enabled("192.168.77.5")
+    return on, "running" if daemon._cast_cache["up"] else daemon._helper_missing()
+
+
+daemon._phone_cast_status = cast_status
+real_refused, daemon._helper_refused = daemon._helper_refused, lambda ip: True
+box.state_lock = threading.Lock()
+bridge.Bridge.set_link(box, False)
+check("helper: phone away -> unknown", helper_now() == (False, "unknown"), helper_now())
+bridge.Bridge.set_link(box, True)
+check("helper: phone linked, its helper's port closed -> stopped", helper_now() == (False, "stopped"), helper_now())
+daemon._helper_refused = lambda ip: False
+check("helper: phone linked but slow to answer -> unknown", helper_now() == (False, "unknown"), helper_now())
+real_adb, real_find, real_agent = rearm.adb, rearm.find_adbd, rearm.start_agent
+rearm.find_adbd = lambda *a: ("phone:1", False)
+for usb, want in (("0\n", "ERR usb-debugging-off"), ("1\n", "ERR agent-failed"), ("", "ERR agent-failed")):
+    ran = []
+
+    def phone_adb(*a, usb=usb, **k):
+        ran.append(a[2:] if a[0] == "-s" else a)
+        return subprocess.CompletedProcess(a, 0, usb if a[-1] == "adb_enabled" else "", "")
+    rearm.adb, rearm.start_agent = phone_adb, lambda *a: ran.append("start") or (None, None)
+    got = rearm.handle(args, "REARM\n")
+    off = ("shell", "settings", "put", "global", "adb_wifi_enabled", "0") in ran
+    check("re-arm with USB debugging %r -> %s" % (usb.strip(), want),
+          got == want and ("start" in ran, off) == (usb != "0\n", usb == "0\n"), (got, ran))
+rearm.adb, rearm.find_adbd, rearm.start_agent = real_adb, real_find, real_agent
+during = []
+for reply, after in (("ERR no-adbd", "unknown"), ("OK 8111", "running")):
+    def start(a, ip):
+        during.append(helper_now()[1])
+        answers[0] = "cast enabled=true video=off" if reply.startswith("OK") else ""
+        return reply
+    rearm.start_helper = start
+    got = rearm.handle(args, "REARM\n")
+    now = helper_now(forget=False)          # what was known before the start must not be kept
+    check("helper: %s -> starting, then %s" % (reply, after), got == reply and during[-1] == "starting" and now[1] == after,
+          (got, during, now))
+n = len(asked)
+helper_now(forget=False)
+check("helper: then not asked again at once", len(asked) == n, len(asked) - n)
+rearm.start_helper = lambda a, ip: 1 / 0
+try:
+    rearm.handle(args, "REARM\n")
+except ZeroDivisionError:
+    pass
+check("helper: a start that broke off is not 'starting'", daemon._helper_noted()[0] == "failed", daemon._helper_noted())
+rearm.note_helper("starting")
+os.utime(env.run_path(env.HELPER_STATE), (time.time() - 1000,) * 2)
+answers[0] = ""
+check("helper: nor one from long ago", helper_now()[1] == "unknown", helper_now())
+with socket.create_server(("127.0.0.1", 0)) as srv:
+    tls.PHONE_TLS_PORT = srv.getsockname()[1]
+    check("helper: something listens -> not refused", real_refused("127.0.0.1") is False)
+check("helper: nothing listens -> refused", real_refused("127.0.0.1") is True)
 
 print("%s" % ("all passed" if not failed else "%d FAILED" % failed))
 sys.exit(1 if failed else 0)
