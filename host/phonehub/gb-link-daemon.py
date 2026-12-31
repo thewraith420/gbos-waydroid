@@ -927,6 +927,12 @@ def handle_client(conn, addr, verbs=None):
         conn.close()
 
 
+# App tasks with something in them. Android 17's desktop windowing keeps its "Desk", the container the app windows sit
+# in, as a type=standard task too, and an empty one can outlive its last window (FOUND 2026-12-24: counted as an app
+# window, it kept a closed game's last frame on the PC).
+_COUNT_APP_TASKS = ('dumpsys activity activities 2>/dev/null | grep "Task{[^}]* type=standard [^}]*sz=[1-9]" '
+                    '| grep -vc " name=Desk "')
+
 _HEADS_UP_SCRIPT = (
     'if [ "$(getprop waydroid.active_apps 2>/dev/null)" = "com.google.ambient.streaming" ] '
     '&& [ "$(getprop waydroid.open_windows 2>/dev/null)" = "0" ] '
@@ -942,7 +948,7 @@ _HEADS_UP_SCRIPT = (
     # moment between "waydroid app launch" setting the name and the window existing.
     'if [ -n "$a" ] && [ "$a" != none ] && [ "$a" != multi ] && [ "$a" != Waydroid ]; then '
     # The whole dump is read (grep -c, not -q): a dump cut off by an early exit logs an error with a stack trace.
-    'n=$(dumpsys activity activities 2>/dev/null | grep -c "type=standard"); '
+    'n=$(' + _COUNT_APP_TASKS + '); '
     'if [ "${n:-0}" != 0 ]; then seen="$a"; '
     'elif [ "$seen" = "$a" ]; then setprop waydroid.active_apps none; echo "cleared the leftover window of $a"; seen=""; fi; '
     'else seen=""; fi; '

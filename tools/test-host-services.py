@@ -160,6 +160,23 @@ for line in ("UNLOCK 0000\n", "SHUTDOWN_GBOS\n", "SLEEP_GBOS\n", "STANDALONE OPE
 got = ask("SLEEP_GBOS\n", None)
 check("this PC: SLEEP_GBOS still works", got.get("status") == "enabled" and called == [True], got)
 
+# ---- link daemon: which Android tasks count as an app window left open
+DESK = "  * Task{7b723e #1000002 name=Desk type=standard U=0 visible=%s mode=freeform translucent=true sz=%d}"
+MINI = "  * Task{b52b89f #1000003 name=MinimizedDesk_1000002 type=undefined U=0 visible=false mode=freeform sz=0}"
+HOME = "  * Task{1a2b3c #1 type=home U=0 visible=true mode=fullscreen translucent=false sz=1}"
+APP = "    * Task{4d5e6f #12 type=standard A=10123:com.example.game U=0 visible=true mode=freeform translucent=false sz=1}"
+os.makedirs(os.path.join(TMP.name, "abin"), exist_ok=True)
+PARKED = [DESK.replace("type=standard", "type=undefined") % ("false", 0), MINI.replace("sz=0", "sz=1"),
+          APP.replace("visible=true", "visible=false").replace("sz=1", "sz=2")]      # MEASURED 2026-12-29, own window
+for name, dump, want in (("only an empty desk", [HOME, DESK % ("false", 0), MINI], 0),
+                         ("a minimized app", [HOME] + PARKED, 1),
+                         ("a desk with an app", [HOME, DESK % ("true", 1), APP], 1),
+                         ("an app without a desk", [HOME, APP], 1), ("nothing", [HOME], 0)):
+    script("abin/dumpsys", "#!/bin/sh\ncat <<'X'\n" + "\n".join(dump) + "\nX\n")
+    got = subprocess.run(["sh", "-c", daemon._COUNT_APP_TASKS], capture_output=True, text=True, env=dict(
+        os.environ, PATH=os.path.join(TMP.name, "abin") + ":" + os.environ["PATH"])).stdout.strip()
+    check("app windows left: %s -> %d" % (name, want), got == str(want), got)
+
 # ---- link daemon: a slow freeze is not a failed one
 real_run = subprocess.run
 

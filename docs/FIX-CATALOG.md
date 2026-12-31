@@ -535,6 +535,11 @@ a window and no app windows are left (it waits for the first window so it cannot
 ghost goes about a second after Android removes the window. By hand: `setprop waydroid.active_apps none`.
 *Where:* `host/phonehub/gb-link-daemon.py` (`_HEADS_UP_SCRIPT`). *Status:* verified on one machine (Play Store, twice reproduced, once fixed).
 With another app window still open the leftover may stay until that one closes; not tested.
+*Update 2026-12-29:* on a second machine a closed game's frame stayed anyway, and GBOS's Auto sleep did not start. Android 17
+keeps its *Desk*, the container the app windows sit in, as a task of its own, sometimes `type=standard`, and an empty one was
+counted as an app window. The watcher now counts only standard tasks that hold something (`sz` of 1 or more) and are not a
+Desk. Counts checked there with an app open and minimized, in the desktop and in its own window; the stuck case itself has not
+come back since, so it was not seen being cleared.
 
 ### 40. ARM apps crash or hang
 *Symptom:* since recovery `17.CL3B.260622.301.R2`, ARM-only apps do not run. With Google's translator selected they abort on opening
