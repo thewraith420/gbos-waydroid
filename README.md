@@ -121,6 +121,9 @@ GBOS is two things that work together:
   place on your LAN, and the Linux Terminal VM.
 * Google's own **Phone Hub / Cross-Device** link: notification and Do Not Disturb sync, phone files, "Continue On" in the
   Googlebook taskbar, and a **Phone Hub widget** that shows the link and reconnects it.
+* **Auto sleep**, a switch in the top-bar menu (off by default): GBOS goes to sleep 15 seconds after you close its last
+  window, uses no processor time, gives memory back, and wakes when you open it. Its Android apps do nothing meanwhile,
+  so they don't notify you or download. Your phone's windows, notifications and files on the PC keep working.
 
 <img alt="Screenshot: the GNOME app grid with Android apps from GBOS, marked with a blue badge, beside Linux apps" src="assets/readme/shot-app-grid.jpg" width="100%">
 
